@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "nullmesh"
+version = "0.1.0"
+description = "Headless 3D engine and one-liner pipe DSL for AI agents"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+nullmesh = "nullmesh.cli:main"
+
+[tool.maturin]
+python-source = "python"
+module-name = "nullmesh._nullmesh"

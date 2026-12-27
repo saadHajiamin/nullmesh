@@ -1,0 +1,441 @@
+mod csg;
+mod io;
+mod mesh;
+mod render;
+
+use glam::DVec3;
+use mesh::{Part, Transform};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use std::collections::HashMap;
+
+/// Largest accepted size or offset; keeps the math finite.
+const LIMIT: f64 = 1e6;
+const MAX_COPIES: usize = 2000;
+
+fn err(message: impl Into<String>) -> PyErr {
+    PyValueError::new_err(message.into())
+}
+
+fn positive(values: &[(&str, f64)]) -> PyResult<()> {
+    for &(label, v) in values {
+        if !(v > 0.0 && v <= LIMIT) {
+            return Err(err(format!("{label} must be a positive number up to {LIMIT}, got {v:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn finite(v: DVec3) -> PyResult<()> {
+    if v.is_finite() && v.abs().max_element() <= LIMIT {
+        Ok(())
+    } else {
+        Err(err(format!("values must be within {LIMIT}")))
+    }
+}
+
+fn check_segments(segments: u32) -> PyResult<()> {
+    if (3..=512).contains(&segments) {
+        Ok(())
+    } else {
+        Err(err(format!("segments must be between 3 and 512, got {segments}")))
+    }
+}
+
+/// True when `target` names this part or the group it belongs to.
+fn matches(part: &str, target: &str) -> bool {
+    part.strip_prefix(target)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+fn legal_name(n: &str) -> PyResult<()> {
+    let legal = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if n.is_empty() || n == "all" || !n.chars().all(legal) {
+        return Err(err(format!(
+            "invalid name '{n}': use letters, digits, _ or -, and not \"all\""
+        )));
+    }
+    Ok(())
+}
+
+#[pyclass]
+struct Scene {
+    parts: Vec<Part>,
+}
+
+impl Scene {
+    fn new_name(&self, requested: Option<String>, kind: &str) -> PyResult<String> {
+        let taken = |n: &str| self.parts.iter().any(|p| matches(&p.name, n));
+        let Some(n) = requested else {
+            return Ok((1..)
+                .map(|i| format!("{kind}{i}"))
+                .find(|n| !taken(n))
+                .expect("unbounded range"));
+        };
+        legal_name(&n)?;
+        if taken(&n) {
+            return Err(err(format!("name '{n}' is already used")));
+        }
+        Ok(n)
+    }
+
+    fn require_parts(&self) -> PyResult<()> {
+        if self.parts.is_empty() {
+            return Err(err("nothing to export: the scene is empty"));
+        }
+        Ok(())
+    }
+
+    /// Indices of the parts `target` refers to; never empty.
+    fn targets(&self, target: &str) -> PyResult<Vec<usize>> {
+        if self.parts.is_empty() {
+            return Err(err("scene is empty; add a shape first"));
+        }
+        let found: Vec<usize> = (0..self.parts.len())
+            .filter(|&i| target == "all" || matches(&self.parts[i].name, target))
+            .collect();
+        if found.is_empty() {
+            let names: Vec<&str> = self.parts.iter().map(|p| p.name.as_str()).collect();
+            return Err(err(format!(
+                "no part named '{target}'; available: {}, all",
+                names.join(", ")
+            )));
+        }
+        Ok(found)
+    }
+
+    fn apply(&mut self, target: &str, t: Transform) -> PyResult<()> {
+        let v = match t {
+            Transform::Translate(v) | Transform::Rotate(v) | Transform::Scale(v) => v,
+        };
+        finite(v)?;
+        let targets = self.targets(target)?;
+        mesh::transform(&mut self.parts, &targets, &t);
+        Ok(())
+    }
+
+    /// Replaces the targets with one copy per (scale, offset). Members are numbered
+    /// under the target's name, or under each part's own name for "all".
+    fn replicate(&mut self, target: &str, maps: &[(DVec3, DVec3)]) -> PyResult<()> {
+        let targets = self.targets(target)?;
+        if targets.len().saturating_mul(maps.len()) > MAX_COPIES {
+            return Err(err(format!("that would make more than {MAX_COPIES} parts")));
+        }
+        let originals: Vec<Part> = targets.iter().map(|&i| self.parts[i].clone()).collect();
+        for &i in targets.iter().rev() {
+            self.parts.remove(i);
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut made = Vec::new();
+        for &(scale, offset) in maps {
+            for part in &originals {
+                let prefix = if target == "all" { &part.name } else { target };
+                let n = counts.entry(prefix.to_string()).or_default();
+                *n += 1;
+                let mut copy = part.clone();
+                copy.name = format!("{prefix}.{n}");
+                for p in &mut copy.positions {
+                    *p = *p * scale + offset;
+                }
+                if scale.element_product() < 0.0 {
+                    copy.faces.iter_mut().for_each(|f| f.swap(1, 2));
+                }
+                made.push(copy);
+            }
+        }
+        let at = targets[0];
+        self.parts.splice(at..at, made);
+        Ok(())
+    }
+
+    fn push(&mut self, part: Result<Part, String>) -> PyResult<()> {
+        self.parts.push(part.map_err(err)?);
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl Scene {
+    #[new]
+    fn new() -> Self {
+        Scene { parts: Vec::new() }
+    }
+
+    fn copy(&self) -> Self {
+        Scene { parts: self.parts.clone() }
+    }
+
+    fn __len__(&self) -> usize {
+        self.parts.len()
+    }
+
+    fn names(&self, target: &str) -> PyResult<Vec<String>> {
+        Ok(self.targets(target)?.into_iter().map(|i| self.parts[i].name.clone()).collect())
+    }
+
+    fn bounds(&self, target: &str) -> PyResult<([f64; 3], [f64; 3])> {
+        let targets = self.targets(target)?;
+        let (lo, hi) = mesh::bounds(
+            targets.iter().flat_map(|&i| self.parts[i].positions.iter().copied()),
+        );
+        Ok((lo.to_array(), hi.to_array()))
+    }
+
+    /// Removes the named parts and returns them as their own scene.
+    fn take(&mut self, target: &str) -> PyResult<Scene> {
+        let targets = self.targets(target)?;
+        let mut taken: Vec<Part> = targets.iter().rev().map(|&i| self.parts.remove(i)).collect();
+        taken.reverse();
+        Ok(Scene { parts: taken })
+    }
+
+    /// Adds another scene's parts as they are (used to collect boolean tools).
+    fn absorb(&mut self, other: PyRef<'_, Scene>) {
+        self.parts.extend(other.parts.iter().cloned());
+    }
+
+    /// Adds a one-part shape under a name of its own.
+    #[pyo3(signature = (shape, name=None, kind="part"))]
+    fn add_part(&mut self, shape: PyRef<'_, Scene>, name: Option<String>, kind: &str) -> PyResult<()> {
+        let [part] = shape.parts.as_slice() else {
+            return Err(err("expected exactly one part"));
+        };
+        let mut part = part.clone();
+        part.name = self.new_name(name, kind)?;
+        self.parts.push(part);
+        Ok(())
+    }
+
+    /// Adds several shapes as one named group; members are `name.1`, `name.2`...
+    /// or `name.<label>`.
+    #[pyo3(signature = (shapes, name=None, labels=None, kind="group"))]
+    fn add_group(
+        &mut self,
+        shapes: Vec<PyRef<'_, Scene>>,
+        name: Option<String>,
+        labels: Option<Vec<String>>,
+        kind: &str,
+    ) -> PyResult<()> {
+        if shapes.is_empty() {
+            return Err(err("group() needs at least one shape"));
+        }
+        let name = self.new_name(name, kind)?;
+        for (i, part) in shapes.iter().flat_map(|s| &s.parts).enumerate() {
+            let label = labels
+                .as_ref()
+                .and_then(|l| l.get(i).cloned())
+                .unwrap_or_else(|| (i + 1).to_string());
+            legal_name(&label)?;
+            let mut part = part.clone();
+            part.name = format!("{name}.{label}");
+            self.parts.push(part);
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (w, d, h, name=None))]
+    fn add_box(&mut self, w: f64, d: f64, h: f64, name: Option<String>) -> PyResult<()> {
+        positive(&[("w", w), ("d", d), ("h", h)])?;
+        let name = self.new_name(name, "box")?;
+        self.parts.push(mesh::cuboid(name, w, d, h));
+        Ok(())
+    }
+
+    #[pyo3(signature = (r, h, segments=64, name=None))]
+    fn add_cylinder(&mut self, r: f64, h: f64, segments: u32, name: Option<String>) -> PyResult<()> {
+        positive(&[("r", r), ("h", h)])?;
+        check_segments(segments)?;
+        let name = self.new_name(name, "cylinder")?;
+        self.parts.push(mesh::cylinder(name, r, h, segments));
+        Ok(())
+    }
+
+    #[pyo3(signature = (r, segments=48, name=None))]
+    fn add_sphere(&mut self, r: f64, segments: u32, name: Option<String>) -> PyResult<()> {
+        positive(&[("r", r)])?;
+        check_segments(segments)?;
+        let name = self.new_name(name, "sphere")?;
+        self.push(csg::sphere(name, r, segments))
+    }
+
+    #[pyo3(signature = (r, h, top=0.0, segments=64, name=None))]
+    fn add_cone(&mut self, r: f64, h: f64, top: f64, segments: u32, name: Option<String>) -> PyResult<()> {
+        positive(&[("r", r), ("h", h)])?;
+        if !(0.0..=LIMIT).contains(&top) {
+            return Err(err(format!("top radius must be 0 or more, got {top:?}")));
+        }
+        check_segments(segments)?;
+        let name = self.new_name(name, "cone")?;
+        self.push(csg::cone(name, r, h, top, segments))
+    }
+
+    #[pyo3(signature = (w, d, h, r, name=None, segments=32))]
+    fn add_rounded_box(
+        &mut self,
+        w: f64,
+        d: f64,
+        h: f64,
+        r: f64,
+        name: Option<String>,
+        segments: u32,
+    ) -> PyResult<()> {
+        positive(&[("w", w), ("d", d), ("h", h), ("r", r)])?;
+        if r > w.min(d).min(h) * 0.5 {
+            return Err(err(format!("r {r:?} is more than half the smallest side")));
+        }
+        check_segments(segments)?;
+        let name = self.new_name(name, "rounded_box")?;
+        self.push(csg::rounded_box(name, DVec3::new(w, d, h), r, segments))
+    }
+
+    #[pyo3(signature = (r, h, fillet, name=None, segments=64))]
+    fn add_rounded_cylinder(
+        &mut self,
+        r: f64,
+        h: f64,
+        fillet: f64,
+        name: Option<String>,
+        segments: u32,
+    ) -> PyResult<()> {
+        positive(&[("r", r), ("h", h), ("fillet", fillet)])?;
+        if fillet > r.min(h * 0.5) {
+            return Err(err(format!("fillet {fillet:?} is more than r or half of h")));
+        }
+        check_segments(segments)?;
+        let name = self.new_name(name, "rounded_cylinder")?;
+        self.push(csg::rounded_cylinder(name, r, h, fillet, segments))
+    }
+
+    #[pyo3(signature = (outlines, height, name=None))]
+    fn add_prism(
+        &mut self,
+        outlines: Vec<Vec<(f64, f64)>>,
+        height: f64,
+        name: Option<String>,
+    ) -> PyResult<()> {
+        positive(&[("height", height)])?;
+        let outlines: Vec<Vec<[f64; 2]>> = outlines
+            .iter()
+            .map(|o| o.iter().map(|&(x, y)| [x, y]).collect())
+            .collect();
+        for &[x, y] in outlines.iter().flatten() {
+            finite(DVec3::new(x, y, 0.0))?;
+        }
+        let name = self.new_name(name, "prism")?;
+        self.push(csg::prism(name, &outlines, height))
+    }
+
+    fn translate(&mut self, x: f64, y: f64, z: f64, target: &str) -> PyResult<()> {
+        self.apply(target, Transform::Translate(DVec3::new(x, y, z)))
+    }
+
+    fn rotate(&mut self, x: f64, y: f64, z: f64, target: &str) -> PyResult<()> {
+        self.apply(target, Transform::Rotate(DVec3::new(x, y, z)))
+    }
+
+    fn scale(&mut self, x: f64, y: f64, z: f64, target: &str) -> PyResult<()> {
+        positive(&[("x", x), ("y", y), ("z", z)])?; // negative scale would flip winding
+        self.apply(target, Transform::Scale(DVec3::new(x, y, z)))
+    }
+
+    fn array(&mut self, target: &str, counts: (u32, u32, u32), gap: f64) -> PyResult<()> {
+        let (nx, ny, nz) = counts;
+        let total = [nx, ny, nz].iter().fold(1usize, |a, &n| a.saturating_mul(n as usize));
+        if total < 2 || total > MAX_COPIES {
+            return Err(err(format!("x*y*z must be between 2 and {MAX_COPIES}, got {total}")));
+        }
+        let (lo, hi) = self.bounds(target)?;
+        let pitch = DVec3::from_array(hi) - DVec3::from_array(lo) + DVec3::splat(gap);
+        finite(pitch * DVec3::new(f64::from(nx), f64::from(ny), f64::from(nz)))?;
+        for (n, p) in [(nx, pitch.x), (ny, pitch.y), (nz, pitch.z)] {
+            if n > 1 && p <= 0.0 {
+                return Err(err(format!("gap {gap:?} stacks every copy on the same spot")));
+            }
+        }
+        let mut maps = Vec::with_capacity(total);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let step = DVec3::new(f64::from(i), f64::from(j), f64::from(k));
+                    maps.push((DVec3::ONE, pitch * step));
+                }
+            }
+        }
+        self.replicate(target, &maps)
+    }
+
+    fn mirror(&mut self, target: &str, axis: usize, at: f64, keep: bool) -> PyResult<()> {
+        if axis > 2 {
+            return Err(err("axis must be x, y or z"));
+        }
+        let (mut scale, mut offset) = (DVec3::ONE, DVec3::ZERO);
+        scale[axis] = -1.0;
+        offset[axis] = 2.0 * at;
+        finite(offset)?;
+        if keep {
+            return self.replicate(target, &[(DVec3::ONE, DVec3::ZERO), (scale, offset)]);
+        }
+        for i in self.targets(target)? {
+            let part = &mut self.parts[i];
+            part.positions.iter_mut().for_each(|p| *p = *p * scale + offset);
+            part.faces.iter_mut().for_each(|f| f.swap(1, 2));
+        }
+        Ok(())
+    }
+
+    /// Returns (volume before, volume after) of the target parts.
+    fn boolean(
+        &mut self,
+        py: Python<'_>,
+        op: &str,
+        target: &str,
+        tool: PyRef<'_, Scene>,
+    ) -> PyResult<(f64, f64)> {
+        let targets = self.targets(target)?;
+        let name = match target {
+            "all" => self.parts[targets[0]].name.clone(),
+            other => other.to_string(),
+        };
+        let (parts, tool_parts) = (&mut self.parts, &tool.parts);
+        py.detach(|| csg::boolean(parts, &targets, tool_parts, op, &name)).map_err(err)
+    }
+
+    fn shell(&mut self, py: Python<'_>, target: &str, t: f64, open: Vec<[f64; 3]>) -> PyResult<()> {
+        positive(&[("t", t)])?;
+        let open: Vec<DVec3> = open.into_iter().map(DVec3::from_array).collect();
+        for i in self.targets(target)? {
+            let part = &self.parts[i];
+            self.parts[i] = py.detach(|| csg::shell(part, t, &open)).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Scene statistics as a JSON string.
+    fn analyze(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| serde_json::to_string(&mesh::analyze(&self.parts)))
+            .map_err(|e| err(e.to_string()))
+    }
+
+    /// Returns alpha coverage in percent.
+    fn snapshot(&self, py: Python<'_>, path: &str, tile: usize) -> PyResult<f64> {
+        if !(128..=2048).contains(&tile) {
+            return Err(err(format!("res must be between 128 and 2048, got {tile}")));
+        }
+        py.detach(|| render::snapshot(&self.parts, tile, path)).map_err(err)
+    }
+
+    fn write_glb(&self, py: Python<'_>, path: &str, factor: f64) -> PyResult<()> {
+        self.require_parts()?;
+        py.detach(|| io::write_glb(&self.parts, path, factor)).map_err(err)
+    }
+
+    fn write_stl(&self, py: Python<'_>, path: &str, factor: f64) -> PyResult<()> {
+        self.require_parts()?;
+        py.detach(|| io::write_stl(&self.parts, path, factor)).map_err(err)
+    }
+}
+
+#[pymodule]
+fn _nullmesh(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Scene>()
+}

@@ -1,0 +1,260 @@
+"""Pipe DSL: `box(2, 2, 1, name="base") | cut("base", cylinder(0.5, 3))`.
+
+A pipeline is valid Python expression syntax, so the stdlib `ast` module does the
+parsing. Nothing is ever eval'd: arguments are literals or nested shape pipelines.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import inspect
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from . import commands  # noqa: F401  (registers the core commands)
+from .registry import COMMANDS, Context, lookup, names
+
+
+class PipelineError(Exception):
+    def __init__(self, message: str, stage: int | None = None, command: str | None = None):
+        super().__init__(message)
+        self.stage, self.command = stage, command
+
+
+# Parsing and execution.
+
+def split(node) -> list:
+    """Flatten `a() | b() | c()` into its stages, left to right."""
+    stages = []
+    while isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        stages.append(node.right)
+        node = node.left
+    stages.append(node)
+    return stages[::-1]
+
+
+def is_shape(node) -> bool:
+    return isinstance(node, ast.Call) or (
+        isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr))
+
+
+def parse(pipeline: str) -> list:
+    if not pipeline.strip():
+        raise PipelineError("pipeline is empty")
+    try:
+        # Parentheses allow multi-line pipelines with leading "|".
+        return split(ast.parse(f"({pipeline}\n)", mode="eval").body)
+    except (SyntaxError, ValueError, RecursionError) as e:
+        raise PipelineError(f"syntax error: {getattr(e, 'msg', e)}") from None
+
+
+def check(call, stage, position=None):
+    """Validate one call before anything runs. `position` is set inside a shape."""
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+        raise PipelineError("each stage must look like name(args)", stage)
+    name = call.func.id
+
+    def fail(message):
+        raise PipelineError(message, stage, name)
+
+    try:
+        entry = lookup(name)  # imports the pack that owns it, if any
+    except ImportError as e:
+        fail(f"could not load the pack for '{name}': {e}")
+    if entry is None:
+        close = difflib.get_close_matches(name, names(), n=1)
+        hint = f"did you mean '{close[0]}'? " if close else ""
+        fail(f"unknown command '{name}'; {hint}available: {', '.join(names())}")
+    kind, fn, takes = entry
+    if position == 0 and kind != "shape":
+        fail("a shape must start with a shape command such as box() or group()")
+    if position and kind != "modifier":
+        fail("inside a shape, only modifiers can follow the first call")
+    if any(k.arg is None for k in call.keywords):
+        fail("** is not allowed")
+
+    implicit = [None] if kind == "modifier" and position is not None else []
+    signature = inspect.signature(fn)
+    params = list(signature.parameters.values())
+    drop_target = "inside a shape, modifiers apply to the shape itself: drop the target"
+    # A leading string is a misplaced target, unless the first real argument is text.
+    if (implicit and call.args and isinstance(getattr(call.args[0], "value", None), str)
+            and not (len(params) > 2 and isinstance(params[2].default, str))):
+        fail(drop_target)
+    try:
+        bound = signature.bind(None, *implicit, *call.args,
+                               **{k.arg: k.value for k in call.keywords})
+    except TypeError as e:
+        usage = f"{name}({', '.join(map(str, params[1:]))})"
+        if implicit and "target" in str(e):
+            fail(drop_target)
+        if kind == "modifier" and "'target'" in str(e):
+            fail(f'name the target, e.g. {name}("box1", ...) or "all"; usage: {usage}')
+        fail(f"{e}; usage: {usage}")
+    if position is not None and "name" in bound.arguments:
+        fail("name the group, not the shapes inside it")
+
+    def check_shape(node):
+        for i, inner in enumerate(split(node)):
+            check(inner, stage, i)
+
+    def check_tool(node):
+        if is_shape(node):
+            check_shape(node)
+        elif position is not None or not isinstance(getattr(node, "value", None), str):
+            fail("a tool is a shape such as cylinder(1, 5), or the name of a part")
+
+    first_tool = 0 if implicit else 1
+    for i, arg in enumerate(call.args):
+        if takes == "shapes":
+            if not is_shape(arg):
+                fail('group() takes shapes, e.g. group(box(1,1,1), name="g")')
+            check_shape(arg)
+        elif takes == "tools" and i >= first_tool:
+            check_tool(arg)
+        else:
+            _literal(arg, fail)
+    for keyword in call.keywords:
+        if takes == "tools" and keyword.arg == "tool":
+            check_tool(keyword.value)
+        else:
+            _literal(keyword.value, fail)
+
+
+def _literal(node, fail):
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError):
+        fail('arguments must be literals (numbers or "quoted strings"); '
+             "only group(), cut(), union() and intersect() take shapes")
+
+
+def _arguments(ctx, call):
+    def value(node):
+        return _build(ctx, node) if is_shape(node) else ast.literal_eval(node)
+
+    return [value(a) for a in call.args], {k.arg: value(k.value) for k in call.keywords}
+
+
+def _build(ctx, node):
+    """Evaluate a shape expression into its own scene, in the same units."""
+    shape = Context(ctx.units)
+    for call in split(node):
+        entry = COMMANDS[call.func.id]
+        args, kwargs = _arguments(ctx, call)
+        entry.fn(shape, *(["all"] if entry.kind == "modifier" else []), *args, **kwargs)
+    return shape.scene
+
+
+def run(state, call):
+    entry = COMMANDS[call.func.id]
+    args, kwargs = _arguments(state, call)
+    result = entry.fn(state, *args, **kwargs)
+    if entry.kind != "state":
+        state.steps.append(ast.unparse(call))
+    return result
+
+
+class State(Context):
+    """A scene, its unit and the steps that rebuild it."""
+
+    def __init__(self, steps=()):
+        self.load(steps)
+
+    def load(self, steps):
+        super().__init__()
+        self.steps = []
+        for source in steps:
+            (call,) = parse(source)
+            check(call, None)
+            # Replaying history must never write files.
+            if COMMANDS[call.func.id].kind == "state" and call.func.id != "units":
+                raise PipelineError(f"saved history contains a non-geometry step: {source}")
+            run(self, call)
+
+    def copy(self):
+        clone = State()
+        clone.scene, clone.units, clone.steps = self.scene.copy(), self.units, list(self.steps)
+        return clone
+
+    def stats(self) -> dict:
+        return {"units": self.units, **json.loads(self.scene.analyze())}
+
+
+# Saved scenes: $NULLMESH_HOME (default ~/.nullmesh)/scenes/<id>.json
+
+def scene_path(scene_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id):
+        raise PipelineError("scene id must be 1-64 letters, digits, _ or -")
+    home = Path(os.environ.get("NULLMESH_HOME") or Path.home() / ".nullmesh")
+    return home / "scenes" / f"{scene_id}.json"
+
+
+def load_state(path: Path) -> State:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data["version"] != 1:
+            raise ValueError(f"unsupported version {data['version']}")
+        return State(data["steps"])
+    except FileNotFoundError:
+        return State()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, PipelineError) as e:
+        raise PipelineError(f"cannot load saved scene {path}: {e}") from None
+
+
+def save_steps(path: Path, steps: list):
+    """Atomic write, so an interrupted run cannot leave half a file."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+                "w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8") as tmp:
+            json.dump({"version": 1, "steps": steps}, tmp, indent=1)
+        os.replace(tmp.name, path)
+    except OSError as e:
+        raise PipelineError(f"cannot save scene: {e}") from None
+
+
+class Session:
+    """One scene, in memory or, with `scene_id`, saved between processes.
+
+    A failing pipeline changes nothing in the scene. Files that earlier stages
+    of that pipeline already exported stay on disk.
+    """
+
+    def __init__(self, scene_id: str | None = None):
+        self.scene_id = scene_id
+        self.state = State()
+
+    def eval(self, pipeline: str) -> dict:
+        outputs = []
+        try:
+            path = None if self.scene_id is None else scene_path(self.scene_id)
+            work = load_state(path) if path else self.state.copy()
+            before = list(work.steps)
+            calls = parse(pipeline)
+            for stage, call in enumerate(calls, 1):
+                check(call, stage)
+            for stage, call in enumerate(calls, 1):
+                try:
+                    result = run(work, call)
+                except (PipelineError, ValueError, TypeError, OverflowError, OSError) as e:
+                    raise PipelineError(str(e), stage, call.func.id) from None
+                if result:
+                    outputs.append(result)
+            if path and work.steps != before:
+                save_steps(path, work.steps)
+        except PipelineError as e:
+            return {
+                "ok": False,
+                "error": str(e),
+                "stage": e.stage,
+                "command": e.command,
+                "files_written": [o["path"] for o in outputs if "path" in o],
+            }
+
+        self.state = work
+        return {"ok": True, "scene": work.stats(), "outputs": outputs}

@@ -1,9 +1,14 @@
 mod csg;
 mod io;
+mod lookdev;
 mod mesh;
 mod render;
+mod wgpu_render;
 
 use glam::DVec3;
+use lookdev::{
+    camera_view_direction, validate_color, LightKind, Lookdev, Material, CAMERA_PRESETS,
+};
 use mesh::{Part, Transform};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -61,6 +66,7 @@ fn legal_name(n: &str) -> PyResult<()> {
 #[pyclass]
 struct Scene {
     parts: Vec<Part>,
+    lookdev: Lookdev,
 }
 
 impl Scene {
@@ -158,11 +164,17 @@ impl Scene {
 impl Scene {
     #[new]
     fn new() -> Self {
-        Scene { parts: Vec::new() }
+        Scene {
+            parts: Vec::new(),
+            lookdev: Lookdev::default(),
+        }
     }
 
     fn copy(&self) -> Self {
-        Scene { parts: self.parts.clone() }
+        Scene {
+            parts: self.parts.clone(),
+            lookdev: self.lookdev.clone(),
+        }
     }
 
     fn __len__(&self) -> usize {
@@ -186,7 +198,10 @@ impl Scene {
         let targets = self.targets(target)?;
         let mut taken: Vec<Part> = targets.iter().rev().map(|&i| self.parts.remove(i)).collect();
         taken.reverse();
-        Ok(Scene { parts: taken })
+        Ok(Scene {
+            parts: taken,
+            lookdev: Lookdev::default(),
+        })
     }
 
     /// Adds another scene's parts as they are (used to collect boolean tools).
@@ -341,7 +356,7 @@ impl Scene {
     fn array(&mut self, target: &str, counts: (u32, u32, u32), gap: f64) -> PyResult<()> {
         let (nx, ny, nz) = counts;
         let total = [nx, ny, nz].iter().fold(1usize, |a, &n| a.saturating_mul(n as usize));
-        if total < 2 || total > MAX_COPIES {
+        if !(2..=MAX_COPIES).contains(&total) {
             return Err(err(format!("x*y*z must be between 2 and {MAX_COPIES}, got {total}")));
         }
         let (lo, hi) = self.bounds(target)?;
@@ -408,6 +423,193 @@ impl Scene {
             self.parts[i] = py.detach(|| csg::shell(part, t, &open)).map_err(err)?;
         }
         Ok(())
+    }
+
+    // --- Lookdev methods ---
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, material, color=None, roughness=None, metallic=None, ior=None, transmission=None, opacity=None))]
+    fn apply_material(
+        &mut self,
+        target: &str,
+        material: &str,
+        color: Option<[f32; 3]>,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+        ior: Option<f32>,
+        transmission: Option<f32>,
+        opacity: Option<f32>,
+    ) -> PyResult<()> {
+        let targets = self.targets(target)?;
+        let mat = Material::from_preset(material)
+            .and_then(|m| m.with_overrides(color, roughness, metallic, ior, transmission, opacity))
+            .map_err(err)?;
+        for i in targets {
+            self.parts[i].material = mat.clone();
+        }
+        Ok(())
+    }
+
+    fn add_emission(&mut self, target: &str, color: [f32; 3], strength: f32) -> PyResult<()> {
+        let targets = self.targets(target)?;
+        validate_color(color, "emission color").map_err(err)?;
+        if !(strength.is_finite() && (0.0..=1000.0).contains(&strength)) {
+            return Err(err(format!("emission strength must be in 0..=1000, got {strength:?}")));
+        }
+        for i in targets {
+            self.parts[i].material.emissive_color = color;
+            self.parts[i].material.emissive_strength = strength;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (preset, intensity=None, color=None, position=None, target=None, kind=None))]
+    fn add_studio_light(
+        &mut self,
+        preset: &str,
+        intensity: Option<f32>,
+        color: Option<[f32; 3]>,
+        position: Option<[f64; 3]>,
+        target: Option<[f64; 3]>,
+        kind: Option<&str>,
+    ) -> PyResult<()> {
+        if position.is_some() || kind.is_some() {
+            let light_kind = match kind {
+                Some(k) => LightKind::parse(k).map_err(err)?,
+                None => LightKind::Point,
+            };
+            self.lookdev
+                .add_custom_light(light_kind, intensity, color, position, target)
+                .map_err(err)
+        } else {
+            self.lookdev
+                .apply_light_preset(preset, intensity, color)
+                .map_err(err)
+        }
+    }
+
+    #[pyo3(signature = (density, color, height_falloff, start, max_distance=None, anisotropy=0.3))]
+    fn add_volumetric_fog(
+        &mut self,
+        density: f32,
+        color: [f32; 3],
+        height_falloff: f32,
+        start: f32,
+        max_distance: Option<f32>,
+        anisotropy: f32,
+    ) -> PyResult<()> {
+        if !(density.is_finite() && (0.0..=100.0).contains(&density)) {
+            return Err(err(format!("fog density must be in 0..=100, got {density:?}")));
+        }
+        validate_color(color, "fog color").map_err(err)?;
+        if !(height_falloff.is_finite() && (0.0..=100.0).contains(&height_falloff)) {
+            return Err(err(format!(
+                "fog height_falloff must be in 0..=100, got {height_falloff:?}"
+            )));
+        }
+        if !(start.is_finite() && start >= 0.0) {
+            return Err(err(format!("fog start must be >= 0, got {start:?}")));
+        }
+        if let Some(m) = max_distance {
+            if !(m.is_finite() && m > start) {
+                return Err(err(format!("fog max_distance must be > start ({start}), got {m:?}")));
+            }
+        }
+        if !(anisotropy.is_finite() && (-0.95..=0.95).contains(&anisotropy)) {
+            return Err(err(format!("fog anisotropy must be in -0.95..=0.95, got {anisotropy:?}")));
+        }
+        self.lookdev.fog.enabled = density > 0.0;
+        self.lookdev.fog.density = density;
+        self.lookdev.fog.color = color;
+        self.lookdev.fog.height_falloff = height_falloff;
+        self.lookdev.fog.start_distance = start;
+        self.lookdev.fog.max_distance = max_distance;
+        self.lookdev.fog.anisotropy = anisotropy;
+        Ok(())
+    }
+
+    #[pyo3(signature = (z=None, size=None, material="studio_floor", color=None, roughness=None))]
+    fn add_ground(
+        &mut self,
+        z: Option<f64>,
+        size: Option<f64>,
+        material: &str,
+        color: Option<[f32; 3]>,
+        roughness: Option<f32>,
+    ) -> PyResult<()> {
+        if let Some(zv) = z {
+            finite(DVec3::new(0.0, 0.0, zv))?;
+        }
+        if let Some(s) = size {
+            positive(&[("size", s)])?;
+        }
+        let mat = Material::from_preset(material)
+            .and_then(|m| m.with_overrides(color, roughness, None, None, None, None))
+            .map_err(err)?;
+        self.lookdev.ground.enabled = true;
+        self.lookdev.ground.z = z;
+        self.lookdev.ground.size = size;
+        self.lookdev.ground.material = mat;
+        Ok(())
+    }
+
+    #[pyo3(signature = (preset="3/4_hero", target="all", position=None, look_at=None, fill=0.68))]
+    fn frame_camera(
+        &mut self,
+        preset: &str,
+        target: &str,
+        position: Option<[f64; 3]>,
+        look_at: Option<[f64; 3]>,
+        fill: f64,
+    ) -> PyResult<()> {
+        if !CAMERA_PRESETS.contains(&preset) {
+            let _ = camera_view_direction(preset).map_err(err)?;
+        }
+        if target != "all" {
+            let _ = self.targets(target)?;
+        }
+        if !(fill.is_finite() && (0.1..=0.98).contains(&fill)) {
+            return Err(err(format!("fill must be between 0.1 and 0.98, got {fill:?}")));
+        }
+        if let Some(p) = position {
+            finite(DVec3::from_array(p))?;
+        }
+        if let Some(t) = look_at {
+            finite(DVec3::from_array(t))?;
+        }
+        self.lookdev.camera.preset = preset.to_string();
+        self.lookdev.camera.target_part = target.to_string();
+        self.lookdev.camera.position = position;
+        self.lookdev.camera.target = look_at;
+        self.lookdev.camera.fill = fill;
+        self.lookdev.camera.frame_focal_mm = self.lookdev.camera.focal_length_mm;
+        Ok(())
+    }
+
+    fn set_focal_length(&mut self, mm: f64) -> PyResult<()> {
+        if !(mm.is_finite() && (8.0..=400.0).contains(&mm)) {
+            return Err(err(format!("focal length mm must be between 8 and 400, got {mm:?}")));
+        }
+        self.lookdev.camera.focal_length_mm = mm;
+        Ok(())
+    }
+
+    fn export_render_payload_json(&self) -> PyResult<String> {
+        lookdev::export_render_payload_json(&self.parts, &self.lookdev).map_err(err)
+    }
+
+    #[pyo3(signature = (path, width, height, opts_json="{}"))]
+    fn render_realtime(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        width: u32,
+        height: u32,
+        opts_json: &str,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_realtime(parts, lookdev, path, width, height, opts_json))
+            .map_err(err)
     }
 
     /// Scene statistics as a JSON string.

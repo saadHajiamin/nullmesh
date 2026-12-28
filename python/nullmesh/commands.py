@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 from ._nullmesh import Scene
+from . import render_backend
 from .registry import METERS, command
 from .selectors import axis_index, direction, place
+
+
+def _vec3(value, label: str):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 3 or any(
+        isinstance(v, bool) or not isinstance(v, (int, float)) for v in value
+    ):
+        raise ValueError(f"{label} must be a 3-number tuple/list, got {value!r}")
+    return [float(value[0]), float(value[1]), float(value[2])]
 
 
 # Shapes add parts. Inside an argument they build a free-standing shape.
@@ -80,6 +90,35 @@ def shell(ctx, target, t, open=None):
     ctx.scene.shell(target, t, [direction(face) for face in faces])
 
 
+@command("modifier")
+def apply_material(
+    ctx,
+    target,
+    material,
+    color=None,
+    roughness=None,
+    metallic=None,
+    ior=None,
+    transmission=None,
+    opacity=None,
+):
+    ctx.scene.apply_material(
+        target,
+        material,
+        _vec3(color, "color"),
+        roughness,
+        metallic,
+        ior,
+        transmission,
+        opacity,
+    )
+
+
+@command("modifier")
+def add_emission(ctx, target, color=(1.0, 1.0, 1.0), strength=5.0):
+    ctx.scene.add_emission(target, _vec3(color, "color"), float(strength))
+
+
 def _boolean(ctx, op, target, tools, face, pos):
     scene = ctx.scene
     bounds = scene.bounds(target)  # fails early if the target does not exist
@@ -118,6 +157,75 @@ def union(ctx, target, *tools, face=None, pos=None):
 @command("modifier", takes="tools")
 def intersect(ctx, target, tool, face=None, pos=None):
     return _boolean(ctx, "intersect", target, [tool], face, pos)
+
+
+# Scene-wide lookdev commands (persistent and undoable, rejected inside nested shapes).
+
+@command("lookdev")
+def add_studio_light(
+    ctx,
+    preset="dramatic_rim",
+    intensity=None,
+    color=None,
+    position=None,
+    target=None,
+    kind=None,
+):
+    ctx.scene.add_studio_light(
+        preset,
+        None if intensity is None else float(intensity),
+        _vec3(color, "color"),
+        _vec3(position, "position"),
+        _vec3(target, "target"),
+        kind,
+    )
+
+
+@command("lookdev")
+def add_volumetric_fog(
+    ctx,
+    density=0.05,
+    color=(0.7, 0.78, 0.9),
+    height_falloff=0.5,
+    start=0.0,
+    max_distance=None,
+    anisotropy=0.3,
+):
+    ctx.scene.add_volumetric_fog(
+        float(density),
+        _vec3(color, "color"),
+        float(height_falloff),
+        float(start),
+        None if max_distance is None else float(max_distance),
+        float(anisotropy),
+    )
+
+
+@command("lookdev")
+def add_ground(ctx, z=None, size=None, material="studio_floor", color=None, roughness=None):
+    ctx.scene.add_ground(
+        None if z is None else float(z),
+        None if size is None else float(size),
+        material,
+        _vec3(color, "color"),
+        None if roughness is None else float(roughness),
+    )
+
+
+@command("lookdev")
+def frame_camera(ctx, preset="3/4_hero", target="all", position=None, look_at=None, fill=0.68):
+    ctx.scene.frame_camera(
+        preset,
+        target,
+        _vec3(position, "position"),
+        _vec3(look_at, "look_at"),
+        float(fill),
+    )
+
+
+@command("lookdev")
+def set_focal_length(ctx, mm=50.0):
+    ctx.scene.set_focal_length(float(mm))
 
 
 # State commands.
@@ -160,18 +268,23 @@ def _prepare(path, *suffixes):
 
 @command("state")
 def snapshot(state, out="check.png", res=512):
-    _prepare(out, ".png")
-    start = time.perf_counter()
-    coverage = state.scene.snapshot(out, res)
-    elapsed = (time.perf_counter() - start) * 1000
+    meta = render_backend.render(state, "snapshot", res, out)
     return {
         "type": "snapshot",
-        "path": out,
-        "alpha_coverage_pct": round(coverage, 3),
-        "is_blank": coverage == 0,
-        "ms": round(elapsed, 1),
+        "path": meta.path,
+        "alpha_coverage_pct": meta.alpha_coverage_pct,
+        "is_blank": meta.is_blank,
+        "ms": meta.ms,
         **state.stats(),
     }
+
+
+@command("state")
+def render(state, out="render.png", mode="realtime", res=1080, width=None, height=None, samples=None):
+    meta = render_backend.render(
+        state, mode, res, out, width=width, height=height, samples=samples
+    )
+    return meta.to_dict()
 
 
 @command("state")

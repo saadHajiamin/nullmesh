@@ -1,5 +1,6 @@
 //! Everything that goes through the Manifold kernel: solids, booleans and shells.
 
+use crate::lookdev::Material;
 use crate::mesh::Part;
 use glam::DVec3;
 use manifold3d::{CrossSection, Manifold};
@@ -23,11 +24,12 @@ fn from_manifold(solid: &Manifold, name: String) -> Result<Part, String> {
     }
     let (props, stride, tris) = solid.to_mesh_f64();
     let positions = props.chunks_exact(stride).map(|v| DVec3::new(v[0], v[1], v[2])).collect();
-    let faces = tris
-        .chunks_exact(3)
-        .map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
+    let (chunks, _) = tris.as_chunks::<3>();
+    let faces = chunks
+        .iter()
+        .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
         .collect();
-    Ok(Part { name, positions, faces })
+    Ok(Part { name, positions, faces, material: Material::default() })
 }
 
 fn hull(name: String, points: &[DVec3]) -> Result<Part, String> {
@@ -126,7 +128,8 @@ pub fn boolean(
     if op == "union" {
         let mut all = solids;
         all.extend(tools);
-        let merged = from_manifold(&Manifold::batch_union(&all), name.to_string())?;
+        let mut merged = from_manifold(&Manifold::batch_union(&all), name.to_string())?;
+        merged.material = parts[targets[0]].material.clone();
         let after = to_manifold(&merged)?.volume();
         for &i in targets.iter().rev() {
             parts.remove(i);
@@ -159,7 +162,9 @@ pub fn boolean(
         }
         after += v1;
         if op == "intersect" || v0 - v1 > v0 * NEGLIGIBLE {
-            changed.push((i, from_manifold(&result, part.name.clone())?));
+            let mut updated = from_manifold(&result, part.name.clone())?;
+            updated.material = part.material.clone();
+            changed.push((i, updated));
         }
     }
     if changed.is_empty() {
@@ -274,5 +279,7 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
     if cavity.is_empty() || cavity.volume() <= volume * NEGLIGIBLE {
         return Err(too_thick());
     }
-    from_manifold(&solid.difference(&cavity), name.clone())
+    let mut out = from_manifold(&solid.difference(&cavity), name.clone())?;
+    out.material = part.material.clone();
+    Ok(out)
 }

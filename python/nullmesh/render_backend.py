@@ -1,0 +1,141 @@
+"""Pluggable render backend interface shared by Tier 1/2/3 renderers."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol
+
+from .registry import NullMeshError
+
+__all__ = [
+    "BACKENDS",
+    "NullMeshError",
+    "RealtimeBackend",
+    "RenderBackend",
+    "RenderMetadata",
+    "SnapshotBackend",
+    "register_backend",
+    "render",
+]
+
+
+@dataclass
+class RenderMetadata:
+    type: str
+    mode: str
+    path: str
+    width: int
+    height: int
+    is_blank: bool
+    alpha_coverage_pct: float
+    ms: float
+    backend: str
+    adapter: str
+    samples: int | None = None
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        if data["samples"] is None:
+            del data["samples"]
+        return data
+
+
+class RenderBackend(Protocol):
+    def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+        ...
+
+
+BACKENDS: dict[str, RenderBackend] = {}
+
+
+def register_backend(mode: str, backend: RenderBackend) -> None:
+    if not isinstance(mode, str) or not mode:
+        raise NullMeshError(f"render backend mode must be a non-empty string, got {mode!r}")
+    BACKENDS[mode] = backend
+
+
+def _prepare_png(out_path: str) -> None:
+    if not isinstance(out_path, str) or Path(out_path).suffix.lower() != ".png":
+        raise NullMeshError(f"output path must end in .png, got {out_path!r}")
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+
+
+class SnapshotBackend:
+    """Tier 1: Rust CPU 4-view orthographic diagnostic rasterizer (2*res x 2*res)."""
+
+    def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+        _prepare_png(out_path)
+        start = time.perf_counter()
+        coverage = state.scene.snapshot(out_path, res)
+        elapsed = (time.perf_counter() - start) * 1000
+        return RenderMetadata(
+            type="snapshot",
+            mode=mode,
+            path=out_path,
+            width=res * 2,
+            height=res * 2,
+            is_blank=(coverage == 0),
+            alpha_coverage_pct=round(coverage, 3),
+            ms=round(elapsed, 1),
+            backend="cpu",
+            adapter="nullmesh-cpu-rasterizer",
+        )
+
+
+class RealtimeBackend:
+    """Tier 2: Headless Rust wgpu PBR renderer (res = vertical height at 16:9)."""
+
+    def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+        _prepare_png(out_path)
+        explicit_w = opts.pop("width", None)
+        explicit_h = opts.pop("height", None)
+        samples = opts.pop("samples", None)
+        if explicit_w is None and explicit_h is None:
+            if not isinstance(res, int) or isinstance(res, bool) or res < 16 or res > 4096:
+                raise NullMeshError(f"res must be an integer between 16 and 4096, got {res!r}")
+            height = res
+            width = round(height * 16 / 9)
+            if width % 2:
+                width += 1
+        else:
+            height = res if explicit_h is None else explicit_h
+            width = round(height * 16 / 9) if explicit_w is None else explicit_w
+            if not (isinstance(width, int) and isinstance(height, int)) or isinstance(width, bool) or isinstance(height, bool):
+                raise NullMeshError(f"width and height must be integers, got {width!r}x{height!r}")
+
+        filtered = {k: v for k, v in opts.items() if v is not None}
+        raw = state.scene.render_realtime(out_path, int(width), int(height), json.dumps(filtered))
+        info = json.loads(raw)
+        return RenderMetadata(
+            type=info["type"],
+            mode=info["mode"],
+            path=info["path"],
+            width=info["width"],
+            height=info["height"],
+            is_blank=bool(info["is_blank"]),
+            alpha_coverage_pct=float(info["alpha_coverage_pct"]),
+            ms=float(info["ms"]),
+            backend=info["backend"],
+            adapter=info["adapter"],
+            samples=samples,
+        )
+
+
+register_backend("snapshot", SnapshotBackend())
+register_backend("realtime", RealtimeBackend())
+
+
+def render(state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+    backend = BACKENDS.get(mode)
+    if backend is None:
+        avail = ", ".join(sorted(BACKENDS))
+        if mode == "pathtrace":
+            raise NullMeshError(
+                f"render mode 'pathtrace' is not registered yet (Mitsuba 3 pathtrace lands in Phase 4); "
+                f"available: {avail}"
+            )
+        raise NullMeshError(f"unknown render mode {mode!r}; available: {avail}")
+    return backend.render(state, mode, res, out_path, **opts)

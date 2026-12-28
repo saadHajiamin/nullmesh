@@ -16,10 +16,10 @@ import tempfile
 from pathlib import Path
 
 from . import commands  # noqa: F401  (registers the core commands)
-from .registry import COMMANDS, Context, lookup, names
+from .registry import COMMANDS, Context, NullMeshError, lookup, names
 
 
-class PipelineError(Exception):
+class PipelineError(NullMeshError):
     def __init__(self, message: str, stage: int | None = None, command: str | None = None):
         super().__init__(message)
         self.stage, self.command = stage, command
@@ -83,7 +83,8 @@ def check(call, stage, position=None):
     drop_target = "inside a shape, modifiers apply to the shape itself: drop the target"
     # A leading string is a misplaced target, unless the first real argument is text.
     if (implicit and call.args and isinstance(getattr(call.args[0], "value", None), str)
-            and not (len(params) > 2 and isinstance(params[2].default, str))):
+            and not (len(params) > 2
+                     and (isinstance(params[2].default, str) or params[2].name == "material"))):
         fail(drop_target)
     try:
         bound = signature.bind(None, *implicit, *call.args,
@@ -187,11 +188,15 @@ class State(Context):
 
 # Saved scenes: $NULLMESH_HOME (default ~/.nullmesh)/scenes/<id>.json
 
+def nullmesh_home() -> Path:
+    raw = os.environ.get("NULLMESH_HOME")
+    return Path(raw) if raw else Path.home() / ".nullmesh"
+
+
 def scene_path(scene_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id):
         raise PipelineError("scene id must be 1-64 letters, digits, _ or -")
-    home = Path(os.environ.get("NULLMESH_HOME") or Path.home() / ".nullmesh")
-    return home / "scenes" / f"{scene_id}.json"
+    return nullmesh_home() / "scenes" / f"{scene_id}.json"
 
 
 def load_state(path: Path) -> State:
@@ -241,7 +246,7 @@ class Session:
             for stage, call in enumerate(calls, 1):
                 try:
                     result = run(work, call)
-                except (PipelineError, ValueError, TypeError, OverflowError, OSError) as e:
+                except (PipelineError, NullMeshError, ValueError, TypeError, OverflowError, OSError) as e:
                     raise PipelineError(str(e), stage, call.func.id) from None
                 if result:
                     outputs.append(result)

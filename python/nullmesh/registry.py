@@ -10,8 +10,12 @@ from ._nullmesh import Scene
 METERS = {"mm": 0.001, "cm": 0.01, "m": 1.0}
 
 
+class NullMeshError(Exception):
+    """Actionable error raised by NullMesh commands and render backends."""
+
+
 class Command(NamedTuple):
-    kind: str  # "shape", "modifier" (has a target) or "state"
+    kind: str  # "shape", "modifier" (has a target), "lookdev" or "state"
     fn: object
     takes: str | None  # "shapes" (group), "tools" (booleans) or None
 

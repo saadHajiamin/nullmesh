@@ -2,6 +2,7 @@
 //! Lengths are in scene units, Z is up, faces wind counter-clockwise seen from outside.
 
 use crate::csg;
+use crate::lookdev::Material;
 use glam::{DQuat, DVec3, EulerRot};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ pub struct Part {
     pub name: String,
     pub positions: Vec<DVec3>,
     pub faces: Vec<[u32; 3]>,
+    pub material: Material,
 }
 
 impl Part {
@@ -52,7 +54,7 @@ pub fn cuboid(name: String, w: f64, d: f64, h: f64) -> Part {
         .iter()
         .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
         .collect();
-    Part { name, positions, faces }
+    Part { name, positions, faces, material: Material::default() }
 }
 
 /// Capped cylinder centered on the origin, axis along Z.
@@ -76,7 +78,7 @@ pub fn cylinder(name: String, r: f64, h: f64, segments: u32) -> Part {
         faces.push([2 * n, j, i]);
         faces.push([2 * n + 1, n + i, n + j]);
     }
-    Part { name, positions, faces }
+    Part { name, positions, faces, material: Material::default() }
 }
 
 pub enum Transform {

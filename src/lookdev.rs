@@ -39,6 +39,8 @@ pub struct Material {
     pub ior: f32,
     pub transmission: f32,
     pub opacity: f32,
+    #[serde(default)]
+    pub additive: bool,
     pub role: PartRole,
 }
 
@@ -54,6 +56,7 @@ impl Default for Material {
             ior: 1.5,
             transmission: 0.0,
             opacity: 1.0,
+            additive: false,
             role: PartRole::Solid,
         }
     }
@@ -555,7 +558,15 @@ pub struct ResolvedGround {
 pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCamera {
     let (scene_lo, scene_hi, scene_center, scene_radius) = scene_bounds(parts);
     let focus_parts: Vec<&Part> = if cam.target_part == "all" || parts.is_empty() {
-        parts.iter().collect()
+        let solids: Vec<&Part> = parts
+            .iter()
+            .filter(|p| p.material.role == PartRole::Solid && !p.positions.is_empty())
+            .collect();
+        if solids.is_empty() {
+            parts.iter().collect()
+        } else {
+            solids
+        }
     } else {
         let matched: Vec<&Part> = parts
             .iter()
@@ -623,7 +634,8 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
                 }
             }
         }
-        dist = dist.max(scene_radius * 1.15).max(1e-4);
+        let focus_radius = ((hi - lo).length() * 0.5).max(1e-5);
+        dist = dist.max(focus_radius * 1.15).max(1e-4);
         (target + back * dist, cam_up)
     };
 

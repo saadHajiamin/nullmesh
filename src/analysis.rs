@@ -237,6 +237,56 @@ impl PartBvh {
             None
         }
     }
+
+    /// Nearest triangle hit from `origin` along `dir` within `(0, max_t]`.
+    /// Returns `(t, hit_normal)`.
+    fn cast_closest(&self, origin: DVec3, dir: DVec3, max_t: f64) -> Option<(f64, DVec3)> {
+        let det_eps = (self.diag * self.diag * 1e-14).max(1e-18);
+        let eps = 1e-12;
+        let mut best_t = max_t;
+        let mut best_n = DVec3::ZERO;
+        let mut hit = false;
+        let mut stack = vec![0usize];
+
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
+            if ray_aabb(origin, dir, node.lo, node.hi, best_t).is_none() {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for &tri_idx in &self.order[node.start..end] {
+                    let tri = &self.tris[tri_idx];
+                    if let Some(t) = ray_triangle(origin, dir, tri.a, tri.b, tri.c, eps, best_t, det_eps) {
+                        best_t = t;
+                        best_n = tri.normal;
+                        hit = true;
+                    }
+                }
+            } else {
+                let left = node.start;
+                let right = node.right;
+                let tl = ray_aabb(origin, dir, self.nodes[left].lo, self.nodes[left].hi, best_t);
+                let tr = ray_aabb(origin, dir, self.nodes[right].lo, self.nodes[right].hi, best_t);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            stack.push(right);
+                            stack.push(left);
+                        } else {
+                            stack.push(left);
+                            stack.push(right);
+                        }
+                    }
+                    (Some(_), None) => stack.push(left),
+                    (None, Some(_)) => stack.push(right),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        hit.then_some((best_t, best_n))
+    }
 }
 
 fn shares_vertex(a: [u32; 3], b: [u32; 3]) -> bool {
@@ -455,10 +505,435 @@ pub fn min_wall_thickness_json(parts: &[Part]) -> Result<String, String> {
     serde_json::to_string(&min_wall_thickness(parts)).map_err(|e| e.to_string())
 }
 
+/// Downward BVH raycast at `(x, y)` across `target_indices`, returning highest hit `(z, [nx, ny, nz])`.
+pub fn raycast_surface_points(
+    parts: &[Part],
+    target_indices: &[usize],
+    points: &[(f64, f64)],
+) -> Vec<Option<(f64, [f64; 3])>> {
+    if target_indices.is_empty() || points.is_empty() {
+        return vec![None; points.len()];
+    }
+    let mut lo_z = f64::INFINITY;
+    let mut hi_z = f64::NEG_INFINITY;
+    let mut bvhs = Vec::with_capacity(target_indices.len());
+    for &i in target_indices {
+        let part = &parts[i];
+        if part.positions.is_empty() || part.faces.is_empty() {
+            continue;
+        }
+        let (p_lo, p_hi) = part.bounds();
+        lo_z = lo_z.min(p_lo.z);
+        hi_z = hi_z.max(p_hi.z);
+        if let Some(bvh) = PartBvh::build(part) {
+            bvhs.push(bvh);
+        }
+    }
+    if bvhs.is_empty() || !lo_z.is_finite() || !hi_z.is_finite() {
+        return vec![None; points.len()];
+    }
+    let pad = (hi_z - lo_z).abs().max(1.0);
+    let start_z = hi_z + pad;
+    let max_t = (hi_z - lo_z).abs() + pad * 2.0;
+
+    points
+        .iter()
+        .map(|&(x, y)| {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let origin = DVec3::new(x, y, start_z);
+            let mut best_t = max_t;
+            let mut best_hit: Option<(f64, [f64; 3])> = None;
+            for bvh in &bvhs {
+                if let Some((t, n)) = bvh.cast_closest(origin, DVec3::NEG_Z, best_t) {
+                    best_t = t;
+                    let hit_z = start_z - t;
+                    best_hit = Some((hit_z, n.to_array()));
+                }
+            }
+            best_hit
+        })
+        .collect()
+}
+
+pub fn raycast_surface_z(
+    parts: &[Part],
+    target_indices: &[usize],
+    x: f64,
+    y: f64,
+) -> Option<(f64, [f64; 3])> {
+    raycast_surface_points(parts, target_indices, &[(x, y)])
+        .into_iter()
+        .next()
+        .flatten()
+}
+
+#[inline]
+fn aabb_dist_sq(lo_a: DVec3, hi_a: DVec3, lo_b: DVec3, hi_b: DVec3) -> f64 {
+    let mut d2 = 0.0;
+    for k in 0..3 {
+        if hi_a[k] < lo_b[k] {
+            let g = lo_b[k] - hi_a[k];
+            d2 += g * g;
+        } else if hi_b[k] < lo_a[k] {
+            let g = lo_a[k] - hi_b[k];
+            d2 += g * g;
+        }
+    }
+    d2
+}
+
+/// Closest point on triangle `(a, b, c)` to point `p` (Ericson Voronoi-region algorithm).
+fn closest_point_on_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> DVec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
+/// Closest points between segments `p1..q1` and `p2..q2` (Ericson, Real-Time Collision Detection).
+fn closest_points_segment_segment(p1: DVec3, q1: DVec3, p2: DVec3, q2: DVec3) -> (DVec3, DVec3) {
+    let eps = 1e-18;
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+
+    let (s, t) = if a <= eps && e <= eps {
+        (0.0, 0.0)
+    } else if a <= eps {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom != 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    (p1 + d1 * s, p2 + d2 * t)
+}
+
+fn segment_triangle_hit(p: DVec3, q: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<DVec3> {
+    let delta = q - p;
+    let len = delta.length();
+    if len <= 1e-15 {
+        return None;
+    }
+    let dir = delta / len;
+    let tri_scale = (b - a).cross(c - a).length();
+    let det_eps = (tri_scale * 1e-14).max(1e-18);
+    ray_triangle(p, dir, a, b, c, 0.0, len + 1e-12, det_eps).map(|t| p + dir * t)
+}
+
+fn closest_points_tri_tri(t1: &Tri, t2: &Tri) -> (f64, DVec3, DVec3) {
+    let v1 = [t1.a, t1.b, t1.c];
+    let v2 = [t2.a, t2.b, t2.c];
+    let e1 = [(t1.a, t1.b), (t1.b, t1.c), (t1.c, t1.a)];
+    let e2 = [(t2.a, t2.b), (t2.b, t2.c), (t2.c, t2.a)];
+
+    // Exact piercing check handles crossing open-mesh triangles with distance 0.
+    for &(p, q) in &e1 {
+        if let Some(hit) = segment_triangle_hit(p, q, t2.a, t2.b, t2.c) {
+            return (0.0, hit, hit);
+        }
+    }
+    for &(p, q) in &e2 {
+        if let Some(hit) = segment_triangle_hit(p, q, t1.a, t1.b, t1.c) {
+            return (0.0, hit, hit);
+        }
+    }
+
+    let mut best_d2 = f64::INFINITY;
+    let mut best_a = t1.a;
+    let mut best_b = t2.a;
+
+    for &(p1, q1) in &e1 {
+        for &(p2, q2) in &e2 {
+            let (ca, cb) = closest_points_segment_segment(p1, q1, p2, q2);
+            let d2 = ca.distance_squared(cb);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = ca;
+                best_b = cb;
+            }
+        }
+    }
+    for &p in &v1 {
+        let cb = closest_point_on_triangle(p, t2.a, t2.b, t2.c);
+        let d2 = p.distance_squared(cb);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = cb;
+        }
+    }
+    for &p in &v2 {
+        let ca = closest_point_on_triangle(p, t1.a, t1.b, t1.c);
+        let d2 = ca.distance_squared(p);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = ca;
+            best_b = p;
+        }
+    }
+    (best_d2, best_a, best_b)
+}
+
+#[derive(Clone, Copy)]
+struct BvhPair {
+    dist_sq: f64,
+    a_node: usize,
+    b_node: usize,
+}
+
+impl PartialEq for BvhPair {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist_sq == other.dist_sq
+    }
+}
+impl Eq for BvhPair {}
+impl PartialOrd for BvhPair {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BvhPair {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order so BinaryHeap acts as a min-heap by squared distance.
+        other.dist_sq.total_cmp(&self.dist_sq)
+    }
+}
+
+fn bvh_min_distance(bvh_a: &PartBvh, bvh_b: &PartBvh, global_best_sq: f64) -> (f64, DVec3, DVec3) {
+    let mut best_sq = global_best_sq;
+    let mut best_a = DVec3::ZERO;
+    let mut best_b = DVec3::ZERO;
+    let root_d2 = aabb_dist_sq(bvh_a.nodes[0].lo, bvh_a.nodes[0].hi, bvh_b.nodes[0].lo, bvh_b.nodes[0].hi);
+    if root_d2 >= best_sq {
+        return (f64::INFINITY, best_a, best_b);
+    }
+
+    let mut heap = std::collections::BinaryHeap::new();
+    heap.push(BvhPair { dist_sq: root_d2, a_node: 0, b_node: 0 });
+
+    while let Some(pair) = heap.pop() {
+        if pair.dist_sq >= best_sq {
+            break;
+        }
+        let na = &bvh_a.nodes[pair.a_node];
+        let nb = &bvh_b.nodes[pair.b_node];
+        if na.count > 0 && nb.count > 0 {
+            for &ia in &bvh_a.order[na.start..na.start + na.count] {
+                let ta = &bvh_a.tris[ia];
+                for &ib in &bvh_b.order[nb.start..nb.start + nb.count] {
+                    let tb = &bvh_b.tris[ib];
+                    if aabb_dist_sq(ta.lo, ta.hi, tb.lo, tb.hi) >= best_sq {
+                        continue;
+                    }
+                    let (d2, pa, pb) = closest_points_tri_tri(ta, tb);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        best_a = pa;
+                        best_b = pb;
+                        if best_sq <= 1e-18 {
+                            return (0.0, best_a, best_b);
+                        }
+                    }
+                }
+            }
+        } else if na.count == 0
+            && (nb.count > 0 || (na.hi - na.lo).length_squared() >= (nb.hi - nb.lo).length_squared())
+        {
+            for child in [na.start, na.right] {
+                let ca = &bvh_a.nodes[child];
+                let d2 = aabb_dist_sq(ca.lo, ca.hi, nb.lo, nb.hi);
+                if d2 < best_sq {
+                    heap.push(BvhPair { dist_sq: d2, a_node: child, b_node: pair.b_node });
+                }
+            }
+        } else {
+            for child in [nb.start, nb.right] {
+                let cb = &bvh_b.nodes[child];
+                let d2 = aabb_dist_sq(na.lo, na.hi, cb.lo, cb.hi);
+                if d2 < best_sq {
+                    heap.push(BvhPair { dist_sq: d2, a_node: pair.a_node, b_node: child });
+                }
+            }
+        }
+    }
+    (best_sq, best_a, best_b)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClearanceReport {
+    pub a: String,
+    pub b: String,
+    pub distance: f64,
+    pub point_a: [f64; 3],
+    pub point_b: [f64; 3],
+    pub colliding: bool,
+}
+
+/// Computes minimum Euclidean distance between part sets `a_idx` and `b_idx`.
+/// Checks volumetric overlap first (`distance: 0.0, colliding: true`).
+pub fn measure_clearance(
+    parts: &[Part],
+    a_name: &str,
+    a_idx: &[usize],
+    b_name: &str,
+    b_idx: &[usize],
+) -> Result<ClearanceReport, String> {
+    if a_idx.is_empty() || b_idx.is_empty() {
+        return Err("measure_clearance requires non-empty targets a and b".to_string());
+    }
+
+    // Shared part index means exact self-overlap.
+    for &i in a_idx {
+        if b_idx.contains(&i) {
+            let (lo, hi) = parts[i].bounds();
+            let c = ((lo + hi) * 0.5).to_array().map(round6);
+            return Ok(ClearanceReport {
+                a: a_name.to_string(),
+                b: b_name.to_string(),
+                distance: 0.0,
+                point_a: c,
+                point_b: c,
+                colliding: true,
+            });
+        }
+    }
+
+    // First check overlapping / enclosed solid volumes via Manifold.
+    for &i in a_idx {
+        let (loa, hia) = parts[i].bounds();
+        let va = mass(&parts[i]).0;
+        for &j in b_idx {
+            let (lob, hib) = parts[j].bounds();
+            let overlap = hia.min(hib) - loa.max(lob);
+            if overlap.min_element() > BBOX_EPS {
+                let shared = csg::shared_volume(&parts[i], &parts[j]);
+                let min_vol = va.min(mass(&parts[j]).0).max(0.0);
+                if shared > 0.0 && shared > min_vol * COLLISION_VOL_FRAC {
+                    let mid = ((loa.max(lob) + hia.min(hib)) * 0.5).to_array().map(round6);
+                    return Ok(ClearanceReport {
+                        a: a_name.to_string(),
+                        b: b_name.to_string(),
+                        distance: 0.0,
+                        point_a: mid,
+                        point_b: mid,
+                        colliding: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // Exact BVH triangle-pair minimum distance.
+    let bvhs_a: Vec<PartBvh> = a_idx.iter().filter_map(|&i| PartBvh::build(&parts[i])).collect();
+    let bvhs_b: Vec<PartBvh> = b_idx.iter().filter_map(|&j| PartBvh::build(&parts[j])).collect();
+    if bvhs_a.is_empty() || bvhs_b.is_empty() {
+        return Err("measure_clearance targets have no valid triangles".to_string());
+    }
+
+    let mut best_sq = f64::INFINITY;
+    let mut best_a = DVec3::ZERO;
+    let mut best_b = DVec3::ZERO;
+    for ba in &bvhs_a {
+        for bb in &bvhs_b {
+            let (d2, pa, pb) = bvh_min_distance(ba, bb, best_sq);
+            if d2 < best_sq {
+                best_sq = d2;
+                best_a = pa;
+                best_b = pb;
+            }
+        }
+    }
+    let dist = if best_sq <= 1e-18 { 0.0 } else { best_sq.sqrt() };
+    Ok(ClearanceReport {
+        a: a_name.to_string(),
+        b: b_name.to_string(),
+        distance: round6(dist),
+        point_a: best_a.to_array().map(round6),
+        point_b: best_b.to_array().map(round6),
+        colliding: false,
+    })
+}
+
+pub fn measure_clearance_json(
+    parts: &[Part],
+    a_name: &str,
+    a_idx: &[usize],
+    b_name: &str,
+    b_idx: &[usize],
+) -> Result<String, String> {
+    serde_json::to_string(&measure_clearance(parts, a_name, a_idx, b_name, b_idx)?)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::{cuboid, transform, Transform};
+    use crate::mesh::{cuboid, is_watertight, terrain_slab, transform, Transform};
 
     fn hollow_box(name: &str, outer: f64, wall: f64) -> Part {
         let solid = cuboid(name.to_string(), outer, outer, outer);
@@ -556,5 +1031,75 @@ mod tests {
         assert_eq!(report.parts_checked, vec!["open_plane"]);
         assert!(!report.warnings.is_empty(), "expected open-mesh warning");
         assert!(check_collisions(&[plane]).is_empty());
+    }
+
+    #[test]
+    fn measure_clearance_separated_touching_overlapping_and_diagonal() {
+        let mut a = cuboid("a".to_string(), 1.0, 1.0, 1.0);
+        let mut b = cuboid("b".to_string(), 1.0, 1.0, 1.0);
+        transform(std::slice::from_mut(&mut b), &[0], &Transform::Translate(DVec3::new(3.0, 0.0, 0.0)));
+        let sep = measure_clearance(&[a.clone(), b], "a", &[0], "b", &[1]).unwrap();
+        assert!(!sep.colliding);
+        assert!((sep.distance - 2.0).abs() < 1e-6, "{sep:?}");
+        assert!((sep.point_a[0] - 0.5).abs() < 1e-6);
+        assert!((sep.point_b[0] - 2.5).abs() < 1e-6);
+
+        // Touching face-to-face: distance 0, not colliding.
+        let mut touch = cuboid("touch".to_string(), 1.0, 1.0, 1.0);
+        transform(std::slice::from_mut(&mut touch), &[0], &Transform::Translate(DVec3::new(1.0, 0.0, 0.0)));
+        let tch = measure_clearance(&[a.clone(), touch], "a", &[0], "touch", &[1]).unwrap();
+        assert!(!tch.colliding);
+        assert_eq!(tch.distance, 0.0);
+
+        // Overlapping volume: distance 0, colliding true.
+        let mut ov = cuboid("ov".to_string(), 1.0, 1.0, 1.0);
+        transform(std::slice::from_mut(&mut ov), &[0], &Transform::Translate(DVec3::new(0.5, 0.0, 0.0)));
+        let hit = measure_clearance(&[a.clone(), ov], "a", &[0], "ov", &[1]).unwrap();
+        assert!(hit.colliding);
+        assert_eq!(hit.distance, 0.0);
+
+        // Nested enclosed hollow shell catches volumetric overlap.
+        let outer = hollow_box("outer", 4.0, 0.2);
+        let solid_inner = cuboid("inner".to_string(), 4.0, 4.0, 4.0);
+        let enc = measure_clearance(&[outer, solid_inner], "outer", &[0], "inner", &[1]).unwrap();
+        assert!(enc.colliding);
+        assert_eq!(enc.distance, 0.0);
+
+        // Diagonal corner-to-corner distance = sqrt(2^2 + 2^2) = 2*sqrt(2).
+        let mut diag = cuboid("diag".to_string(), 1.0, 1.0, 1.0);
+        transform(std::slice::from_mut(&mut diag), &[0], &Transform::Translate(DVec3::new(3.0, 3.0, 0.0)));
+        transform(std::slice::from_mut(&mut a), &[0], &Transform::Translate(DVec3::ZERO));
+        let dg = measure_clearance(&[a, diag], "a", &[0], "diag", &[1]).unwrap();
+        assert!(!dg.colliding);
+        assert!((dg.distance - (8.0_f64).sqrt()).abs() < 1e-5, "{dg:?}");
+    }
+
+    #[test]
+    fn terrain_slab_is_watertight_manifold_and_raycastable() {
+        let res = 8usize;
+        let cols = res + 1;
+        let mut heights = Vec::with_capacity(cols * cols);
+        for j in 0..cols {
+            for i in 0..cols {
+                let x = i as f64 / res as f64;
+                let y = j as f64 / res as f64;
+                heights.push(0.5 + 0.8 * x + 0.4 * y);
+            }
+        }
+        let terrain = terrain_slab("terrain".to_string(), 10.0, 10.0, res, res, &heights, 0.0).unwrap();
+        assert!(is_watertight(&terrain), "terrain slab must be watertight");
+        let (vol, _) = mass(&terrain);
+        assert!(vol > 100.0 && vol < 120.0, "unexpected terrain volume {vol}");
+        assert!(csg::to_manifold(&terrain).is_ok(), "terrain must be valid Manifold");
+
+        // Center (0, 0) corresponds to x=0.5, y=0.5 -> z = 0.5 + 0.4 + 0.2 = 1.1.
+        let (hz, n) = raycast_surface_z(&[terrain.clone()], &[0], 0.0, 0.0).expect("should hit center");
+        assert!((hz - 1.1).abs() < 1e-5, "expected ~1.1, got {hz}");
+        assert!(n[2] > 0.9, "normal should face upward: {n:?}");
+        // Slope normal matches (-dh/dx, -dh/dy, 1) = (-0.08, -0.04, 1) normalized.
+        let expected_n = DVec3::new(-0.08, -0.04, 1.0).normalize();
+        assert!((DVec3::from_array(n) - expected_n).length() < 1e-4, "{n:?} vs {expected_n:?}");
+        // Miss outside footprint.
+        assert!(raycast_surface_z(&[terrain], &[0], 9.0, 0.0).is_none());
     }
 }

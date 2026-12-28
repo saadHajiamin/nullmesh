@@ -32,7 +32,10 @@ fn from_manifold(solid: &Manifold, name: String) -> Result<Part, String> {
     Ok(Part { name, positions, faces, material: Material::default() })
 }
 
-fn hull(name: String, points: &[DVec3]) -> Result<Part, String> {
+pub fn hull(name: String, points: &[DVec3]) -> Result<Part, String> {
+    if points.len() < 4 {
+        return Err(format!("convex hull '{name}' needs at least 4 points, got {}", points.len()));
+    }
     let points: Vec<[f64; 3]> = points.iter().map(|p| p.to_array()).collect();
     from_manifold(&Manifold::hull_pts(&points), name)
 }

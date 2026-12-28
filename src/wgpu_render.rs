@@ -114,6 +114,14 @@ struct ToneParams {
     _pad1: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VisionUniform {
+    view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    params: [f32; 4],
+}
+
 #[derive(Serialize)]
 struct RenderMeta {
     #[serde(rename = "type")]
@@ -141,6 +149,7 @@ struct GpuContext {
     bg_pipeline: wgpu::RenderPipeline,
     pbr_opaque_pipeline: wgpu::RenderPipeline,
     pbr_fx_pipeline: wgpu::RenderPipeline,
+    pbr_additive_pipeline: wgpu::RenderPipeline,
     fog_bgl: wgpu::BindGroupLayout,
     fog_pipeline: wgpu::RenderPipeline,
     bloom_bgl: wgpu::BindGroupLayout,
@@ -148,6 +157,8 @@ struct GpuContext {
     bloom_blur_pipeline: wgpu::RenderPipeline,
     tone_bgl: wgpu::BindGroupLayout,
     tone_pipeline: wgpu::RenderPipeline,
+    vision_bgl: wgpu::BindGroupLayout,
+    vision_pipeline: wgpu::RenderPipeline,
 }
 
 static GPU_CTX: OnceLock<Result<Mutex<GpuContext>, String>> = OnceLock::new();
@@ -417,6 +428,60 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         cache: None,
     });
 
+    let pbr_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pbr_additive_pipeline"),
+        layout: Some(&pbr_layout),
+        vertex: wgpu::VertexState {
+            module: &pbr_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(Vertex::layout_full())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &pbr_shader,
+            entry_point: Some("fs_additive"),
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
     // --- Volumetric fog pipeline ---
     let fog_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("fog_wgsl"),
@@ -657,6 +722,65 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         cache: None,
     });
 
+    // --- Vision passes pipeline (depth, normal, id_mask) ---
+    let vision_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("vision_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vision.wgsl").into()),
+    });
+    let vision_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("vision_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let vision_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("vision_layout"),
+        bind_group_layouts: &[Some(&vision_bgl)],
+        immediate_size: 0,
+    });
+    let vision_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vision_pipeline"),
+        layout: Some(&vision_layout),
+        vertex: wgpu::VertexState {
+            module: &vision_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(Vertex::layout_full())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &vision_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
     Ok(Mutex::new(GpuContext {
         device,
         queue,
@@ -669,6 +793,7 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         bg_pipeline,
         pbr_opaque_pipeline,
         pbr_fx_pipeline,
+        pbr_additive_pipeline,
         fog_bgl,
         fog_pipeline,
         bloom_bgl,
@@ -676,6 +801,8 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         bloom_blur_pipeline,
         tone_bgl,
         tone_pipeline,
+        vision_bgl,
+        vision_pipeline,
     }))
 }
 
@@ -736,18 +863,20 @@ pub(crate) fn compute_split_normals(part: &Part, crease_deg: f64) -> Vec<[Vec3; 
         .collect()
 }
 
-pub(crate) fn build_vertices(
+pub(crate) fn build_vertices_ex(
     parts: &[Part],
     ground: &ResolvedGround,
     scene_center: DVec3,
     cam_eye: DVec3,
-) -> (Vec<Vertex>, Vec<Vertex>) {
+) -> (Vec<Vertex>, Vec<Vertex>, Vec<Vertex>) {
     let mut opaque = Vec::new();
-    let mut fx_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
+    let mut fx_alpha_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
+    let mut fx_add_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
 
     for part in parts {
         let mat = &part.material;
-        let is_fx = mat.role == PartRole::Fx || mat.opacity < 0.999 || mat.transmission > 0.05;
+        let is_add = mat.additive;
+        let is_fx = is_add || mat.role == PartRole::Fx || mat.opacity < 0.999 || mat.transmission > 0.05;
         let emissive = [
             mat.emissive_color[0] * mat.emissive_strength,
             mat.emissive_color[1] * mat.emissive_strength,
@@ -767,9 +896,12 @@ pub(crate) fn build_vertices(
                 emissive,
                 opacity: mat.opacity,
             });
-            if is_fx {
+            if is_add {
                 let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
-                fx_tris.push((centroid.distance_squared(cam_eye), tri));
+                fx_add_tris.push((centroid.distance_squared(cam_eye), tri));
+            } else if is_fx {
+                let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
+                fx_alpha_tris.push((centroid.distance_squared(cam_eye), tri));
             } else {
                 opaque.extend_from_slice(&tri);
             }
@@ -777,8 +909,10 @@ pub(crate) fn build_vertices(
     }
 
     // Back-to-front ordering for translucent/FX triangles.
-    fx_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let fx: Vec<Vertex> = fx_tris.into_iter().flat_map(|(_, t)| t).collect();
+    fx_alpha_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fx_add_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let fx_alpha: Vec<Vertex> = fx_alpha_tris.into_iter().flat_map(|(_, t)| t).collect();
+    let fx_add: Vec<Vertex> = fx_add_tris.into_iter().flat_map(|(_, t)| t).collect();
 
     if ground.enabled {
         let half = ground.size * 0.5;
@@ -807,7 +941,18 @@ pub(crate) fn build_vertices(
         opaque.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
     }
 
-    (opaque, fx)
+    (opaque, fx_alpha, fx_add)
+}
+
+#[cfg(test)]
+pub(crate) fn build_vertices(
+    parts: &[Part],
+    ground: &ResolvedGround,
+    scene_center: DVec3,
+    cam_eye: DVec3,
+) -> (Vec<Vertex>, Vec<Vertex>) {
+    let (opaque, fx_alpha, _) = build_vertices_ex(parts, ground, scene_center, cam_eye);
+    (opaque, fx_alpha)
 }
 
 fn create_tex(
@@ -944,7 +1089,8 @@ fn render_realtime_inner(
         (0.0f32, Mat4::IDENTITY)
     };
 
-    let (opaque_verts, fx_verts) = build_vertices(parts, &ground, scene_center, eye);
+    let (opaque_verts, fx_verts, fx_add_verts) =
+        build_vertices_ex(parts, &ground, scene_center, eye);
     let opaque_vbuf = (!opaque_verts.is_empty()).then(|| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("opaque_vbuf"),
@@ -956,6 +1102,13 @@ fn render_realtime_inner(
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fx_vbuf"),
             contents: bytemuck::cast_slice(&fx_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    });
+    let fx_add_vbuf = (!fx_add_verts.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fx_add_vbuf"),
+            contents: bytemuck::cast_slice(&fx_add_verts),
             usage: wgpu::BufferUsages::VERTEX,
         })
     });
@@ -1318,6 +1471,13 @@ fn render_realtime_inner(
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..fx_verts.len() as u32, 0..1);
         }
+
+        if let Some(ref vb) = fx_add_vbuf {
+            pass.set_pipeline(&ctx.pbr_additive_pipeline);
+            pass.set_bind_group(0, &pbr_bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..fx_add_verts.len() as u32, 0..1);
+        }
     }
 
     // Pass 3: Volumetric height + distance fog
@@ -1510,6 +1670,595 @@ pub fn render_realtime_rgb24(
         render_realtime_inner(parts, lookdev, width, height, opts_json)?;
     let meta = format_meta("", width, height, fg_count, ms, adapter)?;
     Ok((rgb, meta))
+}
+
+fn write_rgb8_png(path: &str, rgb: &[u8], width: u32, height: u32) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
+        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
+fn hsv_to_rgb8(h: f64, s: f64, v: f64) -> [u8; 3] {
+    let h6 = (h.rem_euclid(1.0)) * 6.0;
+    let sector = h6.floor() as i32;
+    let f = h6 - f64::from(sector);
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match sector % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [
+        (r * 255.0).round().clamp(1.0, 255.0) as u8,
+        (g * 255.0).round().clamp(1.0, 255.0) as u8,
+        (b * 255.0).round().clamp(1.0, 255.0) as u8,
+    ]
+}
+
+fn compute_camera_matrices(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    width: u32,
+    height: u32,
+) -> (Mat4, Mat4, f64, f64) {
+    let (_scene_lo, _scene_hi, scene_center, scene_radius) = scene_bounds(parts);
+    let aspect = f64::from(width) / f64::from(height);
+    let cam = resolve_camera(&lookdev.camera, parts, aspect);
+    let eye = DVec3::from_array(cam.eye);
+    let target = DVec3::from_array(cam.target);
+    let up = DVec3::from_array(cam.up);
+    let d_eye = (eye - scene_center).length().max(scene_radius);
+    let view = glam::camera::rh::view::look_at_mat4(eye.as_vec3(), target.as_vec3(), up.as_vec3());
+    let proj = if cam.ortho {
+        let half_h = (d_eye * (cam.fov_y_rad * 0.5).tan()) as f32;
+        let half_w = half_h * aspect as f32;
+        glam::camera::rh::proj::directx::orthographic(
+            -half_w,
+            half_w,
+            -half_h,
+            half_h,
+            cam.near as f32,
+            cam.far as f32,
+        )
+    } else {
+        glam::camera::rh::proj::directx::perspective(
+            cam.fov_y_rad as f32,
+            aspect as f32,
+            cam.near as f32,
+            cam.far as f32,
+        )
+    };
+    (view, proj * view, cam.near, cam.far)
+}
+
+fn build_vision_vertices(
+    parts: &[Part],
+    include_fx: bool,
+    id_colors: Option<&[[u8; 3]]>,
+) -> Vec<Vertex> {
+    let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
+    let mut verts = Vec::new();
+    for (pi, part) in parts.iter().enumerate() {
+        if !include_fx && has_solid && part.material.role == PartRole::Fx {
+            continue;
+        }
+        let color = if let Some(palette) = id_colors {
+            let c = palette[pi];
+            [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+        } else {
+            part.material.base_color
+        };
+        let normals = compute_split_normals(part, CREASE_ANGLE_DEG);
+        for (fi, f) in part.faces.iter().enumerate() {
+            let corners = part.corners(f);
+            let nrms = normals[fi];
+            for k in 0..3 {
+                verts.push(Vertex {
+                    pos: corners[k].as_vec3().to_array(),
+                    is_fg: 1.0,
+                    normal: nrms[k].to_array(),
+                    roughness: 1.0,
+                    base_color: color,
+                    metallic: 0.0,
+                    emissive: [0.0; 3],
+                    opacity: 1.0,
+                });
+            }
+        }
+    }
+    verts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vision_pass(
+    verts: &[Vertex],
+    view: Mat4,
+    view_proj: Mat4,
+    params: [f32; 4],
+    clear_color: wgpu::Color,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, usize, f64, String), String> {
+    if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
+        return Err(format!(
+            "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
+        ));
+    }
+    let started = Instant::now();
+    let ctx = gpu()?.lock().map_err(|_| "wgpu context mutex poisoned".to_string())?;
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+
+    let vbuf = (!verts.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vision_vbuf"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    });
+    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("vision_ubuf"),
+        contents: bytemuck::bytes_of(&VisionUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            params,
+        }),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vision_bg"),
+        layout: &ctx.vision_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ubuf.as_entire_binding(),
+        }],
+    });
+    let color_tex = create_tex(
+        device,
+        "vision_color",
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth_tex = create_tex(
+        device,
+        "vision_depth",
+        width,
+        height,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_view = depth_tex.create_view(&Default::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("vision_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vision_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if let Some(ref vb) = vbuf {
+            pass.set_pipeline(&ctx.vision_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..verts.len() as u32, 0..1);
+        }
+    }
+
+    let padded_row = aligned_bytes_per_row(width, 4);
+    let read_size = u64::from(padded_row) * u64::from(height);
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vision_readback"),
+        size: read_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let raw = read_buffer(device, &read_buf)?;
+    let row_len = (width * 4) as usize;
+    let padded_usize = padded_row as usize;
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut fg_count: usize = 0;
+    for y in 0..height as usize {
+        let base = y * padded_usize;
+        let row = &raw[base..base + row_len];
+        for x in 0..width as usize {
+            let p = x * 4;
+            rgb.extend_from_slice(&row[p..p + 3]);
+            if row[p + 3] >= 128 {
+                fg_count += 1;
+            }
+        }
+    }
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    Ok((rgb, fg_count, ms, ctx.adapter_name.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_depth_map(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+    near: Option<f64>,
+    far: Option<f64>,
+    invert: bool,
+) -> Result<String, String> {
+    let (view, view_proj, cam_near, cam_far) = compute_camera_matrices(parts, lookdev, width, height);
+    let verts = build_vision_vertices(parts, false, None);
+
+    let (mut min_d, mut max_d) = (f32::INFINITY, f32::NEG_INFINITY);
+    for v in &verts {
+        let vp = view * glam::Vec4::new(v.pos[0], v.pos[1], v.pos[2], 1.0);
+        let d = -vp.z;
+        if d > 0.0 && d.is_finite() {
+            min_d = min_d.min(d);
+            max_d = max_d.max(d);
+        }
+    }
+    let (near_d, far_d) = match (near, far) {
+        (Some(n), Some(f)) => {
+            if !(n.is_finite() && f.is_finite() && n >= 0.0 && f > n) {
+                return Err(format!("depth near/far must satisfy 0 <= near < far, got {n}/{f}"));
+            }
+            (n as f32, f as f32)
+        }
+        (Some(n), None) => {
+            let f = if max_d.is_finite() && max_d as f64 > n {
+                max_d as f64 * 1.02
+            } else {
+                cam_far.max(n + 1.0)
+            };
+            (n as f32, f as f32)
+        }
+        (None, Some(f)) => {
+            let n = if min_d.is_finite() && (min_d as f64) < f {
+                min_d as f64 * 0.98
+            } else {
+                cam_near.min(f * 0.5).max(1e-5)
+            };
+            (n as f32, f as f32)
+        }
+        (None, None) => {
+            if min_d.is_finite() && max_d.is_finite() {
+                let span = (max_d - min_d).max(1e-4);
+                ((min_d - span * 0.02).max(1e-5), max_d + span * 0.02)
+            } else {
+                (cam_near as f32, cam_far as f32)
+            }
+        }
+    };
+
+    let clear = if invert {
+        wgpu::Color::TRANSPARENT
+    } else {
+        wgpu::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }
+    };
+    let (rgb, fg_count, ms, adapter) = run_vision_pass(
+        &verts,
+        view,
+        view_proj,
+        [near_d, far_d, if invert { 1.0 } else { 0.0 }, 0.0],
+        clear,
+        width,
+        height,
+    )?;
+    write_rgb8_png(path, &rgb, width, height)?;
+
+    let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "depth_map",
+        "mode": "vision",
+        "path": path,
+        "width": width,
+        "height": height,
+        "near": (near_d as f64 * 1e6).round() / 1e6,
+        "far": (far_d as f64 * 1e6).round() / 1e6,
+        "invert": invert,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+pub fn render_normal_map(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+    space: &str,
+) -> Result<String, String> {
+    let mode_f = match space {
+        "camera" => 1.0,
+        "world" => 2.0,
+        other => return Err(format!("normal map space must be 'camera' or 'world', got '{other}'")),
+    };
+    let (view, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
+    let verts = build_vision_vertices(parts, false, None);
+    let (rgb, fg_count, ms, adapter) = run_vision_pass(
+        &verts,
+        view,
+        view_proj,
+        [0.0, 1.0, 0.0, mode_f],
+        wgpu::Color::TRANSPARENT,
+        width,
+        height,
+    )?;
+    write_rgb8_png(path, &rgb, width, height)?;
+
+    let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "normal_map",
+        "mode": "vision",
+        "space": space,
+        "path": path,
+        "width": width,
+        "height": height,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+pub fn render_id_mask(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let (view, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
+    let mut palette = Vec::with_capacity(parts.len());
+    let mut used = std::collections::HashSet::new();
+    let mut legend = serde_json::Map::new();
+    const GOLDEN: f64 = 0.618_033_988_749_895;
+
+    let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
+    for (i, part) in parts.iter().enumerate() {
+        let mut h = (i as f64 * GOLDEN).rem_euclid(1.0);
+        let mut s = 0.78 - 0.14 * ((i / 12) % 3) as f64;
+        let v = 0.92 - 0.12 * ((i / 36) % 3) as f64;
+        let mut rgb = hsv_to_rgb8(h, s, v);
+        while !used.insert(rgb) {
+            h = (h + 0.037).rem_euclid(1.0);
+            s = (s * 0.95).max(0.35);
+            rgb = hsv_to_rgb8(h, s, v);
+        }
+        palette.push(rgb);
+        if !has_solid || part.material.role == PartRole::Solid {
+            legend.insert(
+                part.name.clone(),
+                serde_json::Value::String(format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])),
+            );
+        }
+    }
+
+    let verts = build_vision_vertices(parts, false, Some(&palette));
+    let (rgb, fg_count, ms, adapter) = run_vision_pass(
+        &verts,
+        view,
+        view_proj,
+        [0.0, 1.0, 0.0, 3.0],
+        wgpu::Color::TRANSPARENT,
+        width,
+        height,
+    )?;
+    write_rgb8_png(path, &rgb, width, height)?;
+
+    let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "id_mask",
+        "mode": "vision",
+        "path": path,
+        "width": width,
+        "height": height,
+        "legend": legend,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+pub fn render_clay_pass(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let clay_mat = crate::lookdev::Material::from_preset("matte_clay")?;
+    let clay_parts: Vec<Part> = parts
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            if p.material.role == PartRole::Solid {
+                p.material = clay_mat.clone();
+            }
+            p
+        })
+        .collect();
+    let (rgb, fg_count, ms, adapter) =
+        render_realtime_inner(&clay_parts, lookdev, width, height, "{}")?;
+    write_rgb8_png(path, &rgb, width, height)?;
+    let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "clay_pass",
+        "mode": "vision",
+        "path": path,
+        "width": width,
+        "height": height,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_contact_sheet(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    cols: u32,
+    rows: u32,
+    tile_w: u32,
+    tile_h: u32,
+    elevation_deg: f64,
+) -> Result<String, String> {
+    if !(1..=16).contains(&cols) || !(1..=16).contains(&rows) {
+        return Err(format!("contact sheet cols/rows must be 1..=16, got {cols}x{rows}"));
+    }
+    if !(16..=1024).contains(&tile_w) || !(16..=1024).contains(&tile_h) {
+        return Err(format!("contact sheet tile size must be 16..=1024, got {tile_w}x{tile_h}"));
+    }
+    if !(elevation_deg.is_finite() && (-89.0..=89.0).contains(&elevation_deg)) {
+        return Err(format!("elevation_deg must be in -89..=89, got {elevation_deg:?}"));
+    }
+    let sheet_w = cols.saturating_mul(tile_w);
+    let sheet_h = rows.saturating_mul(tile_h);
+    if sheet_w > 8192 || sheet_h > 8192 {
+        return Err(format!("contact sheet dimensions {sheet_w}x{sheet_h} exceed 8192 limit"));
+    }
+
+    let started = Instant::now();
+    let total_views = (cols * rows) as usize;
+    let aspect = f64::from(tile_w) / f64::from(tile_h);
+    let base_cam = resolve_camera(&lookdev.camera, parts, aspect);
+    let target = DVec3::from_array(base_cam.target);
+    let dist = (DVec3::from_array(base_cam.eye) - target).length().max(1e-3);
+    let el = elevation_deg.to_radians();
+
+    let mut canvas = vec![24u8; (sheet_w * sheet_h * 3) as usize];
+    let mut total_fg: usize = 0;
+    let mut adapter_name = String::new();
+
+    for k in 0..total_views {
+        let az = std::f64::consts::TAU * k as f64 / total_views as f64;
+        let eye = target
+            + DVec3::new(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()) * dist;
+        let mut view_ld = lookdev.clone();
+        view_ld.camera.position = Some(eye.to_array());
+        view_ld.camera.target = Some(target.to_array());
+        let (tile_rgb, fg, _, adapter) =
+            render_realtime_inner(parts, &view_ld, tile_w, tile_h, "{}")?;
+        total_fg += fg;
+        adapter_name = adapter;
+
+        let col = (k as u32) % cols;
+        let row = (k as u32) / cols;
+        let ox = (col * tile_w) as usize;
+        let oy = (row * tile_h) as usize;
+        let sw = sheet_w as usize;
+        let tw = tile_w as usize;
+        for y in 0..tile_h as usize {
+            let src = y * tw * 3;
+            let dst = ((oy + y) * sw + ox) * 3;
+            canvas[dst..dst + tw * 3].copy_from_slice(&tile_rgb[src..src + tw * 3]);
+        }
+    }
+
+    // Crisp 1-pixel divider grid between tiles.
+    let divider = [42u8, 46, 56];
+    let sw = sheet_w as usize;
+    for c in 1..cols {
+        let x = (c * tile_w) as usize;
+        for y in 0..sheet_h as usize {
+            let p = (y * sw + x) * 3;
+            canvas[p..p + 3].copy_from_slice(&divider);
+        }
+    }
+    for r in 1..rows {
+        let y = (r * tile_h) as usize;
+        for x in 0..sw {
+            let p = (y * sw + x) * 3;
+            canvas[p..p + 3].copy_from_slice(&divider);
+        }
+    }
+
+    write_rgb8_png(path, &canvas, sheet_w, sheet_h)?;
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let total_px = (u64::from(sheet_w) * u64::from(sheet_h)).max(1) as f64;
+    let coverage = (100.0 * total_fg as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "contact_sheet",
+        "mode": "vision",
+        "path": path,
+        "cols": cols,
+        "rows": rows,
+        "tile_width": tile_w,
+        "tile_height": tile_h,
+        "width": sheet_w,
+        "height": sheet_h,
+        "views": total_views,
+        "elevation_deg": elevation_deg,
+        "is_blank": total_fg == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter_name,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

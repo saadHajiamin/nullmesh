@@ -81,6 +81,110 @@ pub fn cylinder(name: String, r: f64, h: f64, segments: u32) -> Part {
     Part { name, positions, faces, material: Material::default() }
 }
 
+/// Closed watertight heightfield slab centered on XY = (0, 0) with perimeter skirt and bottom cap.
+/// `heights` must have `(res_x + 1) * (res_y + 1)` row-major (`j * (res_x + 1) + i`) elevations strictly above `base_z`.
+pub fn terrain_slab(
+    name: String,
+    width: f64,
+    depth: f64,
+    res_x: usize,
+    res_y: usize,
+    heights: &[f64],
+    base_z: f64,
+) -> Result<Part, String> {
+    if res_x < 1 || res_y < 1 {
+        return Err(format!("terrain resolution must be >= 1, got {res_x}x{res_y}"));
+    }
+    if !(width.is_finite() && width > 0.0 && depth.is_finite() && depth > 0.0) {
+        return Err("terrain width and depth must be finite positive numbers".to_string());
+    }
+    if !base_z.is_finite() {
+        return Err("terrain base_z must be finite".to_string());
+    }
+    let cols = res_x + 1;
+    let rows = res_y + 1;
+    let expected = cols * rows;
+    if heights.len() != expected {
+        return Err(format!(
+            "terrain heights length {} does not match grid {cols}x{rows} ({expected})",
+            heights.len()
+        ));
+    }
+    for &h in heights {
+        if !h.is_finite() {
+            return Err("terrain heights must all be finite".to_string());
+        }
+        if h <= base_z {
+            return Err(format!("terrain height {h} must be strictly above base_z {base_z}"));
+        }
+    }
+
+    let x0 = -width * 0.5;
+    let y0 = -depth * 0.5;
+    let dx = width / res_x as f64;
+    let dy = depth / res_y as f64;
+
+    let mut positions = Vec::with_capacity(expected + 2 * (res_x + res_y) + 1);
+    for j in 0..rows {
+        let y = y0 + dy * j as f64;
+        for i in 0..cols {
+            let x = x0 + dx * i as f64;
+            positions.push(DVec3::new(x, y, heights[j * cols + i]));
+        }
+    }
+
+    let top_idx = |i: usize, j: usize| -> u32 { (j * cols + i) as u32 };
+    let mut faces = Vec::with_capacity(res_x * res_y * 2 + 6 * (res_x + res_y));
+    for j in 0..res_y {
+        for i in 0..res_x {
+            let a = top_idx(i, j);
+            let b = top_idx(i + 1, j);
+            let c = top_idx(i + 1, j + 1);
+            let d = top_idx(i, j + 1);
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+        }
+    }
+
+    // Perimeter ring ordered CCW around boundary so top edges run t0 -> t1.
+    let mut perim_top = Vec::with_capacity(2 * (res_x + res_y));
+    for i in 0..res_x {
+        perim_top.push(top_idx(i, 0));
+    }
+    for j in 0..res_y {
+        perim_top.push(top_idx(res_x, j));
+    }
+    for i in (1..=res_x).rev() {
+        perim_top.push(top_idx(i, res_y));
+    }
+    for j in (1..=res_y).rev() {
+        perim_top.push(top_idx(0, j));
+    }
+
+    let mut perim_bot = Vec::with_capacity(perim_top.len());
+    for &t in &perim_top {
+        let p = positions[t as usize];
+        perim_bot.push(positions.len() as u32);
+        positions.push(DVec3::new(p.x, p.y, base_z));
+    }
+    let bot_center = positions.len() as u32;
+    positions.push(DVec3::new(0.0, 0.0, base_z));
+
+    let p_len = perim_top.len();
+    for k in 0..p_len {
+        let kn = (k + 1) % p_len;
+        let (t0, b0) = (perim_top[k], perim_bot[k]);
+        let (t1, b1) = (perim_top[kn], perim_bot[kn]);
+        // Skirt quad closes top edge t0 -> t1 with twin t1 -> t0, outward normal.
+        faces.push([t1, t0, b0]);
+        faces.push([t1, b0, b1]);
+        // Bottom cap closes skirt bottom edge b0 -> b1 with twin b1 -> b0, normal -Z.
+        faces.push([bot_center, b1, b0]);
+    }
+
+    Ok(Part { name, positions, faces, material: Material::default() })
+}
+
 pub enum Transform {
     Translate(DVec3),
     /// Euler degrees, applied X then Y then Z about the pivot.
@@ -112,7 +216,7 @@ pub fn transform(parts: &mut [Part], targets: &[usize], t: &Transform) {
 }
 
 /// Closed and consistently oriented: every directed edge occurs once and has one twin.
-fn is_watertight(part: &Part) -> bool {
+pub fn is_watertight(part: &Part) -> bool {
     let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
     for &[a, b, c] in &part.faces {
         for edge in [(a, b), (b, c), (c, a)] {

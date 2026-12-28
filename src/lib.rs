@@ -19,6 +19,7 @@ use std::collections::HashMap;
 /// Largest accepted size or offset; keeps the math finite.
 const LIMIT: f64 = 1e6;
 const MAX_COPIES: usize = 2000;
+type RayHit = Option<(f64, [f64; 3])>;
 
 fn err(message: impl Into<String>) -> PyErr {
     PyValueError::new_err(message.into())
@@ -669,6 +670,208 @@ impl Scene {
         self.require_parts()?;
         py.detach(|| io::write_stl(&self.parts, path, factor)).map_err(err)
     }
+
+    // --- Milestone 5: Role/blend, terrain/hull, layout analysis, vision passes, blueprint SVG ---
+
+    fn set_role(&mut self, target: &str, role: &str) -> PyResult<()> {
+        let parsed = match role.to_ascii_lowercase().as_str() {
+            "solid" => lookdev::PartRole::Solid,
+            "fx" => lookdev::PartRole::Fx,
+            other => return Err(err(format!("role must be 'solid' or 'fx', got '{other}'"))),
+        };
+        for i in self.targets(target)? {
+            self.parts[i].material.role = parsed;
+        }
+        Ok(())
+    }
+
+    fn set_additive(&mut self, target: &str, additive: bool) -> PyResult<()> {
+        for i in self.targets(target)? {
+            self.parts[i].material.additive = additive;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (width, depth, res_x, res_y, heights, base_z=0.0, name=None))]
+    fn add_terrain_mesh(
+        &mut self,
+        width: f64,
+        depth: f64,
+        res_x: usize,
+        res_y: usize,
+        heights: Vec<f64>,
+        base_z: f64,
+        name: Option<String>,
+    ) -> PyResult<()> {
+        positive(&[("width", width), ("depth", depth)])?;
+        let name = self.new_name(name, "terrain")?;
+        let part = mesh::terrain_slab(name, width, depth, res_x, res_y, &heights, base_z)
+            .map_err(err)?;
+        self.parts.push(part);
+        Ok(())
+    }
+
+    #[pyo3(signature = (points, name=None))]
+    fn add_convex_hull(&mut self, points: Vec<[f64; 3]>, name: Option<String>) -> PyResult<()> {
+        let pts: Vec<DVec3> = points.into_iter().map(DVec3::from_array).collect();
+        for &p in &pts {
+            finite(p)?;
+        }
+        let name = self.new_name(name, "hull")?;
+        self.push(csg::hull(name, &pts))
+    }
+
+    #[pyo3(signature = (target="all", fill=0.68))]
+    fn auto_reframe(&mut self, target: &str, fill: f64) -> PyResult<()> {
+        if target != "all" {
+            let _ = self.targets(target)?;
+        }
+        if !(fill.is_finite() && (0.1..=0.98).contains(&fill)) {
+            return Err(err(format!("fill must be between 0.1 and 0.98, got {fill:?}")));
+        }
+        self.lookdev.camera.target_part = target.to_string();
+        self.lookdev.camera.position = None;
+        self.lookdev.camera.target = None;
+        self.lookdev.camera.fill = fill;
+        self.lookdev.camera.frame_focal_mm = self.lookdev.camera.focal_length_mm;
+        Ok(())
+    }
+
+    fn measure_clearance_json(&self, py: Python<'_>, a: &str, b: &str) -> PyResult<String> {
+        let a_idx = self.targets(a)?;
+        let b_idx = self.targets(b)?;
+        let parts = &self.parts;
+        py.detach(|| analysis::measure_clearance_json(parts, a, &a_idx, b, &b_idx))
+            .map_err(err)
+    }
+
+    fn solid_bounds(&self) -> PyResult<([f64; 3], [f64; 3])> {
+        if self.parts.is_empty() {
+            return Err(err("scene is empty; add a shape first"));
+        }
+        let has_solid = self.parts.iter().any(|p| p.material.role == lookdev::PartRole::Solid);
+        let (lo, hi) = mesh::bounds(
+            self.parts
+                .iter()
+                .filter(|p| !has_solid || p.material.role == lookdev::PartRole::Solid)
+                .flat_map(|p| p.positions.iter().copied()),
+        );
+        Ok((lo.to_array(), hi.to_array()))
+    }
+
+    fn raycast_surface_z(&self, target: &str, x: f64, y: f64) -> PyResult<RayHit> {
+        let idxs = self.targets(target)?;
+        Ok(analysis::raycast_surface_z(&self.parts, &idxs, x, y))
+    }
+
+    fn raycast_surface_points(
+        &self,
+        py: Python<'_>,
+        target: &str,
+        points: Vec<(f64, f64)>,
+    ) -> PyResult<Vec<RayHit>> {
+        let idxs = self.targets(target)?;
+        let parts = &self.parts;
+        Ok(py.detach(|| analysis::raycast_surface_points(parts, &idxs, &points)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path, width, height, near=None, far=None, invert=true))]
+    fn render_depth_map(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        width: u32,
+        height: u32,
+        near: Option<f64>,
+        far: Option<f64>,
+        invert: bool,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_depth_map(parts, lookdev, path, width, height, near, far, invert))
+            .map_err(err)
+    }
+
+    #[pyo3(signature = (path, width, height, space="camera"))]
+    fn render_normal_map(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        width: u32,
+        height: u32,
+        space: &str,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_normal_map(parts, lookdev, path, width, height, space))
+            .map_err(err)
+    }
+
+    fn render_id_mask(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        width: u32,
+        height: u32,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_id_mask(parts, lookdev, path, width, height))
+            .map_err(err)
+    }
+
+    fn render_clay_pass(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        width: u32,
+        height: u32,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_clay_pass(parts, lookdev, path, width, height))
+            .map_err(err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (path, cols, rows, tile_w, tile_h, elevation_deg=25.0))]
+    fn render_contact_sheet(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        cols: u32,
+        rows: u32,
+        tile_w: u32,
+        tile_h: u32,
+        elevation_deg: f64,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| {
+            wgpu_render::render_contact_sheet(
+                parts,
+                lookdev,
+                path,
+                cols,
+                rows,
+                tile_w,
+                tile_h,
+                elevation_deg,
+            )
+        })
+        .map_err(err)
+    }
+
+    #[pyo3(signature = (path, units_str="m", scale=None))]
+    fn export_blueprint_svg(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        units_str: &str,
+        scale: Option<f64>,
+    ) -> PyResult<String> {
+        self.require_parts()?;
+        let parts = &self.parts;
+        py.detach(|| io::export_blueprint_svg(parts, path, units_str, scale))
+            .map_err(err)
+    }
 }
 
 #[pyfunction]
@@ -684,9 +887,21 @@ fn linear_rgba_to_srgb_rgb24(
     Ok(PyBytes::new(py, &rgb).unbind())
 }
 
+#[pyfunction]
+#[pyo3(signature = (path_a, path_b, diff_out=None))]
+fn compare_render(
+    py: Python<'_>,
+    path_a: &str,
+    path_b: &str,
+    diff_out: Option<&str>,
+) -> PyResult<String> {
+    py.detach(|| io::compare_render(path_a, path_b, diff_out)).map_err(err)
+}
+
 #[pymodule]
 fn _nullmesh(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scene>()?;
     m.add_function(wrap_pyfunction!(linear_rgba_to_srgb_rgb24, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_render, m)?)?;
     Ok(())
 }

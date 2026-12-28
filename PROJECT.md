@@ -94,8 +94,8 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 | M1/M2A | Baseline Core + Lazy Packs | Existing Phase 1 v2 + Phase 2A (`fd2b23e`, 62/62 pytest) | none | DONE |
 | M2B | RenderBackend, Lookdev & Headless `wgpu` | Features 1–4; exit criteria: single pipe renders 1080p PNG (`matte_obsidian`, `dramatic_rim`, `add_volumetric_fog`, `3/4_hero`) with JSON metadata, zero Blender/GUI deps | M2A | DONE (`7fc8688`, 9 Rust + 85 pytest pass, 234ms warm / 540ms cold 1080p) |
 | M3 | YAML Macros, `--assert`, FastMCP & `AGENTS.md` | Features 5–8; exit criteria: MCP stdio agent builds multi-part model, snapshots, fixes failed `--assert`, saves lookdev macro, exports watertight GLB/STL | M2B | DONE (`730faa8`, 14 Rust + 93 pytest pass, MCP 623 tok, AGENTS 695 tok) |
-| M4 | Mitsuba 3 Pathtrace, `--detach` & Motion | Features 9–11; exit criteria: `eval --detach` runs 36-frame realtime (and pathtrace verified) turntable, polls to completion, outputs smooth MP4 (plus WebM verified) | M2B, M3 | IN_PROGRESS |
-| M5 | Domain Packs, Vision Passes & Packaging | Features 12–17; all 5 packs lazy-loaded matching `registry.PACKS`, vision/RMSE passes without NumPy/Pillow, maturin wheel verified | M2B, M3, M4 | PLANNED |
+| M4 | Mitsuba 3 Pathtrace, `--detach` & Motion | Features 9–11; exit criteria: `eval --detach` runs 36-frame realtime (and pathtrace verified) turntable, polls to completion, outputs smooth MP4 (plus WebM verified) | M2B, M3 | DONE (`110b02c`, 16 Rust + 102 pytest pass, 36-frame MP4 2.16s, 0.001% coverage parity) |
+| M5 | Domain Packs, Vision Passes & Packaging | Features 12–17; all 5 packs lazy-loaded matching `registry.PACKS`, vision/RMSE passes without NumPy/Pillow, maturin wheel verified | M2B, M3, M4 | IN_PROGRESS |
 | Final | Whole-Project Verification | Clean full pytest + cargo test + cargo clippy + cargo tree zero-GUI check + Exit Criteria re-run + git hygiene | M5 | PLANNED |
 
 ## Interface Contracts

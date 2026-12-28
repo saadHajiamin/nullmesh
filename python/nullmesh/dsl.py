@@ -124,7 +124,7 @@ def check(call, stage, position=None):
         else:
             _literal(arg, fail)
     for keyword in call.keywords:
-        if takes == "tools" and keyword.arg == "tool":
+        if takes == "tools" and keyword.arg in ("tool", "shape"):
             check_tool(keyword.value)
         else:
             _literal(keyword.value, fail)

@@ -29,6 +29,39 @@ PACKS = {
     "standoff": "cad",
     "vent_grille": "cad",
     "exploded_view": "mograph",
+    # fx (5)
+    "add_god_rays": "fx",
+    "add_dust_motes": "fx",
+    "add_rain_particles": "fx",
+    "add_laser_beam": "fx",
+    "add_particle_shell": "fx",
+    # arch (6)
+    "add_wall": "arch",
+    "cut_window": "arch",
+    "cut_doorway": "arch",
+    "add_staircase": "arch",
+    "add_city_block": "arch",
+    "add_road": "arch",
+    # nature (5)
+    "add_terrain": "nature",
+    "scatter_on_surface": "nature",
+    "add_puddles": "nature",
+    "add_moss": "nature",
+    "add_rubble": "nature",
+    # vision (6)
+    "render_depth_map": "vision",
+    "render_normal_map": "vision",
+    "render_id_mask": "vision",
+    "render_clay_pass": "vision",
+    "render_contact_sheet": "vision",
+    "compare_render": "vision",
+    # layout (6)
+    "snap_to_floor": "layout",
+    "stack_vertical": "layout",
+    "check_collision": "layout",
+    "measure_clearance": "layout",
+    "auto_reframe": "layout",
+    "export_blueprint": "layout",
 }
 
 

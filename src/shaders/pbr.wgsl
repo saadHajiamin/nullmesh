@@ -276,3 +276,25 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
     out.mask = vec4<f32>(is_fg, is_fg, is_fg, is_fg);
     return out;
 }
+
+@fragment
+fn fs_additive(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
+    var n = normalize(in.world_normal);
+    if (!front_facing) {
+        n = -n;
+    }
+    let v = normalize(u.cam_pos.xyz - in.world_pos);
+    let n_dot_v = max(dot(n, v), 0.0);
+    let opacity = clamp(in.params.z, 0.0, 1.0);
+    let is_fg = in.params.w;
+
+    // Soft volumetric falloff on low-emission shafts/particles; crisp solid core on high-emission lasers.
+    let em_mag = length(in.emissive);
+    let edge_falloff = select(pow(n_dot_v, 1.8), 1.0, em_mag > 2.0);
+    let glow = select(in.base_color * 0.55 + in.emissive, in.base_color * 0.85 + in.emissive, em_mag > 2.0);
+
+    var out: FragOut;
+    out.hdr = vec4<f32>(max(glow, vec3<f32>(0.0)), clamp(opacity * edge_falloff, 0.0, 1.0));
+    out.mask = vec4<f32>(is_fg, is_fg, is_fg, is_fg * clamp(opacity, 0.0, 1.0));
+    return out;
+}

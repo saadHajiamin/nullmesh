@@ -92,8 +92,8 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
 | M1/M2A | Baseline Core + Lazy Packs | Existing Phase 1 v2 + Phase 2A (`fd2b23e`, 62/62 pytest) | none | DONE |
-| M2B | RenderBackend, Lookdev & Headless `wgpu` | Features 1–4; exit criteria: single pipe renders 1080p PNG (`matte_obsidian`, `dramatic_rim`, `add_volumetric_fog`, `3/4_hero`) with JSON metadata, zero Blender/GUI deps | M2A | IN_PROGRESS |
-| M3 | YAML Macros, `--assert`, FastMCP & `AGENTS.md` | Features 5–8; exit criteria: MCP stdio agent builds multi-part model, snapshots, fixes failed `--assert`, saves lookdev macro, exports watertight GLB/STL | M2B | PLANNED |
+| M2B | RenderBackend, Lookdev & Headless `wgpu` | Features 1–4; exit criteria: single pipe renders 1080p PNG (`matte_obsidian`, `dramatic_rim`, `add_volumetric_fog`, `3/4_hero`) with JSON metadata, zero Blender/GUI deps | M2A | DONE (`7fc8688`, 9 Rust + 85 pytest pass, 234ms warm / 540ms cold 1080p) |
+| M3 | YAML Macros, `--assert`, FastMCP & `AGENTS.md` | Features 5–8; exit criteria: MCP stdio agent builds multi-part model, snapshots, fixes failed `--assert`, saves lookdev macro, exports watertight GLB/STL | M2B | IN_PROGRESS |
 | M4 | Mitsuba 3 Pathtrace, `--detach` & Motion | Features 9–11; exit criteria: `eval --detach` runs 36-frame realtime (and pathtrace verified) turntable, polls to completion, outputs smooth MP4 (plus WebM verified) | M2B, M3 | PLANNED |
 | M5 | Domain Packs, Vision Passes & Packaging | Features 12–17; all 5 packs lazy-loaded matching `registry.PACKS`, vision/RMSE passes without NumPy/Pillow, maturin wheel verified | M2B, M3, M4 | PLANNED |
 | Final | Whole-Project Verification | Clean full pytest + cargo test + cargo clippy + cargo tree zero-GUI check + Exit Criteria re-run + git hygiene | M5 | PLANNED |

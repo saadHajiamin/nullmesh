@@ -298,3 +298,17 @@ def export(state, path="model.glb"):
         written_in = "mm"
     return {"type": "export", "path": path, "written_in": written_in,
             "bytes": Path(path).stat().st_size}
+
+
+@command("state")
+def list_macros(state):
+    from . import macros
+
+    return macros.list_macros_payload()
+
+
+@command("state")
+def save_macro(state, name, pipeline, params=None, description=""):
+    from . import macros
+
+    return macros.save_macro(name, pipeline, params=params, description=description)

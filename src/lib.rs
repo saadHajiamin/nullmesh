@@ -1,3 +1,4 @@
+mod analysis;
 mod csg;
 mod io;
 mod lookdev;
@@ -616,6 +617,18 @@ impl Scene {
     fn analyze(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| serde_json::to_string(&mesh::analyze(&self.parts)))
             .map_err(|e| err(e.to_string()))
+    }
+
+    /// Uncapped list of colliding `PartRole::Solid` pairs as a JSON string.
+    fn check_collisions_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| analysis::check_collisions_json(&self.parts))
+            .map_err(err)
+    }
+
+    /// BVH inward ray-cast minimum wall thickness (in raw scene units) as a JSON string.
+    fn min_wall_thickness_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| analysis::min_wall_thickness_json(&self.parts))
+            .map_err(err)
     }
 
     /// Returns alpha coverage in percent.

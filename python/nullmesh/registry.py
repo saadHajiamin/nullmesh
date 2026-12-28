@@ -52,9 +52,15 @@ def names() -> list[str]:
 class Context:
     """What a command works on: a scene and the unit its numbers are in."""
 
-    def __init__(self, units: str = "m", scene: Scene | None = None):
+    def __init__(self, units: str = "m", scene: Scene | None = None, progress_cb=None):
         self.units = units
         self.scene = Scene() if scene is None else scene
+        self.motion = {
+            "easing": "ease_in_out",
+            "camera_track": None,
+            "part_tracks": [],
+        }
+        self.progress_cb = progress_cb
 
     def mm(self, value: float) -> float:
         """A physical size in millimeters, expressed in scene units."""

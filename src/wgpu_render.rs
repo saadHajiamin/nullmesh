@@ -18,7 +18,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-const CREASE_ANGLE_DEG: f64 = 35.0;
+pub(crate) const CREASE_ANGLE_DEG: f64 = 35.0;
 const MAX_LIGHTS: usize = 8;
 const MAX_DIM: u32 = 4096;
 
@@ -851,14 +851,13 @@ fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>, 
     Ok(data)
 }
 
-pub fn render_realtime(
+fn render_realtime_inner(
     parts: &[Part],
     lookdev: &Lookdev,
-    path: &str,
     width: u32,
     height: u32,
     opts_json: &str,
-) -> Result<String, String> {
+) -> Result<(Vec<u8>, usize, f64, String), String> {
     if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
         return Err(format!(
             "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
@@ -1454,15 +1453,20 @@ pub fn render_realtime(
         }
     }
 
-    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
-    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
-        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("cannot write '{path}': {e}"))?;
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    Ok((rgb, fg_count, ms, ctx.adapter_name.clone()))
+}
 
+fn format_meta(
+    path: &str,
+    width: u32,
+    height: u32,
+    fg_count: usize,
+    ms: f64,
+    adapter: String,
+) -> Result<String, String> {
     let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
     let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
-    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-
     serde_json::to_string(&RenderMeta {
         kind: "render",
         mode: "realtime",
@@ -1473,9 +1477,39 @@ pub fn render_realtime(
         alpha_coverage_pct: coverage,
         ms,
         backend: "wgpu",
-        adapter: ctx.adapter_name.clone(),
+        adapter,
     })
     .map_err(|e| e.to_string())
+}
+
+pub fn render_realtime(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+    opts_json: &str,
+) -> Result<String, String> {
+    let (rgb, fg_count, ms, adapter) =
+        render_realtime_inner(parts, lookdev, width, height, opts_json)?;
+    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
+        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("cannot write '{path}': {e}"))?;
+    format_meta(path, width, height, fg_count, ms, adapter)
+}
+
+pub fn render_realtime_rgb24(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    width: u32,
+    height: u32,
+    opts_json: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let (rgb, fg_count, ms, adapter) =
+        render_realtime_inner(parts, lookdev, width, height, opts_json)?;
+    let meta = format_meta("", width, height, fg_count, ms, adapter)?;
+    Ok((rgb, meta))
 }
 
 #[cfg(test)]

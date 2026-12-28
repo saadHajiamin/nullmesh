@@ -85,29 +85,46 @@ class SnapshotBackend:
         )
 
 
+def resolve_dims(res: int, explicit_w=None, explicit_h=None, even: bool = False) -> tuple[int, int]:
+    if explicit_w is None and explicit_h is None:
+        if not isinstance(res, int) or isinstance(res, bool) or res < 16 or res > 4096:
+            raise NullMeshError(f"res must be an integer between 16 and 4096, got {res!r}")
+        height = res
+        width = round(height * 16 / 9)
+        if width % 2:
+            width += 1
+    else:
+        height = res if explicit_h is None else explicit_h
+        width = round(height * 16 / 9) if explicit_w is None else explicit_w
+        if (
+            not (isinstance(width, int) and isinstance(height, int))
+            or isinstance(width, bool)
+            or isinstance(height, bool)
+        ):
+            raise NullMeshError(f"width and height must be integers, got {width!r}x{height!r}")
+    if width < 16 or height < 16 or width > 4096 or height > 4096:
+        raise NullMeshError(f"dimensions must be between 16 and 4096, got {width}x{height}")
+    if even:
+        if width % 2:
+            width += 1
+        if height % 2:
+            height += 1
+    return int(width), int(height)
+
+
 class RealtimeBackend:
     """Tier 2: Headless Rust wgpu PBR renderer (res = vertical height at 16:9)."""
 
     def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
         _prepare_png(out_path)
-        explicit_w = opts.pop("width", None)
-        explicit_h = opts.pop("height", None)
+        width, height = resolve_dims(
+            res,
+            opts.pop("width", None),
+            opts.pop("height", None),
+        )
         samples = opts.pop("samples", None)
-        if explicit_w is None and explicit_h is None:
-            if not isinstance(res, int) or isinstance(res, bool) or res < 16 or res > 4096:
-                raise NullMeshError(f"res must be an integer between 16 and 4096, got {res!r}")
-            height = res
-            width = round(height * 16 / 9)
-            if width % 2:
-                width += 1
-        else:
-            height = res if explicit_h is None else explicit_h
-            width = round(height * 16 / 9) if explicit_w is None else explicit_w
-            if not (isinstance(width, int) and isinstance(height, int)) or isinstance(width, bool) or isinstance(height, bool):
-                raise NullMeshError(f"width and height must be integers, got {width!r}x{height!r}")
-
         filtered = {k: v for k, v in opts.items() if v is not None}
-        raw = state.scene.render_realtime(out_path, int(width), int(height), json.dumps(filtered))
+        raw = state.scene.render_realtime(out_path, width, height, json.dumps(filtered))
         info = json.loads(raw)
         return RenderMetadata(
             type=info["type"],
@@ -130,12 +147,12 @@ register_backend("realtime", RealtimeBackend())
 
 def render(state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
     backend = BACKENDS.get(mode)
+    if backend is None and mode == "pathtrace":
+        from .backends.pathtrace import PathtraceBackend
+
+        backend = PathtraceBackend()
+        register_backend("pathtrace", backend)
     if backend is None:
-        avail = ", ".join(sorted(BACKENDS))
-        if mode == "pathtrace":
-            raise NullMeshError(
-                f"render mode 'pathtrace' is not registered yet (Mitsuba 3 pathtrace lands in Phase 4); "
-                f"available: {avail}"
-            )
+        avail = ", ".join(sorted(set(BACKENDS) | {"pathtrace"}))
         raise NullMeshError(f"unknown render mode {mode!r}; available: {avail}")
     return backend.render(state, mode, res, out_path, **opts)

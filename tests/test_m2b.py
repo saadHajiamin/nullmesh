@@ -373,9 +373,13 @@ def test_render_modes_empty_scene_glass_and_units(tmp_path):
     assert meta["width"] == 512 and meta["height"] == 512 and meta["backend"] == "cpu"
     assert decode_png(snap_path)[:2] == (512, 512)
 
-    # mode="pathtrace" fails with actionable Phase 4 message
-    pt = s.eval(f'render("{(tmp_path / "pt.png").as_posix()}", mode="pathtrace")')
-    assert not pt["ok"] and "Phase 4" in pt["error"] and "Mitsuba" in pt["error"]
+    # mode="pathtrace" now delegates lazily to the Phase 4 Mitsuba 3 backend
+    pt_path = tmp_path / "pt.png"
+    pt = s.eval(f'render("{pt_path.as_posix()}", mode="pathtrace", res=120, samples=4)')
+    assert pt["ok"], pt
+    pt_meta = pt["outputs"][0]
+    assert pt_meta["mode"] == "pathtrace" and pt_meta["backend"] == "mitsuba"
+    assert not pt_meta["is_blank"] and decode_png(pt_path)[:2] == (214, 120)
 
     # Empty scene renders cleanly as blank
     empty_path = tmp_path / "empty.png"

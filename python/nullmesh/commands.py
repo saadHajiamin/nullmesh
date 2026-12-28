@@ -312,3 +312,97 @@ def save_macro(state, name, pipeline, params=None, description=""):
     from . import macros
 
     return macros.save_macro(name, pipeline, params=params, description=description)
+
+
+# Motion commands (persistent and undoable, rejected inside nested shapes).
+
+@command("lookdev")
+def set_easing(ctx, curve="ease_in_out"):
+    from . import motion
+
+    motion.set_easing(ctx, curve=curve)
+
+
+@command("lookdev")
+def orbit_camera(ctx, radius=None, elevation_deg=25.0, start_deg=0.0, end_deg=360.0, frames=36):
+    from . import motion
+
+    motion.orbit_camera(
+        ctx,
+        radius=radius,
+        elevation_deg=elevation_deg,
+        start_deg=start_deg,
+        end_deg=end_deg,
+        frames=frames,
+    )
+
+
+@command("lookdev")
+def flythrough_path(ctx, points, look_at=None, frames=36):
+    from . import motion
+
+    motion.flythrough_path(ctx, points=points, look_at=look_at, frames=frames)
+
+
+@command("lookdev")
+def assemble_parts(ctx, target="all", axis="z", distance=None, start_t=0.0, end_t=0.8):
+    from . import motion
+
+    motion.assemble_parts(
+        ctx,
+        target=target,
+        axis=axis,
+        distance=distance,
+        start_t=start_t,
+        end_t=end_t,
+    )
+
+
+@command("lookdev")
+def animate_spin(ctx, target, axis="z", degrees=360.0, start_t=0.0, end_t=1.0):
+    from . import motion
+
+    motion.animate_spin(
+        ctx,
+        target=target,
+        axis=axis,
+        degrees=degrees,
+        start_t=start_t,
+        end_t=end_t,
+    )
+
+
+@command("state")
+def render_turntable(
+    state,
+    out="turntable.mp4",
+    frames=36,
+    fps=24,
+    mode="realtime",
+    res=540,
+    elevation_deg=25.0,
+    samples=None,
+    width=None,
+    height=None,
+):
+    from . import motion
+
+    return motion.render_turntable(
+        state,
+        out=out,
+        frames=frames,
+        fps=fps,
+        mode=mode,
+        res=res,
+        elevation_deg=elevation_deg,
+        samples=samples,
+        width=width,
+        height=height,
+    )
+
+
+@command("state")
+def job_status(state, job_id):
+    from . import jobs
+
+    return jobs.job_status(job_id)

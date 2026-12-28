@@ -17,9 +17,10 @@ def eval(
     pipeline: str,
     scene: Optional[str] = None,
     assertions: Optional[List[str]] = None,
+    detach: bool = False,
 ) -> dict:
     """Run a NullMesh pipe DSL pipeline."""
-    return Session(scene).eval(pipeline, assertions=assertions)
+    return Session(scene).eval(pipeline, assertions=assertions, detach=detach)
 
 
 @mcp.tool(output_schema=None)

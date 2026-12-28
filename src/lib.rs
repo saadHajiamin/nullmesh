@@ -13,6 +13,7 @@ use lookdev::{
 use mesh::{Part, Transform};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
 /// Largest accepted size or offset; keeps the math finite.
@@ -613,6 +614,26 @@ impl Scene {
             .map_err(err)
     }
 
+    #[pyo3(signature = (width, height, opts_json="{}"))]
+    fn render_realtime_rgb24(
+        &self,
+        py: Python<'_>,
+        width: u32,
+        height: u32,
+        opts_json: &str,
+    ) -> PyResult<(Py<PyBytes>, String)> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        let (rgb, meta) = py
+            .detach(|| wgpu_render::render_realtime_rgb24(parts, lookdev, width, height, opts_json))
+            .map_err(err)?;
+        Ok((PyBytes::new(py, &rgb).unbind(), meta))
+    }
+
+    #[pyo3(signature = (dir, factor=1.0))]
+    fn export_part_plys(&self, py: Python<'_>, dir: &str, factor: f64) -> PyResult<String> {
+        py.detach(|| io::export_part_plys(&self.parts, dir, factor)).map_err(err)
+    }
+
     /// Scene statistics as a JSON string.
     fn analyze(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| serde_json::to_string(&mesh::analyze(&self.parts)))
@@ -650,7 +671,22 @@ impl Scene {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (data, channels=4))]
+fn linear_rgba_to_srgb_rgb24(
+    py: Python<'_>,
+    data: Vec<f32>,
+    channels: usize,
+) -> PyResult<Py<PyBytes>> {
+    let rgb = py
+        .detach(|| io::linear_to_srgb_rgb24(&data, channels))
+        .map_err(err)?;
+    Ok(PyBytes::new(py, &rgb).unbind())
+}
+
 #[pymodule]
 fn _nullmesh(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Scene>()
+    m.add_class::<Scene>()?;
+    m.add_function(wrap_pyfunction!(linear_rgba_to_srgb_rgb24, m)?)?;
+    Ok(())
 }

@@ -7,6 +7,7 @@ parsing. Nothing is ever eval'd: arguments are literals or nested shape pipeline
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import inspect
 import json
@@ -183,6 +184,8 @@ class State(Context):
     def copy(self):
         clone = State()
         clone.scene, clone.units, clone.steps = self.scene.copy(), self.units, list(self.steps)
+        clone.motion = copy.deepcopy(self.motion)
+        clone.progress_cb = self.progress_cb
         return clone
 
     def stats(self) -> dict:
@@ -286,7 +289,12 @@ class Session:
         self.scene_id = scene_id
         self.state = State()
 
-    def eval(self, pipeline: str, assertions: list[str] | str | None = None) -> dict:
+    def eval(
+        self,
+        pipeline: str,
+        assertions: list[str] | str | None = None,
+        detach: bool = False,
+    ) -> dict:
         from . import assertions as _assertions
 
         outputs = []
@@ -310,6 +318,23 @@ class Session:
             expanded = expand_calls(parse(pipeline))
             for call, stage in expanded:
                 check(call, stage)
+
+            if detach:
+                from . import jobs
+
+                raw_assertions = (
+                    [assertions] if isinstance(assertions, str) else list(assertions)
+                    if assertions is not None
+                    else None
+                )
+                return jobs.submit_job(
+                    scene_id=self.scene_id,
+                    steps=before,
+                    pipeline=pipeline,
+                    assertions=raw_assertions,
+                    units=work.units,
+                    expanded_pipeline=[ast.unparse(call) for call, _ in expanded],
+                )
 
             assertions_dirty = bool(parsed_assertions)
             for call, stage in expanded:

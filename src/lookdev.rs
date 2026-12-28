@@ -521,6 +521,7 @@ pub fn vertical_fov_rad(focal_length_mm: f64) -> f64 {
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedCamera {
     pub eye: [f64; 3],
+    pub position: [f64; 3],
     pub target: [f64; 3],
     pub up: [f64; 3],
     pub fov_y_rad: f64,
@@ -635,6 +636,7 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
 
     ResolvedCamera {
         eye: eye.to_array(),
+        position: eye.to_array(),
         target: target.to_array(),
         up: up.to_array(),
         fov_y_rad: fov_y,

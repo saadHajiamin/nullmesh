@@ -780,6 +780,24 @@ def apply_transforms(ctx, target, location=False, rotation=True, scale=True):
         if isinstance(tr, dict):
             # set_transform() writes baked world vertices and stores TRS metadata for idempotent re-application.
             if rotation:
+                if not scale:
+                    old_mat = tr.get("mat3")
+                    old_scale = tr.get("scale")
+                    if (
+                        isinstance(old_mat, list)
+                        and len(old_mat) == 3
+                        and isinstance(old_scale, list)
+                        and len(old_scale) == 3
+                    ):
+                        tr["scale"] = [
+                            max(
+                                1e-12,
+                                math.sqrt(
+                                    sum((float(old_mat[i][j]) * float(old_scale[j])) ** 2 for j in range(3))
+                                ),
+                            )
+                            for i in range(3)
+                        ]
                 tr["rotation_deg"] = [0.0, 0.0, 0.0]
                 tr["quaternion"] = None
                 tr["mat3"] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]

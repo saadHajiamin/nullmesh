@@ -429,6 +429,8 @@ _NON_REF_POS0_CMDS = frozenset({
     "render_wireframe_pass",
     "render_alpha_sticker",
     "batch_variants",
+    "import_mesh",
+    "import_svg",
 })
 
 

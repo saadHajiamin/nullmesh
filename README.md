@@ -1,6 +1,17 @@
 # NullMesh
 
-Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL, a **300-function standard library** across **27 lazy-loaded packs** (**300 total registered commands** = 39 core + 261 pack, preserving full backward compatibility with all 72 baseline and 231 Phase 6 commands), and zero Blender or GUI/windowing dependencies.
+Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL and a **300-function standard library** across **27 lazy-loaded packs** (**300 total registered commands** = 39 core + 261 pack, preserving full backward compatibility with all 72 baseline and 231 Phase 6 commands). NullMesh is designed to **generate, lay out, validate, animate, and set up the entire scene headlessly** (with zero Blender or GUI/windowing runtime dependencies), then **hand off final production-quality rendering to Blender (Cycles / EEVEE)** via `export_to_blender()`.
+
+## Workflow: Scene Setup in NullMesh -> Final Render in Blender
+
+- **Author & iterate in NullMesh (fast, headless, zero Blender needed):** Build CAD/procedural geometry, PBR/procedural materials, lighting rigs, cameras, animation tracks, and `--assert` spatial gates; use built-in `snapshot` / `realtime` (`wgpu`) / optional `pathtrace` for rapid agent previews, diagnostics, and AI-vision passes.
+- **Final render in Blender (production render quality):** Because Blender (Cycles / EEVEE) wins on final render quality, call `export_to_blender(out_dir="blender_bundle", format="both", run=False)` to package `.glb`/`.usd`, validated `scene.json` (materials, lights, world, AgX color management, cameras, keyframes, render passes, shadow catchers, holdouts), and standalone headless `render.py`, then execute:
+
+```bash
+blender --background --python blender_bundle/render.py -- blender_bundle/scene.json
+```
+
+(Or pass `run=True` when Blender is installed on `PATH`.)
 
 ## Install & Optional Extras
 
@@ -26,25 +37,26 @@ pytest -q
 ## Quick Start
 
 ```bash
+# Primary workflow: author/set up scene in NullMesh, export handoff bundle for final render in Blender
+nullmesh 'add_box(1,1,1,name="hero") | bevel_edges("hero",width=0.06) | mat_carbon_fiber("hero") | add_studio_light("dramatic_rim") | set_render_config(aspect="16:9",res=1080,engine="cycles") | export_to_blender(out_dir="blender_bundle",format="both",run=False)'
+blender --background --python blender_bundle/render.py -- blender_bundle/scene.json
+
 # CAD enclosure with hex vent grille, exploded view, 4-view CPU check & STL (always in mm)
 nullmesh 'units("mm") | add_enclosure(60,40,name="case") | boolean_cut("case.lid", add_vent_grille(30,20,pattern="hex"), face="top") | exploded_view(gap=12) | snapshot_4view("check.png") | export_stl("case.stl", require_watertight=True)'
 
 # Progressive-disclosure lookup & schema inspection (pure AST, zero eager pack imports)
 nullmesh 'search_functions("gear", limit=5) | get_function_schema("bevel_edges")'
 
-# Procedural hero lookdev render with AgX color management & post-FX (headless Rust wgpu PBR)
+# Fast headless preview / lookdev check with AgX color management & post-FX (Rust wgpu PBR)
 nullmesh 'add_box(1.2,1.2,1.2,name="hero") | bevel_edges("hero",width=0.08) | mat_carbon_fiber("hero") | add_edge_wear("hero",amount=0.45) | set_color_management(view_transform="AgX",look="high_contrast") | add_sun_sky(time_of_day=16.5) | add_bloom(strength=0.4) | apply_lut("teal_orange") | frame_camera("3/4_hero") | render("hero.png", mode="realtime", res=1080)'
 
 # Spatial pre-export assertions (gates export, compress_glb, export_usd, export_fbx, export_stl, export_obj, export_to_blender)
 nullmesh --scene bot --assert watertight=true,min_wall_mm=1.2,no_collisions=true 'add_box(20,20,20,name="b") | compress_glb("bot.glb")'
 
-# Zero-Blender handoff bundle (.glb/.usd + scene.json + standalone headless render.py)
-nullmesh 'add_box(1,1,1,name="hero") | set_render_config(aspect="1:1",res=512,engine="cycles") | export_to_blender(out_dir="blender_bundle",format="both",run=False)'
-
 # Architecture + nature + custom-view blueprint SVG
 nullmesh 'add_room_shell(open_front=True,name="room") | add_tree(style="oak",pos=(5,0,0)) | export_blueprint("plan.svg", views=["top","front"])'
 
-# Detached 36-frame turntable MP4 & polling
+# Detached 36-frame turntable MP4 preview & polling
 nullmesh --detach 'add_torus(1,0.25,name="ring") | add_hologram("ring") | render_turntable("spin.mp4", frames=36, mode="realtime")'
 nullmesh --job-status <job_id>
 ```

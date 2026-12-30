@@ -676,6 +676,14 @@ def add_render_pass(
                 f"pass '{pname}' is not supported by render_now=True EXR output; "
                 f"supported EXR passes: {', '.join(EXR_SUPPORTED_PASSES)}"
             )
+        target_out = out_path or f"passes.{fmt}"
+        base_p = Path(target_out)
+        if base_p.suffix and base_p.suffix.lower() != ".exr":
+            raise ValueError(
+                f"out_path extension {base_p.suffix!r} does not match format='exr'; use a '.exr' path"
+            )
+        if not base_p.suffix:
+            base_p = base_p.with_suffix(".exr")
         rc = extra.get("render_config") or {}
         rw = _req_int(rc.get("width", 512) if width is None else width, "width", 16, 4096)
         rh = _req_int(rc.get("height", 512) if height is None else height, "height", 16, 4096)
@@ -689,8 +697,6 @@ def add_render_pass(
             )
         extra["render_passes"] = passes
         _save_extra(ctx.scene, extra)
-        target_out = out_path or f"passes.{fmt}"
-        base_p = Path(target_out)
         base_p.parent.mkdir(parents=True, exist_ok=True)
         result = {
             "type": "add_render_pass",
@@ -703,18 +709,25 @@ def add_render_pass(
             stem = base_p.stem or "passes"
             suffix = base_p.suffix or ".exr"
             paths: list[str] = []
+            written: list[Path] = []
             pass_renders: list[dict] = []
-            for pk in exr_enabled:
-                p_out = base_p.with_name(f"{stem}_{pk}{suffix}")
-                raw = ctx.scene.render_passes_exr(
-                    str(p_out),
-                    rw,
-                    rh,
-                    [pk],
-                    json.dumps({"format": fmt, "bit_depth": bit_depth, "multilayer": False}),
-                )
-                pass_renders.append(json.loads(raw))
-                paths.append(str(p_out))
+            try:
+                for pk in exr_enabled:
+                    p_out = base_p.with_name(f"{stem}_{pk}{suffix}")
+                    raw = ctx.scene.render_passes_exr(
+                        str(p_out),
+                        rw,
+                        rh,
+                        [pk],
+                        json.dumps({"format": fmt, "bit_depth": bit_depth, "multilayer": False}),
+                    )
+                    written.append(p_out)
+                    pass_renders.append(json.loads(raw))
+                    paths.append(str(p_out))
+            except Exception:
+                for wp in written:
+                    wp.unlink(missing_ok=True)
+                raise
             result["paths"] = paths
             result["render"] = {
                 "type": "render_passes_exr",
@@ -753,7 +766,7 @@ def export_to_blender(
     timeout_s=300.0,
     require_blender=False,
 ):
-    """Package `.glb`/`.usd`, validated `scene.json`, and standalone headless `render.py` (zero Blender runtime dep)."""
+    """Package `.glb`/`.usd`, validated `scene.json`, and headless `render.py` for final Cycles/EEVEE rendering in Blender (zero Blender runtime dep)."""
     if not isinstance(out_dir, str) or not out_dir.strip():
         raise ValueError(f"out_dir must be a non-empty string, got {out_dir!r}")
     fmt = str(format).strip().lower()

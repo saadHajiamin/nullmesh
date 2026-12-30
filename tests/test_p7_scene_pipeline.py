@@ -577,3 +577,85 @@ def test_p7_fix_scene_pipeline_regressions(tmp_path: Path, monkeypatch):
     _eval_ok(s_tl, 'track_camera_to("b") | delete_object("b")')
     fs = motion.evaluate_frame_scene(s_tl.state, 0.0)
     assert fs.scene is not None
+
+
+def test_p7_minor_audit_followups(tmp_path: Path):
+    import ast
+    from nullmesh.packs import render_config, scene_graph
+
+    # 1. add_render_pass rejects mismatched out_path extension when format='exr' and render_now=True.
+    s_rp = Session()
+    _eval_ok(s_rp, 'add_box(1, 1, 1, name="b")')
+    mismatch_png = tmp_path / "mismatch.png"
+    r_bad = s_rp.eval(
+        f'add_render_pass("diffuse", format="exr", bit_depth=16, out_path="{mismatch_png}", render_now=True, width=32, height=24)'
+    )
+    assert not r_bad["ok"] and "does not match format='exr'" in r_bad["error"]
+    assert not mismatch_png.exists()
+
+    # 2. multilayer=False removes already-written pass files when a later pass fails mid-loop.
+    class _FakeScene:
+        def __init__(self):
+            self.extra = json.dumps({"render_passes": {"diffuse": {"pass_name": "diffuse", "enabled": True}}})
+            self.calls = 0
+
+        def get_extra_json(self):
+            return self.extra
+
+        def set_extra_json(self, raw):
+            self.extra = raw
+
+        def render_passes_exr(self, out, w, h, passes, opts_json):
+            self.calls += 1
+            if self.calls == 1:
+                Path(out).write_bytes(b"partial-exr-1")
+                return json.dumps({"path": out, "passes": passes})
+            raise RuntimeError("simulated second-pass failure")
+
+    class _FakeCtx:
+        def __init__(self):
+            self.scene = _FakeScene()
+
+    split_dir = tmp_path / "exr_cleanup"
+    split_base = split_dir / "pass.exr"
+    with pytest.raises(RuntimeError, match="simulated second-pass failure"):
+        render_config.add_render_pass(
+            _FakeCtx(),
+            "mist",
+            format="exr",
+            bit_depth=16,
+            multilayer=False,
+            out_path=str(split_base),
+            width=32,
+            height=24,
+            render_now=True,
+        )
+    assert split_dir.exists() and list(split_dir.iterdir()) == []
+
+    # 3. _StringRefRenamer leaves positional path arg 0 untouched for import_mesh / import_svg.
+    for cmd in ("import_mesh", "import_svg"):
+        tree = ast.parse(f'{cmd}("mesh_file", name="mesh_file")', mode="eval")
+        renamer = scene_graph._StringRefRenamer({"mesh_file": "renamed_part"})
+        out_ast = renamer.visit(tree)
+        assert renamer.replaced is True
+        unparsed = ast.unparse(out_ast)
+        assert f"{cmd}('mesh_file', name='renamed_part')" == unparsed
+
+    # 4. apply_motion skips morph tracks targeting missing/deleted parts without raising.
+    s_m = Session()
+    _eval_ok(s_m, 'add_box(1, 1, 1, name="b")')
+    extra = json.loads(s_m.state.scene.get_extra_json() or "{}")
+    extra["morph_targets"] = {
+        "m1": {
+            "target": "ghost",
+            "base_positions": [[0.0, 0.0, 0.0]],
+            "target_positions": [[1.0, 0.0, 0.0]],
+        }
+    }
+    s_m.state.scene.set_extra_json(json.dumps(extra))
+    s_m.state.motion["morph_tracks"] = [
+        {"target": "ghost", "morph_id": "m1", "start_frame": 1, "end_frame": 10}
+    ]
+    fs_m = motion.evaluate_frame_scene(s_m.state, 0.5)
+    assert fs_m.scene.names("all") == ["b"]
+

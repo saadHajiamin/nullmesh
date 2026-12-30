@@ -681,3 +681,23 @@ def test_p7_fix_geom_assets_regressions(tmp_path: Path):
     missing_dir = tmp_path / "never_created_bake"
     _eval_err(sn, f'bake_normal_map("nonexistent_hi", "lo", out="{missing_dir / "n.png"}")')
     assert not missing_dir.exists()
+
+
+def test_apply_transforms_rotation_only_preserves_world_scale():
+    s = Session()
+    _eval_ok(
+        s,
+        'add_box(1, 1, 1, name="b") '
+        '| set_transform("b", rotation=[0, 0, 90], scale=[2, 1, 1]) '
+        '| apply_transforms("b", rotation=True, scale=False)',
+    )
+    lo, hi = s.state.scene.bounds("b")
+    size = [hi[k] - lo[k] for k in range(3)]
+    assert size == pytest.approx([1.0, 2.0, 1.0], abs=1e-6)
+    tr = json.loads(s.state.scene.get_extra_json())["transforms"]["b"]
+    assert tr["mat3"] == [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    assert tr["scale"] == pytest.approx([1.0, 2.0, 1.0], abs=1e-6)
+    _eval_ok(s, 'set_transform("b", scale=[1, 1, 1])')
+    lo2, hi2 = s.state.scene.bounds("b")
+    assert [hi2[k] - lo2[k] for k in range(3)] == pytest.approx([1.0, 1.0, 1.0], abs=1e-6)
+

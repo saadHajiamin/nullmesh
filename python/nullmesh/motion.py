@@ -598,7 +598,9 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
 
     # 4. Apply morph_tracks vertex blending.
     morph_store = extra.get("morph_targets") or {}
-    for mtr in motion.get("morph_tracks") or []:
+    morph_tracks = motion.get("morph_tracks") or []
+    morph_existing = set(frame_scene.names("all")) if (morph_tracks and len(frame_scene) > 0) else set()
+    for mtr in morph_tracks:
         t_cur, _ = _target_t(mtr.get("target"))
         f_cur = tl_start + (tl_end - tl_start) * t_cur
         s_f = float(mtr.get("start_frame", tl_start))
@@ -617,10 +619,9 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
         tgt_pos = mdata.get("target_positions")
         if not base_pos or not tgt_pos or len(base_pos) != len(tgt_pos):
             continue
-        try:
-            mesh = frame_scene.get_mesh(pname)
-        except Exception:
+        if pname not in morph_existing:
             continue
+        mesh = frame_scene.get_mesh(pname)
         if len(mesh["positions"]) != len(base_pos):
             continue
         blended = [

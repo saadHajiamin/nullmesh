@@ -1,14 +1,14 @@
 # NullMesh Agent Guide
 
-Headless Z-up CAD + PBR engine (300 cmds, 27 lazy packs). Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back state.
+Headless Z-up scene-authoring engine (300 cmds, 27 lazy packs): build, set up, validate & preview scenes here, then hand off final production renders to Blender via `export_to_blender()`. Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back.
 
 ## Rules
 - **Discovery**: call `search_functions("query")` / `get_function_schema("cmd")` in pipes or MCP `eval` (pure AST, zero pack imports).
 - **Pipes**: `cmd(args) | cmd(args)`. Literal args only (nested shapes inside `group`, `cut`, `union`, `intersect`, `boolean_*`, `swap_asset`, `scatter_on_surface`).
 - **Targets**: set `name="part"`; target `"part"`, prefix `"grp"`, or `"all"`. Drop target in nested shapes.
 - **Units**: `m` default; `units("mm")`/`"cm"` before geometry. `.glb` = m Y-up; `.stl` = mm Z-up.
-- **Lookdev**: `apply_material`, `add_emission`, `add_studio_light` (`dramatic_rim`, `soft_studio`, `three_point`, `top_spot`), `add_volumetric_fog`, `add_ground`, `frame_camera` (`3/4_hero`, `front`, `side`, `right`, `left`, `back`, `top`, `iso`), `set_focal_length`, `set_color_management`. `snapshot()` = 4-view CPU check; `render(out, mode="realtime", res=1080)` = headless `wgpu`.
-- **Assertions**: `--assert k=v` or MCP `assertions`: `watertight=true`, `max_size_m=0.5`, `min_wall_mm=1.2`, `no_collisions=true`. Gates `export`, `compress_glb`, `export_usd`, `export_fbx`, `export_stl`, `export_obj`, `export_to_blender`.
+- **Lookdev & Render**: `apply_material`, `add_emission`, `add_studio_light` (`dramatic_rim`, `soft_studio`, `three_point`, `top_spot`), `add_volumetric_fog`, `add_ground`, `frame_camera` (`3/4_hero`, `front`, `side`, `top`, `iso`, etc.), `set_focal_length`, `set_color_management`. Use `snapshot()`/`render()` for fast headless previews; use `export_to_blender(out_dir)` for final Cycles/EEVEE renders in Blender.
+- **Assertions**: `--assert k=v` or MCP `assertions`: `watertight=true`, `max_size_m=0.5`, `min_wall_mm=1.2`, `no_collisions=true`. Gates all `export*` & `compress_glb`.
 - **Macros**: `save_macro(name, pipeline, params, description)` saves `$NULLMESH_HOME/macros/<name>.yaml` (`str|int|float|bool|vec3`, `{param}` literal subst). `list_macros()` lists them.
 - **CLI**: `nullmesh --scene bot --assert watertight=true "pipeline"`
 

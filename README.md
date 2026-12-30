@@ -2,6 +2,8 @@
 
 Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL and a **300-function standard library** across **27 lazy-loaded packs** (**300 total registered commands** = 39 core + 261 pack, preserving full backward compatibility with all 72 baseline and 231 Phase 6 commands). NullMesh is designed to **generate, lay out, validate, animate, and set up the entire scene headlessly** (with zero Blender or GUI/windowing runtime dependencies), then **hand off final production-quality rendering to Blender (Cycles / EEVEE)** via `export_to_blender()`.
 
+> **Note:** NullMesh is vibe coded and open to any new features, packs, improvements, or bug fixes — issues and pull requests are very welcome!
+
 ## Workflow: Scene Setup in NullMesh -> Final Render in Blender
 
 - **Author & iterate in NullMesh (fast, headless, zero Blender needed):** Build CAD/procedural geometry, PBR/procedural materials, lighting rigs, cameras, animation tracks, and `--assert` spatial gates; use built-in `snapshot` / `realtime` (`wgpu`) / optional `pathtrace` for rapid agent previews, diagnostics, and AI-vision passes.
@@ -124,3 +126,7 @@ Each pack is imported **only** when one of its commands is called (zero cross-pa
 - `import_mesh` supports planar/faceted B-rep `.step`/`.stp` files and non-Draco `.glb` files (curved NURBS and `KHR_draco_mesh_compression` return explicit actionable errors).
 - `--scene` replays step history without a file lock; run commands targeting the same scene sequentially.
 - A failed pipeline or assertion rolls back scene state; previously written files remain on disk.
+
+## Contributing
+
+NullMesh is vibe coded and actively open to any new features, packs, bug fixes, or ideas. Feel free to open an issue or submit a pull request!

@@ -701,3 +701,18 @@ def test_apply_transforms_rotation_only_preserves_world_scale():
     lo2, hi2 = s.state.scene.bounds("b")
     assert [hi2[k] - lo2[k] for k in range(3)] == pytest.approx([1.0, 1.0, 1.0], abs=1e-6)
 
+
+def test_cut_doorway_and_window_on_dotted_wall_target():
+    s = Session()
+    _eval_ok(
+        s,
+        'add_room_shell(width=6, depth=5, height=3.2, name="floor1") '
+        '| cut_doorway("floor1.wall_front", pos=(0, 0), width=1.1, height=2.1, frame=True, door=True, door_angle_deg=15) '
+        '| cut_window("floor1.wall_front", pos=(-1.8, 0), width=1.0, height=1.1, sill=0.9, frame=True)',
+    )
+    names = set(s.state.scene.names("all"))
+    assert "floor1_wall_front_door" in names
+    assert any(n.startswith("floor1_wall_front_door_frame.") for n in names)
+    assert any(n.startswith("floor1_wall_front_window_frame.") for n in names)
+
+

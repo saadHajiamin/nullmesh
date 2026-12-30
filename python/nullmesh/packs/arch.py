@@ -135,7 +135,8 @@ def cut_window(ctx, target, pos=(0, 0), width=1.2, height=1.2, sill=0.9, frame=F
                 _box_at(depth, inner_w, ft, cx, cy + ox, cz + float(height) * 0.5 - ft * 0.5),
             ]
         existing = set(ctx.scene.names("all")) if len(ctx.scene) else set()
-        base_name = f"{target}_window_frame"
+        safe_target = str(target).replace(".", "_")
+        base_name = f"{safe_target}_window_frame"
         frame_name = base_name
         idx = 2
         while any(n == frame_name or n.startswith(f"{frame_name}.") for n in existing):
@@ -206,6 +207,7 @@ def cut_doorway(
 
     ft = min(0.06 * s, float(width) * 0.12, float(height) * 0.08)
     z0 = lo[2] + oz
+    safe_target = str(target).replace(".", "_")
     if frame:
         inner_w = float(width) - 2.0 * ft
         if along_x:
@@ -222,7 +224,7 @@ def cut_doorway(
                 _box_at(depth, ft, float(height), cx, cy + ox + float(width) * 0.5 - ft * 0.5, z0 + float(height) * 0.5),
                 _box_at(depth, inner_w, ft, cx, cy + ox, z0 + float(height) - ft * 0.5),
             ]
-        fname = unique_group_name(f"{target}_door_frame")
+        fname = unique_group_name(f"{safe_target}_door_frame")
         fg = Scene()
         fg.add_group(bars, fname, ["jamb_l", "jamb_r", "lintel"])
         fg.apply_material("all", "anodized_dark")
@@ -271,7 +273,7 @@ def cut_doorway(
             panel.translate(nx - pc[0], ny - pc[1], 0.0, "all")
         panel.translate(hinge_x, hinge_y, z0, "all")
         panel.apply_material("all", "matte_clay", [0.42, 0.28, 0.16], 0.65, 0.02)
-        dname = unique_group_name(f"{target}_door")
+        dname = unique_group_name(f"{safe_target}_door")
         ctx.scene.add_part(panel, dname, "door")
 
     out = {

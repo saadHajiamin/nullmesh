@@ -9,6 +9,39 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
+fn default_vis_true() -> bool {
+    true
+}
+fn default_shading_mode() -> String {
+    "auto".to_string()
+}
+fn default_auto_smooth_deg() -> f32 {
+    35.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartVisibility {
+    #[serde(default = "default_vis_true")]
+    pub viewport: bool,
+    #[serde(default = "default_vis_true")]
+    pub render: bool,
+    #[serde(default = "default_vis_true")]
+    pub shadow: bool,
+    #[serde(default = "default_vis_true")]
+    pub ray: bool,
+}
+
+impl Default for PartVisibility {
+    fn default() -> Self {
+        Self {
+            viewport: true,
+            render: true,
+            shadow: true,
+            ray: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshData {
     pub positions: Vec<DVec3>,
@@ -17,6 +50,7 @@ pub struct MeshData {
     pub vertex_colors: Vec<[f32; 3]>,
     pub vertex_ao: Vec<f32>,
     pub edge_wear: Vec<f32>,
+    pub face_materials: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -29,6 +63,12 @@ pub struct Part {
     pub tags: Vec<String>,
     pub instance_of: Option<String>,
     pub instance_offset: [f64; 3],
+    pub material_slots: Vec<Material>,
+    pub shading_mode: String,
+    pub auto_smooth_angle_deg: f32,
+    pub visibility: PartVisibility,
+    pub shadow_catcher: bool,
+    pub holdout: bool,
 }
 
 impl Part {
@@ -46,6 +86,12 @@ impl Part {
             tags: Vec::new(),
             instance_of: None,
             instance_offset: [0.0; 3],
+            material_slots: Vec::new(),
+            shading_mode: default_shading_mode(),
+            auto_smooth_angle_deg: default_auto_smooth_deg(),
+            visibility: PartVisibility::default(),
+            shadow_catcher: false,
+            holdout: false,
         }
     }
 
@@ -59,7 +105,57 @@ impl Part {
             tags: Vec::new(),
             instance_of: None,
             instance_offset: [0.0; 3],
+            material_slots: Vec::new(),
+            shading_mode: default_shading_mode(),
+            auto_smooth_angle_deg: default_auto_smooth_deg(),
+            visibility: PartVisibility::default(),
+            shadow_catcher: false,
+            holdout: false,
         }
+    }
+
+    /// Returns the material bound to `slot` (0 = primary `self.material`, k >= 1 = `self.material_slots[k - 1]`).
+    pub fn slot_material(&self, slot: u16) -> &Material {
+        if slot == 0 {
+            &self.material
+        } else {
+            self.material_slots
+                .get(slot as usize - 1)
+                .unwrap_or(&self.material)
+        }
+    }
+
+    /// Assigns `mat` to `face_indices` in a material slot, returning the slot index (`>= 1`).
+    pub fn assign_material_slot(&mut self, face_indices: &[usize], mat: Material) -> Result<u16, String> {
+        if face_indices.is_empty() {
+            return Err("assign_material_slot requires at least one face index".to_string());
+        }
+        let n_faces = self.face_count();
+        for &fi in face_indices {
+            if fi >= n_faces {
+                return Err(format!(
+                    "face index {fi} out of range for part '{}' ({n_faces} faces)",
+                    self.name
+                ));
+            }
+        }
+        let slot = if let Some(pos) = self.material_slots.iter().position(|m| *m == mat) {
+            (pos + 1) as u16
+        } else {
+            if self.material_slots.len() >= u16::MAX as usize {
+                return Err("part exceeds maximum material slot count (65535)".to_string());
+            }
+            self.material_slots.push(mat);
+            self.material_slots.len() as u16
+        };
+        let m = self.mesh_mut();
+        if m.face_materials.len() != n_faces {
+            m.face_materials = vec![0u16; n_faces];
+        }
+        for &fi in face_indices {
+            m.face_materials[fi] = slot;
+        }
+        Ok(slot)
     }
 
     #[inline]
@@ -108,12 +204,17 @@ impl Part {
         m
     }
 
-    /// Copies material and metadata (pivot, parent, tags) from `src`.
+    /// Copies material and metadata (pivot, parent, tags, shading, visibility) from `src`.
     pub fn with_meta_from(mut self, src: &Part) -> Self {
         self.material = src.material.clone();
         self.pivot = src.pivot;
         self.parent = src.parent.clone();
         self.tags = src.tags.clone();
+        self.shading_mode = src.shading_mode.clone();
+        self.auto_smooth_angle_deg = src.auto_smooth_angle_deg;
+        self.visibility = src.visibility;
+        self.shadow_catcher = src.shadow_catcher;
+        self.holdout = src.holdout;
         self
     }
 
@@ -157,6 +258,7 @@ pub fn validate_raw_mesh(
     vertex_colors: Option<Vec<[f32; 3]>>,
     vertex_ao: Option<Vec<f32>>,
     edge_wear: Option<Vec<f32>>,
+    face_materials: Option<Vec<u16>>,
 ) -> Result<MeshData, String> {
     if positions.is_empty() {
         return Err("mesh positions cannot be empty".to_string());
@@ -173,6 +275,7 @@ pub fn validate_raw_mesh(
         pos.push(v);
     }
     let n_verts = pos.len();
+    let n_faces = faces.len();
     for (fi, f) in faces.iter().enumerate() {
         for &idx in f {
             if idx as usize >= n_verts {
@@ -233,6 +336,18 @@ pub fn validate_raw_mesh(
         }
         _ => Vec::new(),
     };
+    let fm_out = match face_materials {
+        Some(fm) if !fm.is_empty() => {
+            if fm.len() != n_faces {
+                return Err(format!(
+                    "face_materials length {} != face count {n_faces}",
+                    fm.len()
+                ));
+            }
+            fm
+        }
+        _ => Vec::new(),
+    };
     Ok(MeshData {
         positions: pos,
         faces,
@@ -240,6 +355,7 @@ pub fn validate_raw_mesh(
         vertex_colors: vcol_out,
         vertex_ao: ao_out,
         edge_wear: wear_out,
+        face_materials: fm_out,
     })
 }
 
@@ -399,7 +515,8 @@ pub enum Transform {
     Scale(DVec3),
 }
 
-/// Rotation and scale pivot on the combined bounding-box center of the targets.
+/// Rotation and scale pivot on `part.pivot` when transforming a single target,
+/// or on the combined bounding-box center for multi-target transforms (updating stored pivots).
 pub fn transform(parts: &mut [Part], targets: &[usize], t: &Transform) {
     if let Transform::Translate(v) = *t {
         for &i in targets {
@@ -408,23 +525,36 @@ pub fn transform(parts: &mut [Part], targets: &[usize], t: &Transform) {
         return;
     }
     let (lo, hi) = bounds(targets.iter().flat_map(|&i| parts[i].world_positions()));
-    let pivot = (lo + hi) * 0.5;
+    let pivot = if targets.len() == 1 {
+        parts[targets[0]]
+            .pivot
+            .map(DVec3::from_array)
+            .unwrap_or((lo + hi) * 0.5)
+    } else {
+        (lo + hi) * 0.5
+    };
+    let map_pt = |p: DVec3| -> DVec3 {
+        match *t {
+            Transform::Translate(v) => p + v,
+            Transform::Scale(s) => pivot + (p - pivot) * s,
+            Transform::Rotate(deg) => {
+                let q = DQuat::from_euler(
+                    EulerRot::ZYX,
+                    deg.z.to_radians(),
+                    deg.y.to_radians(),
+                    deg.x.to_radians(),
+                );
+                pivot + q * (p - pivot)
+            }
+        }
+    };
     for &i in targets {
         let m = parts[i].mesh_mut();
         for p in &mut m.positions {
-            *p = match *t {
-                Transform::Translate(v) => *p + v,
-                Transform::Scale(s) => pivot + (*p - pivot) * s,
-                Transform::Rotate(deg) => {
-                    let q = DQuat::from_euler(
-                        EulerRot::ZYX,
-                        deg.z.to_radians(),
-                        deg.y.to_radians(),
-                        deg.x.to_radians(),
-                    );
-                    pivot + q * (*p - pivot)
-                }
-            };
+            *p = map_pt(*p);
+        }
+        if let Some(ref mut piv) = parts[i].pivot {
+            *piv = map_pt(DVec3::from_array(*piv)).to_array();
         }
     }
 }
@@ -634,6 +764,8 @@ pub fn subdivide_smooth(part: &Part, levels: u32) -> Result<(Part, serde_json::V
     let mut vcols: Vec<[f32; 3]> = if has_vc { part.mesh.vertex_colors.clone() } else { Vec::new() };
     let has_ao = part.mesh.vertex_ao.len() == part.mesh.positions.len() && !part.mesh.vertex_ao.is_empty();
     let mut vao: Vec<f32> = if has_ao { part.mesh.vertex_ao.clone() } else { Vec::new() };
+    let has_fm = part.mesh.face_materials.len() == part.mesh.faces.len() && !part.mesh.face_materials.is_empty();
+    let mut fms: Vec<u16> = if has_fm { part.mesh.face_materials.clone() } else { Vec::new() };
 
     for _ in 0..levels {
         let n_orig = pos.len();
@@ -724,7 +856,8 @@ pub fn subdivide_smooth(part: &Part, levels: u32) -> Result<(Part, serde_json::V
         };
 
         let mut new_faces = Vec::with_capacity(faces.len() * 4);
-        for &[a, b, c] in &faces {
+        let mut new_fms = if has_fm { Vec::with_capacity(faces.len() * 4) } else { Vec::new() };
+        for (fi, &[a, b, c]) in faces.iter().enumerate() {
             let ab = mid_of(a, b);
             let bc = mid_of(b, c);
             let ca = mid_of(c, a);
@@ -732,6 +865,10 @@ pub fn subdivide_smooth(part: &Part, levels: u32) -> Result<(Part, serde_json::V
             new_faces.push([b, bc, ab]);
             new_faces.push([c, ca, bc]);
             new_faces.push([ab, bc, ca]);
+            if has_fm {
+                let slot = fms[fi];
+                new_fms.extend_from_slice(&[slot, slot, slot, slot]);
+            }
         }
 
         pos = new_pos;
@@ -739,9 +876,10 @@ pub fn subdivide_smooth(part: &Part, levels: u32) -> Result<(Part, serde_json::V
         uvs = new_uvs;
         vcols = new_vcols;
         vao = new_vao;
+        fms = new_fms;
     }
 
-    let out = Part::from_mesh_data(
+    let mut out = Part::from_mesh_data(
         part.name.clone(),
         MeshData {
             positions: pos,
@@ -750,10 +888,12 @@ pub fn subdivide_smooth(part: &Part, levels: u32) -> Result<(Part, serde_json::V
             vertex_colors: vcols,
             vertex_ao: vao,
             edge_wear: Vec::new(),
+            face_materials: fms,
         },
         part.material.clone(),
     )
     .with_meta_from(part);
+    out.material_slots = part.material_slots.clone();
     let stats = serde_json::json!({
         "part": out.name,
         "levels": levels,
@@ -1100,6 +1240,607 @@ pub fn analyze(parts: &[Part]) -> Stats {
     }
 }
 
+/// Computes per-face-corner shading normals honoring `part.shading_mode`:
+/// `"flat"`, `"smooth"`, `"auto"` (crease-angle split using `auto_smooth_angle_deg`),
+/// or `"weighted"` (interior-angle × face-area weighted normals).
+pub fn compute_part_normals(part: &Part) -> Vec<[glam::Vec3; 3]> {
+    use glam::Vec3;
+    let n_faces = part.face_count();
+    let mode = part.shading_mode.to_ascii_lowercase();
+    let mut face_raw: Vec<DVec3> = Vec::with_capacity(n_faces);
+    let mut face_unit: Vec<DVec3> = Vec::with_capacity(n_faces);
+    let mut face_area: Vec<f64> = Vec::with_capacity(n_faces);
+    let mut adj: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+
+    for (fi, f) in part.mesh.faces.iter().enumerate() {
+        let [a, b, c] = part.corners(f);
+        let raw = (b - a).cross(c - a);
+        let double_a = raw.length();
+        let unit = if double_a > 1e-18 { raw / double_a } else { DVec3::ZERO };
+        face_raw.push(raw);
+        face_unit.push(unit);
+        face_area.push(0.5 * double_a);
+        if unit.length_squared() > 0.0 {
+            for (k, &vi) in f.iter().enumerate() {
+                adj.entry(vi).or_default().push((fi, k));
+            }
+        }
+    }
+
+    if mode == "flat" {
+        return face_unit
+            .into_iter()
+            .map(|u| {
+                let n = if u.length_squared() > 0.0 { u.as_vec3() } else { Vec3::Z };
+                [n; 3]
+            })
+            .collect();
+    }
+
+    if mode == "weighted" {
+        let mut vert_n = vec![DVec3::ZERO; part.vert_count()];
+        for (fi, f) in part.mesh.faces.iter().enumerate() {
+            let nf = face_unit[fi];
+            let area = face_area[fi];
+            if nf.length_squared() == 0.0 || area <= 0.0 {
+                continue;
+            }
+            let pts = part.corners(f);
+            for k in 0..3 {
+                let p = pts[k];
+                let e1 = (pts[(k + 1) % 3] - p).normalize_or_zero();
+                let e2 = (pts[(k + 2) % 3] - p).normalize_or_zero();
+                let angle = e1.dot(e2).clamp(-1.0, 1.0).acos();
+                vert_n[f[k] as usize] += nf * (angle * area);
+            }
+        }
+        return part
+            .mesh
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                let nf = face_unit[fi];
+                [0, 1, 2].map(|k| {
+                    vert_n[f[k] as usize]
+                        .try_normalize()
+                        .or_else(|| nf.try_normalize())
+                        .unwrap_or(DVec3::Z)
+                        .as_vec3()
+                })
+            })
+            .collect();
+    }
+
+    if mode == "smooth" {
+        let mut vert_n = vec![DVec3::ZERO; part.vert_count()];
+        for (fi, f) in part.mesh.faces.iter().enumerate() {
+            for &vi in f {
+                vert_n[vi as usize] += face_raw[fi];
+            }
+        }
+        return part
+            .mesh
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                let nf = face_unit[fi];
+                [0, 1, 2].map(|k| {
+                    vert_n[f[k] as usize]
+                        .try_normalize()
+                        .or_else(|| nf.try_normalize())
+                        .unwrap_or(DVec3::Z)
+                        .as_vec3()
+                })
+            })
+            .collect();
+    }
+
+    // Default: "auto" crease-angle split normals using part.auto_smooth_angle_deg.
+    let cos_crease = f64::from(part.auto_smooth_angle_deg.clamp(0.0, 180.0))
+        .to_radians()
+        .cos();
+    part.mesh
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| {
+            let nf = face_unit[fi];
+            if nf.length_squared() == 0.0 {
+                return [Vec3::Z; 3];
+            }
+            let mut corner_n = [Vec3::Z; 3];
+            for (k, &vi) in f.iter().enumerate() {
+                let mut sum = DVec3::ZERO;
+                if let Some(list) = adj.get(&vi) {
+                    for &(other, _) in list {
+                        if nf.dot(face_unit[other]) >= cos_crease {
+                            sum += face_raw[other];
+                        }
+                    }
+                }
+                corner_n[k] = sum.try_normalize().unwrap_or(nf).as_vec3();
+            }
+            corner_n
+        })
+        .collect()
+}
+
+/// Fixes inconsistent and inside-out face winding via BFS propagation + signed-volume/radial check.
+pub fn recalculate_normals(part: &mut Part) -> Result<serde_json::Value, String> {
+    use std::collections::VecDeque;
+
+    let n_faces = part.face_count();
+    if n_faces == 0 {
+        return Err(format!("part '{}' has no faces", part.name));
+    }
+    let m = part.mesh_mut();
+    type EdgeInc = Vec<(usize, u32, u32)>;
+    let mut edge_faces: HashMap<(u32, u32), EdgeInc> = HashMap::new();
+    for (fi, &[a, b, c]) in m.faces.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = if u <= v { (u, v) } else { (v, u) };
+            edge_faces.entry(key).or_default().push((fi, u, v));
+        }
+    }
+
+    let mut visited = vec![false; n_faces];
+    let mut flipped_faces = 0usize;
+    let mut components = 0usize;
+
+    for start in 0..n_faces {
+        if visited[start] {
+            continue;
+        }
+        components += 1;
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(fi) = q.pop_front() {
+            comp.push(fi);
+            let [a, b, c] = m.faces[fi];
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u <= v { (u, v) } else { (v, u) };
+                if let Some(inc) = edge_faces.get(&key) {
+                    if inc.len() == 2 {
+                        let (other, ou, ov) = if inc[0].0 == fi { inc[1] } else { inc[0] };
+                        if !visited[other] {
+                            // If adjacent face traverses shared edge in same direction, flip it.
+                            if ou == u && ov == v {
+                                m.faces[other].swap(1, 2);
+                                flipped_faces += 1;
+                            }
+                            visited[other] = true;
+                            q.push_back(other);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check orientation of connected component (closed: signed volume; open: radial outward test).
+        let mut comp_edges: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut center = DVec3::ZERO;
+        for &fi in &comp {
+            let [a, b, c] = m.faces[fi];
+            center += m.positions[a as usize] + m.positions[b as usize] + m.positions[c as usize];
+            for e in [(a, b), (b, c), (c, a)] {
+                *comp_edges.entry(e).or_default() += 1;
+            }
+        }
+        center /= (comp.len() * 3) as f64;
+        let comp_closed = comp_edges
+            .iter()
+            .all(|(&(u, v), &cnt)| cnt == 1 && comp_edges.get(&(v, u)) == Some(&1));
+
+        let should_flip = if comp_closed {
+            let mut vol = 0.0;
+            for &fi in &comp {
+                let [a, b, c] = m.faces[fi].map(|i| m.positions[i as usize] - center);
+                vol += a.dot(b.cross(c)) / 6.0;
+            }
+            vol < 0.0
+        } else {
+            let mut radial = 0.0;
+            for &fi in &comp {
+                let [a, b, c] = m.faces[fi].map(|i| m.positions[i as usize]);
+                let raw = (b - a).cross(c - a);
+                let fc = (a + b + c) / 3.0;
+                radial += (fc - center).dot(raw);
+            }
+            radial < 0.0
+        };
+        if should_flip {
+            for &fi in &comp {
+                m.faces[fi].swap(1, 2);
+                flipped_faces += 1;
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "part": part.name,
+        "flipped_faces": flipped_faces,
+        "components": components,
+        "watertight": is_watertight(part),
+    }))
+}
+
+/// Welds vertices within Euclidean `distance`, preserving attributes and `face_materials`.
+pub fn merge_by_distance(part: &mut Part, distance: f64) -> Result<serde_json::Value, String> {
+    if !(distance.is_finite() && distance >= 0.0) {
+        return Err(format!("merge distance must be finite non-negative, got {distance:?}"));
+    }
+    let verts_before = part.vert_count();
+    let faces_before = part.face_count();
+    if verts_before == 0 || faces_before == 0 {
+        return Err(format!("part '{}' is empty", part.name));
+    }
+
+    let m = part.mesh_mut();
+    let cell = distance.max(1e-12);
+    let dist_sq = distance * distance;
+    let inv = 1.0 / cell;
+    let cell_of = |p: DVec3| -> [i64; 3] {
+        [
+            (p.x * inv).floor() as i64,
+            (p.y * inv).floor() as i64,
+            (p.z * inv).floor() as i64,
+        ]
+    };
+
+    let has_uv = m.uvs.len() == verts_before && !m.uvs.is_empty();
+    let has_vc = m.vertex_colors.len() == verts_before && !m.vertex_colors.is_empty();
+    let has_ao = m.vertex_ao.len() == verts_before && !m.vertex_ao.is_empty();
+    let has_wear = m.edge_wear.len() == verts_before && !m.edge_wear.is_empty();
+    let has_fm = m.face_materials.len() == faces_before && !m.face_materials.is_empty();
+
+    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut remap: Vec<u32> = Vec::with_capacity(verts_before);
+    let mut sum_pos: Vec<DVec3> = Vec::new();
+    let mut sum_uv: Vec<[f64; 2]> = Vec::new();
+    let mut sum_vc: Vec<[f64; 3]> = Vec::new();
+    let mut sum_ao: Vec<f64> = Vec::new();
+    let mut sum_wear: Vec<f64> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+
+    for vi in 0..verts_before {
+        let p = m.positions[vi];
+        let ck = cell_of(p);
+        let mut found: Option<u32> = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let nk = [ck[0] + dx, ck[1] + dy, ck[2] + dz];
+                    if let Some(bucket) = grid.get(&nk) {
+                        for &rep in bucket {
+                            let rp = sum_pos[rep as usize] / f64::from(counts[rep as usize]);
+                            if p.distance_squared(rp) <= dist_sq {
+                                found = Some(rep);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = match found {
+            Some(rep) => {
+                let ri = rep as usize;
+                sum_pos[ri] += p;
+                counts[ri] += 1;
+                if has_uv {
+                    sum_uv[ri][0] += f64::from(m.uvs[vi][0]);
+                    sum_uv[ri][1] += f64::from(m.uvs[vi][1]);
+                }
+                if has_vc {
+                    sum_vc[ri][0] += f64::from(m.vertex_colors[vi][0]);
+                    sum_vc[ri][1] += f64::from(m.vertex_colors[vi][1]);
+                    sum_vc[ri][2] += f64::from(m.vertex_colors[vi][2]);
+                }
+                if has_ao { sum_ao[ri] += f64::from(m.vertex_ao[vi]); }
+                if has_wear { sum_wear[ri] += f64::from(m.edge_wear[vi]); }
+                rep
+            }
+            None => {
+                let nid = sum_pos.len() as u32;
+                sum_pos.push(p);
+                counts.push(1);
+                if has_uv {
+                    sum_uv.push([f64::from(m.uvs[vi][0]), f64::from(m.uvs[vi][1])]);
+                }
+                if has_vc {
+                    sum_vc.push([
+                        f64::from(m.vertex_colors[vi][0]),
+                        f64::from(m.vertex_colors[vi][1]),
+                        f64::from(m.vertex_colors[vi][2]),
+                    ]);
+                }
+                if has_ao { sum_ao.push(f64::from(m.vertex_ao[vi])); }
+                if has_wear { sum_wear.push(f64::from(m.edge_wear[vi])); }
+                grid.entry(ck).or_default().push(nid);
+                nid
+            }
+        };
+        remap.push(id);
+    }
+
+    let mut new_faces = Vec::with_capacity(faces_before);
+    let mut new_fm = if has_fm { Vec::with_capacity(faces_before) } else { Vec::new() };
+    for (fi, &[a, b, c]) in m.faces.iter().enumerate() {
+        let ra = remap[a as usize];
+        let rb = remap[b as usize];
+        let rc = remap[c as usize];
+        if ra != rb && rb != rc && rc != ra {
+            new_faces.push([ra, rb, rc]);
+            if has_fm {
+                new_fm.push(m.face_materials[fi]);
+            }
+        }
+    }
+    if new_faces.is_empty() {
+        return Err(format!(
+            "merge_by_distance({distance}) collapsed all faces of '{}'",
+            part.name
+        ));
+    }
+
+    let n_new = sum_pos.len();
+    m.positions = sum_pos
+        .into_iter()
+        .zip(&counts)
+        .map(|(s, &c)| s / f64::from(c))
+        .collect();
+    if has_uv {
+        m.uvs = sum_uv
+            .into_iter()
+            .zip(&counts)
+            .map(|(s, &c)| [(s[0] / f64::from(c)) as f32, (s[1] / f64::from(c)) as f32])
+            .collect();
+    }
+    if has_vc {
+        m.vertex_colors = sum_vc
+            .into_iter()
+            .zip(&counts)
+            .map(|(s, &c)| [
+                (s[0] / f64::from(c)) as f32,
+                (s[1] / f64::from(c)) as f32,
+                (s[2] / f64::from(c)) as f32,
+            ])
+            .collect();
+    }
+    if has_ao {
+        m.vertex_ao = sum_ao
+            .into_iter()
+            .zip(&counts)
+            .map(|(s, &c)| (s / f64::from(c)) as f32)
+            .collect();
+    }
+    if has_wear {
+        m.edge_wear = sum_wear
+            .into_iter()
+            .zip(&counts)
+            .map(|(s, &c)| (s / f64::from(c)) as f32)
+            .collect();
+    }
+    let faces_after = new_faces.len();
+    m.faces = new_faces;
+    if has_fm {
+        m.face_materials = new_fm;
+    }
+
+    Ok(serde_json::json!({
+        "part": part.name,
+        "vertices_before": verts_before,
+        "vertices_after": n_new,
+        "merged_vertices": verts_before.saturating_sub(n_new),
+        "faces_before": faces_before,
+        "faces_after": faces_after,
+        "removed_faces": faces_before.saturating_sub(faces_after),
+        "watertight": is_watertight(part),
+    }))
+}
+
+/// Caps open boundary loops (up to `max_hole_edges`) via `triangulate_polygons` + centroid-fan fallback.
+pub fn fill_holes(part: &mut Part, max_hole_edges: usize) -> Result<serde_json::Value, String> {
+    if max_hole_edges < 3 {
+        return Err(format!("max_hole_edges must be >= 3, got {max_hole_edges}"));
+    }
+    let open_before = count_open_edges(part);
+    if open_before == 0 {
+        return Ok(serde_json::json!({
+            "part": part.name,
+            "holes_filled": 0,
+            "faces_added": 0,
+            "open_edges_before": 0,
+            "open_edges_after": 0,
+            "watertight": true,
+        }));
+    }
+
+    let m = part.mesh_mut();
+    let n_verts_orig = m.positions.len();
+    let n_faces_orig = m.faces.len();
+    let has_uv = m.uvs.len() == n_verts_orig && !m.uvs.is_empty();
+    let has_vc = m.vertex_colors.len() == n_verts_orig && !m.vertex_colors.is_empty();
+    let has_ao = m.vertex_ao.len() == n_verts_orig && !m.vertex_ao.is_empty();
+    let has_wear = m.edge_wear.len() == n_verts_orig && !m.edge_wear.is_empty();
+    let has_fm = m.face_materials.len() == n_faces_orig && !m.face_materials.is_empty();
+
+    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
+    for &[a, b, c] in &m.faces {
+        for e in [(a, b), (b, c), (c, a)] {
+            *edge_counts.entry(e).or_default() += 1;
+        }
+    }
+    // Boundary edges reversed (b -> a) so cap triangles wind coherently with the existing mesh.
+    let mut outgoing: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&(a, b), &cnt) in &edge_counts {
+        if cnt == 1 && !edge_counts.contains_key(&(b, a)) {
+            outgoing.entry(b).or_default().push(a);
+        }
+    }
+
+    let mut used_edges: HashSet<(u32, u32)> = HashSet::new();
+    let mut loops: Vec<Vec<u32>> = Vec::new();
+    let mut starts: Vec<(u32, u32)> = outgoing
+        .iter()
+        .flat_map(|(&u, vs)| vs.iter().map(move |&v| (u, v)))
+        .collect();
+    starts.sort_unstable();
+
+    for (su, sv) in starts {
+        if used_edges.contains(&(su, sv)) {
+            continue;
+        }
+        let mut ring = vec![su];
+        let mut cur_u = su;
+        let mut cur_v = sv;
+        let mut closed = false;
+        let mut guard = 0usize;
+        while guard <= max_hole_edges + 4 {
+            guard += 1;
+            used_edges.insert((cur_u, cur_v));
+            if cur_v == su {
+                closed = true;
+                break;
+            }
+            ring.push(cur_v);
+            let next = outgoing
+                .get(&cur_v)
+                .and_then(|vs| vs.iter().copied().find(|&nv| !used_edges.contains(&(cur_v, nv))));
+            let Some(nv) = next else { break };
+            cur_u = cur_v;
+            cur_v = nv;
+        }
+        if closed && ring.len() >= 3 && ring.len() <= max_hole_edges {
+            loops.push(ring);
+        }
+    }
+
+    let mut holes_filled = 0usize;
+    let mut faces_added = 0usize;
+
+    for ring in loops {
+        if ring.len() == 3 {
+            m.faces.push([ring[0], ring[1], ring[2]]);
+            if has_fm { m.face_materials.push(0); }
+            holes_filled += 1;
+            faces_added += 1;
+            continue;
+        }
+        let pts3: Vec<DVec3> = ring.iter().map(|&vi| m.positions[vi as usize]).collect();
+        let mut n = DVec3::ZERO;
+        let k = pts3.len();
+        for i in 0..k {
+            let a = pts3[i];
+            let b = pts3[(i + 1) % k];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        let mut added_here = 0usize;
+        if let Some(normal) = n.try_normalize() {
+            let ref_up = if normal.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
+            let u_ax = ref_up.cross(normal).normalize();
+            let v_ax = normal.cross(u_ax).normalize();
+            let origin = pts3[0];
+            let mut r2: Vec<[f64; 2]> = pts3
+                .iter()
+                .map(|&p| {
+                    let d = p - origin;
+                    [d.dot(u_ax), d.dot(v_ax)]
+                })
+                .collect();
+            let mut area2 = 0.0;
+            for i in 0..k {
+                let a = r2[i];
+                let b = r2[(i + 1) % k];
+                area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            let mut flipped = false;
+            if area2 < 0.0 {
+                r2.reverse();
+                flipped = true;
+            }
+            if let Some(tris) = manifold3d::triangulate_polygons(&[r2], 1e-8) {
+                for [t0, t1, t2] in tris {
+                    let map_idx = |ti: u32| -> usize {
+                        if flipped { k - 1 - ti as usize } else { ti as usize }
+                    };
+                    let a = ring[map_idx(t0)];
+                    let b = ring[map_idx(t1)];
+                    let c = ring[map_idx(t2)];
+                    let (a, b, c) = if flipped { (a, c, b) } else { (a, b, c) };
+                    if a != b && b != c && c != a {
+                        m.faces.push([a, b, c]);
+                        if has_fm { m.face_materials.push(0); }
+                        added_here += 1;
+                    }
+                }
+            }
+        }
+        if added_here == 0 {
+            // Centroid-fan fallback preserving winding and vertex attributes.
+            let c_pos: DVec3 = pts3.iter().copied().sum::<DVec3>() / (k as f64);
+            let cid = m.positions.len() as u32;
+            m.positions.push(c_pos);
+            if has_uv {
+                let mut u = 0.0f64;
+                let mut v = 0.0f64;
+                for &vi in &ring {
+                    u += f64::from(m.uvs[vi as usize][0]);
+                    v += f64::from(m.uvs[vi as usize][1]);
+                }
+                m.uvs.push([(u / k as f64) as f32, (v / k as f64) as f32]);
+            }
+            if has_vc {
+                let mut s = [0.0f64; 3];
+                for &vi in &ring {
+                    let c = m.vertex_colors[vi as usize];
+                    s[0] += f64::from(c[0]);
+                    s[1] += f64::from(c[1]);
+                    s[2] += f64::from(c[2]);
+                }
+                m.vertex_colors.push([
+                    (s[0] / k as f64) as f32,
+                    (s[1] / k as f64) as f32,
+                    (s[2] / k as f64) as f32,
+                ]);
+            }
+            if has_ao {
+                let s: f64 = ring.iter().map(|&vi| f64::from(m.vertex_ao[vi as usize])).sum();
+                m.vertex_ao.push((s / k as f64) as f32);
+            }
+            if has_wear {
+                let s: f64 = ring.iter().map(|&vi| f64::from(m.edge_wear[vi as usize])).sum();
+                m.edge_wear.push((s / k as f64) as f32);
+            }
+            for i in 0..k {
+                m.faces.push([ring[i], ring[(i + 1) % k], cid]);
+                if has_fm { m.face_materials.push(0); }
+                added_here += 1;
+            }
+        }
+        if added_here > 0 {
+            holes_filled += 1;
+            faces_added += added_here;
+        }
+    }
+
+    let open_after = count_open_edges(part);
+    Ok(serde_json::json!({
+        "part": part.name,
+        "holes_filled": holes_filled,
+        "faces_added": faces_added,
+        "open_edges_before": open_before,
+        "open_edges_after": open_after,
+        "watertight": is_watertight(part),
+    }))
+}
+
 // --- Full-fidelity JSON scene serialization preserving Arc<MeshData> sharing ---
 
 #[derive(Serialize, Deserialize)]
@@ -1114,6 +1855,8 @@ struct SerMeshData {
     vertex_ao: Vec<f32>,
     #[serde(default)]
     edge_wear: Vec<f32>,
+    #[serde(default)]
+    face_materials: Vec<u16>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1131,6 +1874,18 @@ struct SerPart {
     instance_of: Option<String>,
     #[serde(default)]
     instance_offset: [f64; 3],
+    #[serde(default)]
+    material_slots: Vec<Material>,
+    #[serde(default = "default_shading_mode")]
+    shading_mode: String,
+    #[serde(default = "default_auto_smooth_deg")]
+    auto_smooth_angle_deg: f32,
+    #[serde(default)]
+    visibility: PartVisibility,
+    #[serde(default)]
+    shadow_catcher: bool,
+    #[serde(default)]
+    holdout: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1169,6 +1924,7 @@ pub fn scene_to_json(parts: &[Part], lookdev: &Lookdev, extra_json: &str) -> Res
                     vertex_colors: p.mesh.vertex_colors.clone(),
                     vertex_ao: p.mesh.vertex_ao.clone(),
                     edge_wear: p.mesh.edge_wear.clone(),
+                    face_materials: p.mesh.face_materials.clone(),
                 });
                 ptr_to_id.insert(ptr, id);
                 id
@@ -1183,6 +1939,12 @@ pub fn scene_to_json(parts: &[Part], lookdev: &Lookdev, extra_json: &str) -> Res
             tags: p.tags.clone(),
             instance_of: p.instance_of.clone(),
             instance_offset: p.instance_offset,
+            material_slots: p.material_slots.clone(),
+            shading_mode: p.shading_mode.clone(),
+            auto_smooth_angle_deg: p.auto_smooth_angle_deg,
+            visibility: p.visibility,
+            shadow_catcher: p.shadow_catcher,
+            holdout: p.holdout,
         });
     }
 
@@ -1212,6 +1974,7 @@ pub fn scene_from_json(json_str: &str) -> Result<(Vec<Part>, Lookdev, String), S
             (!m.vertex_colors.is_empty()).then_some(m.vertex_colors),
             (!m.vertex_ao.is_empty()).then_some(m.vertex_ao),
             (!m.edge_wear.is_empty()).then_some(m.edge_wear),
+            (!m.face_materials.is_empty()).then_some(m.face_materials),
         )?;
         arcs.push(Arc::new(data));
     }
@@ -1233,6 +1996,12 @@ pub fn scene_from_json(json_str: &str) -> Result<(Vec<Part>, Lookdev, String), S
             tags: sp.tags,
             instance_of: sp.instance_of,
             instance_offset: sp.instance_offset,
+            material_slots: sp.material_slots,
+            shading_mode: sp.shading_mode,
+            auto_smooth_angle_deg: sp.auto_smooth_angle_deg,
+            visibility: sp.visibility,
+            shadow_catcher: sp.shadow_catcher,
+            holdout: sp.holdout,
         });
     }
     let extra_val: serde_json::Value = serde_json::from_str(&doc.extra_json)
@@ -1344,5 +2113,89 @@ mod tests {
         assert!((parts[1].bounds().0.x - 4.5).abs() < 1e-9);
         assert_eq!(ld2.lights.len(), ld.lights.len());
         assert!(extra.contains("rig"));
+    }
+
+    #[test]
+    fn transform_rotates_single_target_around_custom_pivot() {
+        let mut b = cuboid("arm".into(), 2.0, 1.0, 1.0);
+        b.pivot = Some([-1.0, 0.0, 0.0]);
+        let mut parts = vec![b];
+        transform(&mut parts, &[0], &Transform::Rotate(DVec3::new(0.0, 0.0, 90.0)));
+        let (lo, hi) = parts[0].bounds();
+        // Original x in [-1, 1] rotated +90 deg around (-1, 0, 0) lands in x in [-1.5, -0.5], y in [0, 2].
+        assert!((lo.x - -1.5).abs() < 1e-6 && (hi.x - -0.5).abs() < 1e-6, "x={lo:?}..{hi:?}");
+        assert!((lo.y - 0.0).abs() < 1e-6 && (hi.y - 2.0).abs() < 1e-6, "y={lo:?}..{hi:?}");
+    }
+
+    #[test]
+    fn recalculate_normals_merge_fill_holes_and_shading_modes() {
+        let mut b = cuboid("inv".into(), 2.0, 2.0, 2.0);
+        for f in &mut b.mesh_mut().faces {
+            f.swap(1, 2);
+        }
+        assert!(mass(&b).0 < 0.0);
+        let rn = recalculate_normals(&mut b).unwrap();
+        assert!(rn["flipped_faces"].as_u64().unwrap() >= 12);
+        assert!(mass(&b).0 > 7.99);
+
+        // Split vertices (UV box unwrap) -> merge_by_distance welds back to 8 verts and stays watertight.
+        auto_uv_unwrap(&mut b, "box", 1.0).unwrap();
+        assert_eq!(b.vert_count(), 36);
+        let mg = merge_by_distance(&mut b, 1e-4).unwrap();
+        assert_eq!(mg["vertices_after"], 8);
+        assert!(is_watertight(&b));
+
+        // Remove top two faces to create an open hole -> fill_holes seals it back watertight!
+        {
+            let positions = b.mesh.positions.clone();
+            b.mesh_mut().faces.retain(|f| {
+                let [p0, p1, p2] = [
+                    positions[f[0] as usize],
+                    positions[f[1] as usize],
+                    positions[f[2] as usize],
+                ];
+                !(p0.z > 0.99 && p1.z > 0.99 && p2.z > 0.99)
+            });
+        }
+        assert!(!is_watertight(&b));
+        let fh = fill_holes(&mut b, 64).unwrap();
+        assert_eq!(fh["holes_filled"], 1);
+        assert_eq!(fh["watertight"], true);
+        assert!(is_watertight(&b));
+
+        // Shading modes produce distinct normals on a cylinder.
+        let mut c = cylinder("cyl".into(), 1.0, 2.0, 16);
+        c.shading_mode = "flat".into();
+        let n_flat = compute_part_normals(&c);
+        assert!(n_flat[0][0].dot(n_flat[0][1]) > 0.9999);
+        c.shading_mode = "smooth".into();
+        let n_smooth = compute_part_normals(&c);
+        assert!(n_smooth[0][0].dot(n_smooth[0][1]) < 0.999);
+        c.shading_mode = "weighted".into();
+        let n_wt = compute_part_normals(&c);
+        assert!(n_wt[0][0].length() > 0.99);
+    }
+
+    #[test]
+    fn material_slots_visibility_and_subdivide_roundtrip() {
+        let mut b = cuboid("multi".into(), 1.0, 1.0, 1.0);
+        let m2 = Material { base_color: [1.0, 0.0, 0.0], ..Default::default() };
+        let slot = b.assign_material_slot(&[0, 1], m2).unwrap();
+        assert_eq!(slot, 1);
+        let (sub, _) = subdivide_smooth(&b, 1).unwrap();
+        assert_eq!(sub.mesh.face_materials.len(), sub.face_count());
+        assert_eq!(sub.material_slots.len(), 1);
+        assert_eq!(sub.mesh.face_materials.iter().filter(|&&s| s == 1).count(), 8);
+
+        let mut p = sub;
+        p.visibility.shadow = false;
+        p.shadow_catcher = true;
+        p.shading_mode = "weighted".into();
+        let js = scene_to_json(&[p], &Lookdev::default(), "{}").unwrap();
+        let (back, _, _) = scene_from_json(&js).unwrap();
+        assert!(!back[0].visibility.shadow);
+        assert!(back[0].shadow_catcher);
+        assert_eq!(back[0].shading_mode, "weighted");
+        assert_eq!(back[0].material_slots.len(), 1);
     }
 }

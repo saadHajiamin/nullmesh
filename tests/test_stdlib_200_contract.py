@@ -143,7 +143,14 @@ EXPECTED_PACK_COUNTS: dict[str, int] = {
     "animation": 4,
     "rigging": 10,
     "mograph": 11,
-    "pipeline": 10,
+    "pipeline": 11,
+    "curves": 10,
+    "mesh_ops": 10,
+    "assets_uv": 10,
+    "spatial": 10,
+    "scene_graph": 9,
+    "timeline": 10,
+    "render_config": 9,
 }
 
 # Pre-existing Phase 1-4 core commands that belong to SPEC_200 (12 commands).
@@ -233,15 +240,15 @@ def test_spec_200_baseline_72_and_registry_counts():
             f"diff: {set(parsed) ^ set(SPEC_200)}"
         )
 
-    assert len(EXPECTED_PACK_COUNTS) == 20
-    assert sum(EXPECTED_PACK_COUNTS.values()) == 192
-    assert len(PACKS) == 192
+    assert len(EXPECTED_PACK_COUNTS) == 27
+    assert sum(EXPECTED_PACK_COUNTS.values()) == 261
+    assert len(PACKS) == 261
     assert set(PACKS.values()) == set(EXPECTED_PACK_COUNTS)
     for pack, expected in EXPECTED_PACK_COUNTS.items():
         actual = sum(1 for p in PACKS.values() if p == pack)
         assert actual == expected, f"pack {pack}: expected {expected}, got {actual}"
 
-    # Verify in a clean subprocess that core COMMANDS == 39, disjoint from PACKS, union == 231.
+    # Verify in a clean subprocess that core COMMANDS == 39, disjoint from PACKS, union == 300.
     code = """
 import json, sys
 from nullmesh.registry import COMMANDS, PACKS
@@ -262,9 +269,9 @@ print(json.dumps({
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     info = json.loads(proc.stdout)
     assert len(info["core"]) == 39, f"expected 39 core commands, got {len(info['core'])}"
-    assert len(info["packs"]) == 192
+    assert len(info["packs"]) == 261
     assert info["overlap"] == []
-    assert info["union_count"] == 231
+    assert info["union_count"] == 300
     assert info["loaded_packs"] == []
     assert info["forbidden"] == []
 

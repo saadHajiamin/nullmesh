@@ -86,6 +86,35 @@ def _sample_surface(ctx, target, count: int, max_slope_deg: float, rng: random.R
     return placed, max(sx, sy) * 0.5
 
 
+def _req_seed(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (-2147483648 <= val <= 2147483647):
+        raise ValueError(f"seed must be an integer between -2147483648 and 2147483647, got {val!r}")
+    return val
+
+
+def _resolve_name(scene: Scene, name, default_base: str) -> str:
+    if name is None:
+        return _unique_name(scene, default_base)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"name must be a non-empty string, got {name!r}")
+    _check_name_free(scene, name)
+    return name
+
+
+def _tag_parts(scene: Scene, target_or_names, add_tags: tuple[str, ...]) -> None:
+    pnames = scene.names(target_or_names) if isinstance(target_or_names, str) else list(target_or_names)
+    for pn in pnames:
+        meta = scene.get_part_meta(pn)
+        tags = list(meta.get("tags", []))
+        changed = False
+        for t in add_tags:
+            if t not in tags:
+                tags.append(t)
+                changed = True
+        if changed:
+            scene.set_part_meta(pn, tags=tags)
+
+
 @command("shape")
 def add_terrain(
     ctx,
@@ -95,21 +124,25 @@ def add_terrain(
     resolution=24,
     seed=42,
     base_thickness=0.5,
-    name="terrain",
+    name=None,
 ):
     """Add a closed watertight heightfield terrain slab with skirt and bottom cap."""
     w = float(size)
     d = w if depth is None else float(depth)
     h = float(height)
     base_t = float(base_thickness)
+    if not (math.isfinite(w) and math.isfinite(d) and math.isfinite(h) and math.isfinite(base_t)):
+        raise ValueError("size, depth, height and base_thickness must be finite")
     if w <= 0 or d <= 0 or h < 0 or base_t <= 0:
         raise ValueError("size, depth and base_thickness must be positive, and height >= 0")
     if not isinstance(resolution, int) or isinstance(resolution, bool) or not (2 <= resolution <= 128):
         raise ValueError(f"resolution must be an integer between 2 and 128, got {resolution!r}")
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "terrain")
 
     cols = resolution + 1
     raw = [
-        _fbm(i / resolution, j / resolution, int(seed))
+        _fbm(i / resolution, j / resolution, sd)
         for j in range(cols)
         for i in range(cols)
     ]
@@ -118,12 +151,9 @@ def add_terrain(
     heights = [base_t + ((val - lo_r) / span_r) * h for val in raw]
 
     terrain = Scene()
-    terrain.add_terrain_mesh(w, d, resolution, resolution, heights, 0.0, name)
-    terrain.apply_material(name, "matte_clay", [0.30, 0.34, 0.24], 0.92, 0.0)
-    if len(ctx.scene) > 0:
-        existing = set(ctx.scene.names("all"))
-        if name in existing:
-            raise ValueError(f"name '{name}' is already used")
+    terrain.add_terrain_mesh(w, d, resolution, resolution, heights, 0.0, actual_name)
+    terrain.set_part_meta(actual_name, tags=["terrain", "procedural"])
+    terrain.apply_material(actual_name, "matte_clay", [0.30, 0.34, 0.24], 0.92, 0.0)
     ctx.scene.absorb(terrain)
 
 
@@ -143,14 +173,17 @@ def scatter_on_surface(
     """Scatter copies of `shape` across `target` using downward BVH raycasts and slope filtering."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 300):
         raise ValueError(f"count must be an integer between 1 and 300, got {count!r}")
-    if isinstance(max_slope_deg, bool) or not isinstance(max_slope_deg, (int, float)) or not (0.0 <= float(max_slope_deg) <= 90.0):
+    if isinstance(max_slope_deg, bool) or not isinstance(max_slope_deg, (int, float)) or not math.isfinite(max_slope_deg) or not (0.0 <= float(max_slope_deg) <= 90.0):
         raise ValueError(f"max_slope_deg must be in 0..=90, got {max_slope_deg!r}")
-    if isinstance(min_scale, bool) or isinstance(max_scale, bool) or float(min_scale) <= 0 or float(max_scale) < float(min_scale):
+    s_min = _req_float(min_scale, "min_scale", 0.0, strict_min=True)
+    s_max = _req_float(max_scale, "max_scale", 0.0, strict_min=True)
+    if s_max < s_min:
         raise ValueError(f"invalid scale range [{min_scale}, {max_scale}]")
-    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not (0.0 <= float(margin) < 0.49):
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or not (0.0 <= float(margin) < 0.49):
         raise ValueError(f"margin must be in [0, 0.49), got {margin!r}")
     if isinstance(shape, str):
         raise ValueError("scatter_on_surface expects a shape expression, e.g. cone(0.3, 1.0)")
+    sd = _req_seed(seed)
 
     lo, hi = ctx.scene.bounds(target)
     mx = (hi[0] - lo[0]) * float(margin)
@@ -164,7 +197,7 @@ def scatter_on_surface(
         area = max(0.0, (x1 - x0) * (y1 - y0))
         count = max(1, min(300, int(round(area * float(density)))))
 
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
     attempts = max(count * 10, 40)
     candidates = [(rng.uniform(x0, x1), rng.uniform(y0, y1)) for _ in range(attempts)]
     hits = ctx.scene.raycast_surface_points(target, candidates)
@@ -186,11 +219,12 @@ def scatter_on_surface(
             skipped_slope += 1
             continue
         inst = shape.copy()
-        sc = rng.uniform(float(min_scale), float(max_scale))
+        sc = rng.uniform(s_min, s_max)
         inst.scale(sc, sc, sc, "all")
         inst.rotate(0.0, 0.0, rng.uniform(0.0, 360.0), "all")
         ilo, ihi = inst.bounds("all")
         inst.translate(x - (ilo[0] + ihi[0]) * 0.5, y - (ilo[1] + ihi[1]) * 0.5, hz - ilo[2], "all")
+        _tag_parts(inst, "all", ("scatter",))
         placed_scenes.append(inst)
 
     if placed_scenes:
@@ -212,21 +246,20 @@ def _check_name_free(scene: Scene, name: str) -> None:
 
 
 @command("shape")
-def add_puddles(ctx, target=None, count=4, radius=None, thickness=None, seed=42, name="puddles"):
+def add_puddles(ctx, target=None, count=4, radius=None, thickness=None, seed=42, name=None):
     """Add glossy reflective thin water puddles seated on `target` (or floor z=0)."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 100):
         raise ValueError(f"count must be an integer between 1 and 100, got {count!r}")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "puddles")
+    rng = random.Random(sd)
     pts, span = _sample_surface(ctx, target, count, max_slope_deg=18.0, rng=rng)
     if not pts and target is not None:
         pts, span = _sample_surface(ctx, target, count, max_slope_deg=45.0, rng=rng)
     if not pts:
         raise ValueError(f"could not find flat surface points for puddles on '{target}'")
-    rad = max(span * 0.16, 0.15) if radius is None else float(radius)
-    th = max(rad * 0.03, 0.01) if thickness is None else float(thickness)
-    if rad <= 0 or th <= 0:
-        raise ValueError("radius and thickness must be positive")
+    rad = max(span * 0.16, 0.15) if radius is None else _req_float(radius, "radius", 0.0, strict_min=True)
+    th = max(rad * 0.03, 0.01) if thickness is None else _req_float(thickness, "thickness", 0.0, strict_min=True)
 
     discs: list[Scene] = []
     for x, y, hz in pts:
@@ -238,25 +271,24 @@ def add_puddles(ctx, target=None, count=4, radius=None, thickness=None, seed=42,
         p.translate(x, y, hz + th * 0.5, "all")
         discs.append(p)
     tmp = Scene()
-    tmp.add_group(discs, name, None, "puddles")
-    tmp.apply_material(name, "glass", [0.12, 0.28, 0.42], 0.04, 0.18, 1.333, 0.0, 0.78)
+    tmp.add_group(discs, actual_name, None, "puddles")
+    tmp.apply_material(actual_name, "glass", [0.12, 0.28, 0.42], 0.04, 0.18, 1.333, 0.0, 0.78)
     ctx.scene.absorb(tmp)
 
 
 @command("shape")
-def add_moss(ctx, target=None, count=8, radius=None, height=None, seed=42, name="moss"):
+def add_moss(ctx, target=None, count=8, radius=None, height=None, seed=42, name=None):
     """Add low organic green matte moss clusters seated on `target` (or floor z=0)."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 150):
         raise ValueError(f"count must be an integer between 1 and 150, got {count!r}")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "moss")
+    rng = random.Random(sd)
     pts, span = _sample_surface(ctx, target, count, max_slope_deg=45.0, rng=rng)
     if not pts:
         raise ValueError(f"could not find surface points for moss on '{target}'")
-    rad = max(span * 0.075, 0.08) if radius is None else float(radius)
-    h = max(rad * 0.35, 0.03) if height is None else float(height)
-    if rad <= 0 or h <= 0:
-        raise ValueError("radius and height must be positive")
+    rad = max(span * 0.075, 0.08) if radius is None else _req_float(radius, "radius", 0.0, strict_min=True)
+    h = max(rad * 0.35, 0.03) if height is None else _req_float(height, "height", 0.0, strict_min=True)
 
     patches: list[Scene] = []
     for x, y, hz in pts:
@@ -268,24 +300,26 @@ def add_moss(ctx, target=None, count=8, radius=None, height=None, seed=42, name=
         m.translate(x, y, hz - lo[2], "all")
         patches.append(m)
     tmp = Scene()
-    tmp.add_group(patches, name, None, "moss")
-    tmp.apply_material(name, "matte_clay", [0.16, 0.34, 0.12], 0.94, 0.0)
+    tmp.add_group(patches, actual_name, None, "moss")
+    _tag_parts(tmp, actual_name, ("moss", "organic"))
+    tmp.apply_material(actual_name, "matte_clay", [0.16, 0.34, 0.12], 0.94, 0.0)
     ctx.scene.absorb(tmp)
 
 
 @command("shape")
-def add_rubble(ctx, target=None, count=10, min_size=None, max_size=None, seed=42, name="rubble"):
+def add_rubble(ctx, target=None, count=10, min_size=None, max_size=None, seed=42, name=None):
     """Add irregular convex-hull rubble rocks seated on `target` (or floor z=0)."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 150):
         raise ValueError(f"count must be an integer between 1 and 150, got {count!r}")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "rubble")
+    rng = random.Random(sd)
     pts, span = _sample_surface(ctx, target, count, max_slope_deg=45.0, rng=rng)
     if not pts:
         raise ValueError(f"could not find surface points for rubble on '{target}'")
-    s_min = max(span * 0.04, 0.08) if min_size is None else float(min_size)
-    s_max = max(s_min * 2.1, 0.18) if max_size is None else float(max_size)
-    if s_min <= 0 or s_max < s_min:
+    s_min = max(span * 0.04, 0.08) if min_size is None else _req_float(min_size, "min_size", 0.0, strict_min=True)
+    s_max = max(s_min * 2.1, 0.18) if max_size is None else _req_float(max_size, "max_size", 0.0, strict_min=True)
+    if s_max < s_min:
         raise ValueError(f"invalid rubble size range [{s_min}, {s_max}]")
 
     rocks: list[Scene] = []
@@ -314,8 +348,9 @@ def add_rubble(ctx, target=None, count=10, min_size=None, max_size=None, seed=42
         rock.translate(x, y, hz - lo[2], "all")
         rocks.append(rock)
     tmp = Scene()
-    tmp.add_group(rocks, name, None, "rubble")
-    tmp.apply_material(name, "matte_clay", [0.40, 0.37, 0.33], 0.88, 0.02)
+    tmp.add_group(rocks, actual_name, None, "rubble")
+    _tag_parts(tmp, actual_name, ("rubble", "procedural"))
+    tmp.apply_material(actual_name, "matte_clay", [0.40, 0.37, 0.33], 0.88, 0.02)
     ctx.scene.absorb(tmp)
 
 
@@ -482,15 +517,16 @@ def add_vines(
     turns=2.5,
     seed=42,
     color=(0.14, 0.36, 0.12),
-    name="vines",
+    name=None,
 ):
     """Grow climbing tubular ivy vines with leaf blades wrapping around `target` (or a vertical post)."""
     n_vines = _req_int(count, "count", 1, 64)
     n_leaves = _req_int(leaves, "leaves", 0, 80)
     n_turns = _req_float(turns, "turns", 0.0, 20.0)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "vines")
+    rng = random.Random(sd)
 
     if target is not None:
         lo, hi = ctx.scene.bounds(target)
@@ -555,7 +591,7 @@ def add_vines(
         l_part.apply_material("leaves", "matte_clay", col, 0.72, 0.0)
         parts.append(l_part)
         labels.append("leaves")
-    tmp.add_group(parts, name, labels, "vines")
+    tmp.add_group(parts, actual_name, labels, "vines")
     ctx.scene.absorb(tmp)
 
 
@@ -570,14 +606,15 @@ def add_grass_cracks(
     spread=None,
     seed=42,
     color=(0.20, 0.42, 0.14),
-    name="grass_cracks",
+    name=None,
 ):
     """Spawn weed and grass blade clusters along procedural seams/joints on `target` (or floor z=0)."""
     n_tufts = _req_int(count, "count", 1, 200)
     n_lines = _req_int(lines, "lines", 1, 20)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "grass_cracks")
+    rng = random.Random(sd)
 
     if target is not None:
         lo, hi = ctx.scene.bounds(target)
@@ -634,8 +671,8 @@ def add_grass_cracks(
             _append_prism_blade(pos, faces, (ox, oy, hz - bl * 0.05), fwd, side, up, bl, bwd, bwd * 0.35)
 
     tmp = Scene()
-    tmp.add_mesh(name, pos, faces, tags=["grass_cracks", "foliage"])
-    tmp.apply_material(name, "matte_clay", col, 0.82, 0.0)
+    tmp.add_mesh(actual_name, pos, faces, tags=["grass_cracks", "foliage"])
+    tmp.apply_material(actual_name, "matte_clay", col, 0.82, 0.0)
     ctx.scene.absorb(tmp)
 
 
@@ -648,13 +685,14 @@ def add_rain_streaks(
     thickness=None,
     wetness=0.75,
     seed=42,
-    name="rain_streaks",
+    name=None,
 ):
     """Add glossy water droplet streaks on a glass/metal surface and optionally increase surface wetness."""
     n = _req_int(count, "count", 1, 300)
     wet = None if wetness is None else _req_float(wetness, "wetness", 0.0, 1.0)
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "rain_streaks")
+    rng = random.Random(sd)
 
     if target is not None:
         lo, hi = ctx.scene.bounds(target)
@@ -685,9 +723,9 @@ def add_rain_streaks(
         _append_closed_tube(pos, faces, pts, rads, sides=6)
 
     tmp = Scene()
-    tmp.add_mesh(name, pos, faces, tags=["rain_streaks", "fx"])
+    tmp.add_mesh(actual_name, pos, faces, tags=["rain_streaks", "fx"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps(
             {
                 "preset": "glass",
@@ -719,11 +757,12 @@ def add_snow_cover(
     """Apply shader snow weathering and generate top-facing snow cap geometry on `target`."""
     amt = _req_float(amount, "amount", 0.0, 1.0)
     rgh = _req_float(roughness, "roughness", 0.02, 1.0)
+    sd = _req_seed(seed)
     matched = ctx.scene.names(target)
     lo, hi = ctx.scene.bounds(target)
     diag = math.sqrt(sum((hi[k] - lo[k]) ** 2 for k in range(3)))
     thick = max(diag * 0.025, 0.02) if thickness is None else _req_float(thickness, "thickness", 0.002, strict_min=True)
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
 
     ctx.scene.set_material_ext(target, json.dumps({"snow_amount": amt}))
 
@@ -811,7 +850,7 @@ def add_dust_layer(
             json.dumps(
                 {
                     "dust_amount": amt,
-                    "secondary_color": col,
+                    "dust_color": col,
                     "roughness": blended_r,
                 }
             ),
@@ -839,6 +878,7 @@ def add_cracks(
     """Generate procedural branching fracture lines along the top surface of `target`."""
     n_cracks = _req_int(count, "count", 1, 64)
     col = _req_rgb(color, "color")
+    sd = _req_seed(seed)
     matched = ctx.scene.names(target)
     lo, hi = ctx.scene.bounds(target)
     sx = max(hi[0] - lo[0], 0.2)
@@ -847,7 +887,7 @@ def add_cracks(
     w = max(span * 0.012, 0.008) if width is None else _req_float(width, "width", 0.001, strict_min=True)
     d = max(w * 0.45, 0.004) if depth is None else _req_float(depth, "depth", 0.001, strict_min=True)
     crack_len = span * 0.45 if length is None else _req_float(length, "length", 0.01, strict_min=True)
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
 
     pos: list = []
     faces: list = []

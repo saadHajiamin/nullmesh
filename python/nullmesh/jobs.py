@@ -79,15 +79,29 @@ def _atomic_write_pid(path: Path, pid: int) -> None:
     os.replace(tmp_path, path)
 
 
-def _read_pid_file(path: Path) -> int | None:
+_CHILDREN: list[subprocess.Popen] = []
+
+
+def _reap_children() -> None:
+    """Reap finished detached child handles in long-lived parents (e.g. MCP server)."""
+    alive: list[subprocess.Popen] = []
+    for proc in _CHILDREN:
+        if proc.poll() is None:
+            alive.append(proc)
+    _CHILDREN[:] = alive
+
+
+def _read_pid_file(path: Path) -> int | str | None:
     try:
         raw = path.read_text(encoding="utf-8").strip()
-        if not raw:
-            return None
-        pid = int(raw)
-        return pid if pid > 0 else None
-    except (OSError, ValueError):
+    except OSError:
         return None
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
 
 
 def _read_log_tail(log_path: Path, max_bytes: int = LOG_TAIL_BYTES) -> str:
@@ -134,6 +148,7 @@ def submit_job(
     units: str = "m",
     expanded_pipeline: list[str] | None = None,
 ) -> dict:
+    _reap_children()
     job_id = uuid.uuid4().hex[:16]
     jdir = job_dir(job_id)
     jdir.mkdir(parents=True, exist_ok=False)
@@ -187,6 +202,7 @@ def submit_job(
             cwd=cwd,
             env=env,
         )
+    _CHILDREN.append(proc)
     # Write worker PID to a separate file so parent never clobbers a fast child's status.json.
     _atomic_write_pid(pid_path, proc.pid)
 
@@ -199,7 +215,21 @@ def submit_job(
     }
 
 
-def _mark_job_failed(status_path: Path, log_path: Path, data: dict, message: str) -> None:
+def _mark_job_failed(status_path: Path, log_path: Path, data: dict, message: str) -> dict:
+    # Re-read status.json immediately before writing to prevent TOCTOU clobbering a finished worker.
+    try:
+        fresh = json.loads(status_path.read_text(encoding="utf-8"))
+        if isinstance(fresh, dict):
+            if fresh.get("status") not in ("queued", "running"):
+                return fresh
+            fresh_pid = fresh.get("pid")
+            if isinstance(fresh_pid, int) and not isinstance(fresh_pid, bool) and fresh_pid > 0:
+                if _pid_alive(fresh_pid):
+                    return fresh
+            data = fresh
+    except (OSError, ValueError):
+        pass
+
     tail = _read_log_tail(log_path)
     detail = f"{message}\n{tail}" if tail else message
     data["status"] = "failed"
@@ -207,9 +237,11 @@ def _mark_job_failed(status_path: Path, log_path: Path, data: dict, message: str
     data["error"] = detail
     data["log_tail"] = tail
     _atomic_write_json(status_path, data)
+    return data
 
 
 def job_status(job_id: str) -> dict:
+    _reap_children()
     jdir = job_dir(job_id)
     status_path = jdir / "status.json"
     log_path = jdir / "worker.log"
@@ -226,13 +258,28 @@ def job_status(job_id: str) -> dict:
         pid = data.get("pid")
         if pid is None and st == "queued":
             pid = _read_pid_file(pid_path)
-        if isinstance(pid, bool):
-            _mark_job_failed(status_path, log_path, data, f"worker process {pid!r} is no longer running")
-        elif isinstance(pid, int):
-            if not _pid_alive(pid):
-                _mark_job_failed(status_path, log_path, data, f"worker process {pid} is no longer running")
+        if pid is not None:
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                data = _mark_job_failed(
+                    status_path,
+                    log_path,
+                    data,
+                    f"worker process {pid!r} is no longer running",
+                )
+            elif not _pid_alive(pid):
+                data = _mark_job_failed(
+                    status_path,
+                    log_path,
+                    data,
+                    f"worker process {pid} is no longer running",
+                )
         elif st == "running":
-            _mark_job_failed(status_path, log_path, data, f"worker process {pid} is no longer running")
+            data = _mark_job_failed(
+                status_path,
+                log_path,
+                data,
+                f"worker process {pid!r} is no longer running",
+            )
         elif st == "queued":
             created_dt = _parse_iso_utc(data.get("created_at"))
             age_s = (
@@ -241,7 +288,7 @@ def job_status(job_id: str) -> dict:
                 else QUEUED_STARTUP_GRACE_S
             )
             if age_s >= QUEUED_STARTUP_GRACE_S:
-                _mark_job_failed(
+                data = _mark_job_failed(
                     status_path,
                     log_path,
                     data,

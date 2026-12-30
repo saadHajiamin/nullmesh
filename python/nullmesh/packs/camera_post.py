@@ -102,8 +102,8 @@ def add_camera_shake(ctx, amplitude=0.04, frequency=6.0, seed=42, offset=None, r
         "shake_rot_deg": rot,
     }))
     ctx.motion["camera_shake"] = {
-        "amplitude": amp,
-        "frequency": freq,
+        "amp": amp,
+        "freq": freq,
         "seed": sd,
         "offset": off,
         "rot_deg": rot,

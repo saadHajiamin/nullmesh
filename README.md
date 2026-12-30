@@ -1,13 +1,13 @@
 # NullMesh
 
-Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL, a **200-function standard library** across **20 lazy-loaded packs** (**231 total registered commands** = 39 core + 192 pack, preserving full backward compatibility with all 72 baseline commands), and zero Blender or GUI/windowing dependencies.
+Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL, a **300-function standard library** across **27 lazy-loaded packs** (**300 total registered commands** = 39 core + 261 pack, preserving full backward compatibility with all 72 baseline and 231 Phase 6 commands), and zero Blender or GUI/windowing dependencies.
 
 ## Install & Optional Extras
 
 Requires Python 3.9+, Rust, and (when building from source) git, CMake, and a C++ compiler for Manifold CSG. Core installs require only `pyyaml>=6` (no `numpy`, `pillow`, or `opencv`).
 
 ```bash
-pip install nullmesh                 # Core: Manifold CSG, CPU snapshot, headless wgpu PBR, YAML macros, all 20 lazy packs
+pip install nullmesh                 # Core: Manifold CSG, CPU snapshot, headless wgpu PBR, YAML macros, all 27 lazy packs
 pip install "nullmesh[mcp]"          # Adds 6-tool FastMCP stdio server (nullmesh-mcp)
 pip install "nullmesh[pathtrace]"    # Adds Mitsuba 3 / Dr.Jit Tier-3 path tracer
 pip install "nullmesh[video]"        # Adds bundled FFmpeg fallback via imageio-ffmpeg
@@ -27,13 +27,19 @@ pytest -q
 
 ```bash
 # CAD enclosure with hex vent grille, exploded view, 4-view CPU check & STL (always in mm)
-nullmesh 'units("mm") | add_enclosure(60,40,name="case") | boolean_cut("case.lid", add_vent_grille(30,20,pattern="hex"), face="top") | exploded_view(gap=12) | snapshot_4view("check.png") | export("case.stl")'
+nullmesh 'units("mm") | add_enclosure(60,40,name="case") | boolean_cut("case.lid", add_vent_grille(30,20,pattern="hex"), face="top") | exploded_view(gap=12) | snapshot_4view("check.png") | export_stl("case.stl", require_watertight=True)'
 
-# Procedural hero lookdev render with post-processing (headless Rust wgpu PBR)
-nullmesh 'add_box(1.2,1.2,1.2,name="hero") | bevel_edges("hero",width=0.08) | mat_carbon_fiber("hero") | add_edge_wear("hero",amount=0.45) | add_sun_sky(time_of_day=16.5) | add_bloom(strength=0.4) | apply_lut("teal_orange") | frame_camera("3/4_hero") | render("hero.png", mode="realtime", res=1080)'
+# Progressive-disclosure lookup & schema inspection (pure AST, zero eager pack imports)
+nullmesh 'search_functions("gear", limit=5) | get_function_schema("bevel_edges")'
 
-# Spatial pre-export assertions (gates export, compress_glb, export_usd, and export_fbx)
+# Procedural hero lookdev render with AgX color management & post-FX (headless Rust wgpu PBR)
+nullmesh 'add_box(1.2,1.2,1.2,name="hero") | bevel_edges("hero",width=0.08) | mat_carbon_fiber("hero") | add_edge_wear("hero",amount=0.45) | set_color_management(view_transform="AgX",look="high_contrast") | add_sun_sky(time_of_day=16.5) | add_bloom(strength=0.4) | apply_lut("teal_orange") | frame_camera("3/4_hero") | render("hero.png", mode="realtime", res=1080)'
+
+# Spatial pre-export assertions (gates export, compress_glb, export_usd, export_fbx, export_stl, export_obj, export_to_blender)
 nullmesh --scene bot --assert watertight=true,min_wall_mm=1.2,no_collisions=true 'add_box(20,20,20,name="b") | compress_glb("bot.glb")'
+
+# Zero-Blender handoff bundle (.glb/.usd + scene.json + standalone headless render.py)
+nullmesh 'add_box(1,1,1,name="hero") | set_render_config(aspect="1:1",res=512,engine="cycles") | export_to_blender(out_dir="blender_bundle",format="both",run=False)'
 
 # Architecture + nature + custom-view blueprint SVG
 nullmesh 'add_room_shell(open_front=True,name="room") | add_tree(style="oak",pos=(5,0,0)) | export_blueprint("plan.svg", views=["top","front"])'
@@ -45,19 +51,19 @@ nullmesh --job-status <job_id>
 
 ## Architecture & Core Commands (39 Core)
 
-Core commands live in `python/nullmesh/commands.py` and never import any pack:
+Core commands live in `python/nullmesh/commands.py` (all 39 documented with concise docstrings) and never import any pack:
 
 - **Shapes**: `box`, `cylinder`, `sphere`, `cone`, `rounded_box`, `rounded_cylinder`, `group` (take `name=`, centered at origin).
 - **Modifiers**: `translate`, `rotate`, `scale`, `cut`, `union`, `intersect`, `shell`, `array`, `mirror`, `apply_material`, `add_emission` (target a part, group prefix, or `"all"`; omit target inside nested shapes).
-- **Lookdev & Motion**: `add_studio_light` (`dramatic_rim`, `soft_studio`, `three_point`, `top_spot`), `add_volumetric_fog`, `add_ground`, `frame_camera` (`3/4_hero`, `front`, `side`, `top`, `iso`), `set_focal_length`, `set_easing` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `spring`), `orbit_camera`, `flythrough_path`, `assemble_parts`, `animate_spin`, `render_turntable`.
-- **State & Output**: `units("mm"|"cm"|"m")`, `undo(n)`, `reset()`, `history()`, `snapshot(out, res=512)`, `render(out, mode="snapshot"|"realtime"|"pathtrace", res=1080, samples=None)`, `export(path)` (`.glb` in m Y-up, `.stl` in mm Z-up), `job_status(job_id)`.
+- **Lookdev & Motion**: `add_studio_light` (`dramatic_rim`, `soft_studio`, `three_point`, `top_spot`), `add_volumetric_fog`, `add_ground`, `frame_camera` (`3/4_hero`, `front`, `side`, `right`, `left`, `back`, `top`, `iso`), `set_focal_length`, `set_easing` (`linear`, `ease_in`, `ease_out`, `ease_in_out`, `cubic_in_out`, `bounce`, `spring`), `orbit_camera`, `flythrough_path`, `assemble_parts`, `animate_spin`, `render_turntable`.
+- **State & Output**: `units("mm"|"cm"|"m")`, `undo(n)`, `reset()`, `history()`, `snapshot(out, res=512)`, `render(out, mode=None, res=None, width=None, height=None, samples=None)` (honors `set_render_config` when omitted), `export(path)` (`.glb` in m Y-up, `.stl` in mm Z-up), `job_status(job_id)`.
 - **3-Tier Renderer**:
   1. `snapshot` — Rust CPU 4-view orthographic diagnostic rasterizer (`2*res × 2*res`).
-  2. `realtime` — Headless Rust `wgpu` PBR renderer (shadows, procedural materials, SSS/aniso/hologram/toon shaders, weathering overlays, HDRI/sun-sky/area/spot/gobo/caustics, additive/alpha FX, DOF, bloom, LUT, backdrops, ACES tonemap, `llvmpipe` CPU fallback).
+  2. `realtime` — Headless Rust `wgpu` PBR renderer (shadows, texture arrays, triplanar mapping, material slots & blending, procedural shaders, weathering overlays, HDRI/sun-sky/area/spot/gobo/caustics, additive/alpha FX, shadow catchers, holdout masks, Cryptomatte & multi-layer OpenEXR 2.0 passes, DOF, bloom, LUT, backdrops, `AgX`/`ACES`/`Filmic`/`Standard`/`Raw` color management, `llvmpipe` CPU fallback).
   3. `pathtrace` — Lazy Mitsuba 3 `scalar_rgb` path tracer (`nullmesh[pathtrace]`).
-- **YAML Macros & MCP**: `save_macro` / `list_macros` manage strict YAML-only macros under `$NULLMESH_HOME/macros/` (zero arbitrary Python). `nullmesh-mcp` serves 6 compact stdio tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`, `< 1,000` tokens). See `AGENTS.md` (`< 800` tokens) for LLM usage examples.
+- **Progressive Discovery, YAML Macros & MCP**: `search_functions` and `get_function_schema` (in lazy `scene_graph` pack) inspect all 300 commands and docstrings via pure stdlib `ast` with zero eager pack imports. `save_macro` / `list_macros` manage strict YAML-only macros under `$NULLMESH_HOME/macros/` (zero arbitrary Python). `nullmesh-mcp` serves 6 compact stdio tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`, `< 1,000` tokens). See `AGENTS.md` (`< 800` tokens) for LLM usage examples.
 
-## 20 Lazy Domain Packs (`nullmesh/packs/`, 192 Pack Commands)
+## 27 Lazy Domain Packs (`nullmesh/packs/`, 261 Pack Commands)
 
 Each pack is imported **only** when one of its commands is called (zero cross-pack imports; zero `numpy`/`PIL`/`cv2`/`mitsuba` at boot).
 
@@ -82,18 +88,27 @@ Each pack is imported **only** when one of its commands is called (zero cross-pa
 | `animation` | 4 | `dolly_zoom`, `animate_float`, `drop_physics`, `cloth_drape` |
 | `rigging` | 10 | `add_mannequin`, `auto_rig`, `set_pose`, `look_at`, `add_ik_chain`, `animate_walk`, `animate_breathe`, `add_fur_shell`, `pin_cloth`, `mirror_pose` |
 | `mograph` | 11 | `exploded_view`, `add_text_3d`, `add_callout_label`, `add_dimension_line`, `add_grid_floor`, `add_bar_chart_3d`, `add_radar_sweep`, `add_glitch_slice`, `add_kinetic_wave`, `add_bounding_box_hud`, `add_orbit_rings` |
-| `pipeline` | 10 | `batch_variants`, `swap_asset`, `randomize_seed`, `bake_lighting`, `compress_glb`, `export_usd`, `export_fbx`, `render_alpha_sticker`, `save_checkpoint`, `diff_scenes` |
+| `pipeline` | 11 | `batch_variants`, `swap_asset`, `randomize_seed`, `bake_lighting`, `compress_glb`, `export_usd`, `export_fbx`, `render_alpha_sticker`, `save_checkpoint`, `diff_scenes`, `load_checkpoint` |
+| `curves` | 10 | `add_polyline`, `add_bezier_curve`, `extrude_profile`, `revolve_profile`, `sweep_along_path`, `loft_profiles`, `offset_profile`, `fillet_corners`, `bisect_mesh`, `bridge_edge_loops` |
+| `mesh_ops` | 10 | `select_faces`, `select_edges`, `select_by_tag`, `recalculate_normals`, `merge_by_distance`, `fill_holes`, `separate_loose_parts`, `join_meshes`, `apply_transforms`, `set_shading` |
+| `assets_uv` | 10 | `import_mesh`, `import_svg`, `apply_image_texture`, `add_decal`, `set_uv_scale`, `triplanar_map`, `bake_normal_map`, `assign_material_slot`, `blend_materials`, `set_vertex_color` |
+| `spatial` | 10 | `get_bounds`, `get_volume_area`, `raycast`, `check_floating`, `check_occlusion`, `check_scale_ratio`, `get_camera_coverage`, `get_distance`, `assert_no_overlap`, `get_part_stats` |
+| `scene_graph` | 9 | `set_transform`, `move_relative`, `delete_object`, `rename_object`, `set_visibility`, `set_parent`, `duplicate_object`, `search_functions`, `get_function_schema` |
+| `timeline` | 10 | `set_timeline`, `add_keyframe`, `add_camera`, `switch_camera`, `track_camera_to`, `animate_visibility`, `animate_morph`, `animate_path_follow`, `loop_animation`, `add_motion_blur` |
+| `render_config` | 9 | `set_render_config`, `set_world_environment`, `set_color_management`, `set_shadow_catcher`, `set_holdout_mask`, `add_render_pass`, `export_to_blender`, `export_stl`, `export_obj` |
 
-## Phase 6 Highlights & Fixes
+## Phase 7 Highlights & P6-V Fixes
 
-- **Pre-export assertion gates**: `--assert` now validates and rolls back before writing `export`, `compress_glb`, `export_usd`, and `export_fbx`.
-- **Blueprint views forwarding**: `export_blueprint(out, views=...)` validates and forwards custom views (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`) to the Rust SVG generator.
-- **Detached job queue robustness**: `jobs.py` persists `worker.pid` on submission and applies stale-PID detection to both `queued` (with startup grace period) and `running` jobs.
-- **FX collision exclusion**: All FX parts are tagged `PartRole::Fx` and skipped by `Scene::analyze()`, `--assert no_collisions=true`, and `min_wall_mm`.
-- **Rust-native I/O & Vision**: PNG encoding/decoding, 8/16-bit depth maps, world/camera/tangent normal maps, wireframe overlays, alpha stickers, contact sheets, RMSE/PSNR diffing, SVG blueprints, quantized GLB (`KHR_mesh_quantization`), OpenUSD (`.usda`), and FBX 7.4 ASCII run natively in Rust.
+- **300-function standard library**: Adds 69 commands across 7 new lazy packs (`curves`, `mesh_ops`, `assets_uv`, `spatial`, `scene_graph`, `timeline`, `render_config`) plus `pipeline:load_checkpoint` closing the loop on `save_checkpoint`.
+- **Zero-Blender handoff (`export_to_blender`)**: Writes `.glb`/`.usd` + validated `scene.json` + standalone headless Blender `render.py`; calls `shutil.which("blender")` only when `run=True` and installed, returning a structured JSON bundle manifest without requiring Blender.
+- **Extended pre-export assertion gates**: `--assert` now validates and rolls back before writing `export`, `compress_glb`, `export_usd`, `export_fbx`, `export_stl`, `export_obj`, and `export_to_blender`.
+- **Pure-Rust importers & OpenEXR 2.0**: `src/import_io.rs` imports `.stl` (binary/ASCII), `.obj` (+`.mtl`), `.glb` (incl. `KHR_mesh_quantization`), and planar/faceted ISO 10303-21 `.step`/`.stp`; `src/exr.rs` writes uncompressed scanline multi-layer OpenEXR passes (`beauty`, `diffuse`, `glossy`, `mist`, `CryptoObject00`, `normal`, `depth`).
+- **Textures, multi-material slots, blending & color management**: `wgpu` shader `texture_2d_array` bindings (`png`/`bmp`/`pnm`/`tga`, zero new crates), triplanar mapping, alpha decals, per-face `material_slots`, single-level `blend_materials`, native `PartVisibility` (`viewport`/`render`/`shadow`/`ray`), `shadow_catcher`/`holdout`, and `AgX`/`ACES`/`Filmic`/`Standard`/`Raw` color management.
+- **P6-V audit fixes**: Dedicated `wear_color`/`rust_color`/`dust_color`/`outline_color` shader slots (preserving `secondary_color`), `toon` `bands >= 2.0`, `hologram` `opacity`, `subsurface_radius`, un-clamped procedural shader knobs, symmetric `-32767..=32767` GLB quantization, `transform()` pivot preservation, unit-scaled `arch.py` + doorway hinge clearance, strict `bool`-rejecting seeds, and macro pack-shadowing order independent of load state.
 
 ## Limits
 
 - `shell` / `shell_mesh` is exact for convex flat-sided parts; non-convex parts use Minkowski erosion (and `open=` requires a convex target).
+- `import_mesh` supports planar/faceted B-rep `.step`/`.stp` files and non-Draco `.glb` files (curved NURBS and `KHR_draco_mesh_compression` return explicit actionable errors).
 - `--scene` replays step history without a file lock; run commands targeting the same scene sequentially.
 - A failed pipeline or assertion rolls back scene state; previously written files remain on disk.

@@ -7,8 +7,9 @@ struct ToneParams {
     chromatic_aberration: f32,
     film_grain: f32,
     lut_id: f32,            // 0=none, 1=noir, 2=matte, 3=teal_orange, 4=warm, 5=cool, 6=vintage
-    color_grade: vec4<f32>, // rgb multiplier, w=transparent_bg (1.0 -> keep alpha via mask)
+    color_grade: vec4<f32>, // rgb multiplier, w=transparent_bg (1.0 -> alpha composited on CPU readback via fg_mask in wgpu_render.rs)
     resolution: vec4<f32>,  // w, h, seed, 0
+    cm_params: vec4<f32>,   // x=view_transform_id (0=filmic/aces, 1=agx, 2=standard, 3=raw), y=contrast_power, z=gamma, w=look_saturation
 };
 
 @group(0) @binding(0)
@@ -49,6 +50,40 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+         - 40.14 * x4 * x
+         + 31.96 * x4
+         - 6.868 * x2 * x
+         + 0.4298 * x2
+         + 0.1191 * x
+         - 0.00232;
+}
+
+fn agx_tonemap(val_in: vec3<f32>) -> vec3<f32> {
+    // Troy Sobotka's AgX Rec.709 inset matrix, log2 range, sigmoid curve, and outset matrix.
+    let agx_inset = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297)
+    );
+    let agx_outset = mat3x3<f32>(
+        vec3<f32>( 1.19687900, -0.05289685, -0.05297163),
+        vec3<f32>(-0.09802088,  1.15190313, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118,  1.15107368)
+    );
+    let min_ev: f32 = -12.47393;
+    let max_ev: f32 = 4.026069;
+    var val = agx_inset * max(val_in, vec3<f32>(0.0));
+    val = clamp(log2(max(val, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = clamp(agx_default_contrast_approx(val), vec3<f32>(0.0), vec3<f32>(1.0));
+    val = max(agx_outset * val, vec3<f32>(0.0));
+    return clamp(pow(val, vec3<f32>(2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -155,8 +190,30 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
         wb = kelvin_rgb(6500.0) / max(kelvin_rgb(tp.white_balance_k), vec3<f32>(0.05));
     }
 
-    let combined = (hdr + bloom * tp.bloom_strength) * tp.exposure * wb;
-    var mapped = aces_filmic(max(combined, vec3<f32>(0.0)));
+    let combined = max((hdr + bloom * tp.bloom_strength) * tp.exposure * wb, vec3<f32>(0.0));
+    let vt_id = i32(tp.cm_params.x + 0.5);
+    var mapped: vec3<f32>;
+    if (vt_id == 1) {
+        mapped = agx_tonemap(combined);
+    } else if (vt_id == 2) {
+        mapped = clamp(combined, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else if (vt_id == 3) {
+        mapped = clamp(combined, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        mapped = aces_filmic(combined);
+    }
+
+    let contrast_p = max(tp.cm_params.y, 0.1);
+    let gamma_v = max(tp.cm_params.z, 0.1);
+    let look_sat = max(tp.cm_params.w, 0.0);
+    if (abs(contrast_p - 1.0) > 0.001) {
+        mapped = clamp(0.18 * pow(max(mapped / 0.18, vec3<f32>(0.0)), vec3<f32>(contrast_p)), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (abs(look_sat - 1.0) > 0.001) {
+        let luma = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+        mapped = clamp(mix(vec3<f32>(luma), mapped, look_sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
     mapped = mapped * tp.color_grade.rgb;
     mapped = apply_lut(mapped, i32(tp.lut_id + 0.5));
 
@@ -166,7 +223,11 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
         mapped *= clamp(vig, 0.0, 1.0);
     }
 
-    var srgb = linear_to_srgb(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)));
+    if (abs(gamma_v - 1.0) > 0.001) {
+        mapped = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(1.0 / gamma_v));
+    }
+
+    var srgb = select(linear_to_srgb(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0))), clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vt_id == 3);
     if (tp.film_grain > 0.001) {
         let n = grain_hash(in.clip_pos.xy + vec2<f32>(tp.resolution.z * 1.7, tp.resolution.z * 3.1));
         srgb += vec3<f32>(n * tp.film_grain * 0.08);

@@ -11,8 +11,8 @@ from ..registry import command
 
 def _require_positive(**values):
     for label, value in values.items():
-        if not value > 0:
-            raise ValueError(f"{label} must be positive, got {value!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{label} must be a positive finite number, got {value!r}")
 
 
 def _box(w, d, h, z):
@@ -44,8 +44,8 @@ def enclosure(ctx, pcb_w, pcb_h, wall=None, height=None, clearance=None, lid=Tru
     height = ctx.mm(20) if height is None else height
     clearance = ctx.mm(0.5) if clearance is None else clearance
     _require_positive(pcb_w=pcb_w, pcb_h=pcb_h, wall=wall, height=height)
-    if clearance < 0:
-        raise ValueError("clearance cannot be negative")
+    if isinstance(clearance, bool) or not isinstance(clearance, (int, float)) or not math.isfinite(clearance) or clearance < 0:
+        raise ValueError(f"clearance cannot be negative, got {clearance!r}")
 
     inner_w, inner_d = pcb_w + 2 * clearance, pcb_h + 2 * clearance
     outer_w, outer_d = inner_w + 2 * wall, inner_d + 2 * wall
@@ -73,7 +73,7 @@ def standoff(ctx, h, od=None, hole=None, name=None):
     od = ctx.mm(6) if od is None else od
     hole = ctx.mm(2.5) if hole is None else hole
     _require_positive(h=h, od=od)
-    if not 0 <= hole < od:
+    if isinstance(hole, bool) or not isinstance(hole, (int, float)) or not math.isfinite(hole) or not (0 <= hole < od):
         raise ValueError(f"hole {hole!r} must be smaller than od {od!r}")
     post = _cylinder(od / 2, h)
     if hole:
@@ -125,13 +125,13 @@ def gear(ctx, teeth=24, mod=None, thickness=None, bore=0.0, name=None):
     """
     mod = ctx.mm(1) if mod is None else mod
     thickness = ctx.mm(5) if thickness is None else thickness
-    if not (isinstance(teeth, int) and 6 <= teeth <= 400):
+    if isinstance(teeth, bool) or not (isinstance(teeth, int) and 6 <= teeth <= 400):
         raise ValueError(f"teeth must be a whole number from 6 to 400, got {teeth!r}")
     _require_positive(mod=mod, thickness=thickness)
     outline, root = _gear_outline(teeth, mod)
     wheel = _prism(outline, thickness)
     if bore:
-        if not 0 < bore < 1.8 * root:
+        if isinstance(bore, bool) or not isinstance(bore, (int, float)) or not math.isfinite(bore) or not (0 < bore < 1.8 * root):
             raise ValueError(f"bore must be under {1.8 * root:g} for this gear")
         wheel.boolean("cut", "all", _cylinder(bore / 2, thickness))
     ctx.scene.add_part(wheel, name, "gear")

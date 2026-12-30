@@ -98,6 +98,7 @@ struct Tri {
     c: DVec3,
     normal: DVec3,
     verts: [u32; 3],
+    face_idx: u32,
     lo: DVec3,
     hi: DVec3,
     centroid: DVec3,
@@ -135,7 +136,7 @@ impl PartBvh {
         let area_eps = diag * diag * 1e-14;
 
         let mut tris = Vec::with_capacity(part.mesh.faces.len());
-        for &verts in &part.mesh.faces {
+        for (fi, &verts) in part.mesh.faces.iter().enumerate() {
             let a = part.pos(verts[0]);
             let b = part.pos(verts[1]);
             let c = part.pos(verts[2]);
@@ -154,6 +155,7 @@ impl PartBvh {
                 c,
                 normal,
                 verts,
+                face_idx: fi as u32,
                 lo,
                 hi,
                 centroid,
@@ -286,6 +288,66 @@ impl PartBvh {
         }
 
         hit.then_some((best_t, best_n))
+    }
+
+    /// Nearest triangle hit within `(eps, max_t]`, returning `(t, tri_normal, face_idx, [w0, w1, w2])`.
+    pub(crate) fn cast_closest_full(
+        &self,
+        origin: DVec3,
+        dir: DVec3,
+        eps: f64,
+        max_t: f64,
+    ) -> Option<(f64, DVec3, u32, [f64; 3])> {
+        let det_eps = (self.diag * self.diag * 1e-14).max(1e-18);
+        let mut best_t = max_t;
+        let mut best_n = DVec3::ZERO;
+        let mut best_fi = 0u32;
+        let mut best_bary = [1.0, 0.0, 0.0];
+        let mut hit = false;
+        let mut stack = vec![0usize];
+
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
+            if ray_aabb(origin, dir, node.lo, node.hi, best_t).is_none() {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for &tri_idx in &self.order[node.start..end] {
+                    let tri = &self.tris[tri_idx];
+                    if let Some((t, u, v)) =
+                        ray_triangle_bary(origin, dir, tri.a, tri.b, tri.c, eps, best_t, det_eps)
+                    {
+                        best_t = t;
+                        best_n = tri.normal;
+                        best_fi = tri.face_idx;
+                        best_bary = [1.0 - u - v, u, v];
+                        hit = true;
+                    }
+                }
+            } else {
+                let left = node.start;
+                let right = node.right;
+                let tl = ray_aabb(origin, dir, self.nodes[left].lo, self.nodes[left].hi, best_t);
+                let tr = ray_aabb(origin, dir, self.nodes[right].lo, self.nodes[right].hi, best_t);
+                match (tl, tr) {
+                    (Some(dl), Some(dr)) => {
+                        if dl <= dr {
+                            stack.push(right);
+                            stack.push(left);
+                        } else {
+                            stack.push(left);
+                            stack.push(right);
+                        }
+                    }
+                    (Some(_), None) => stack.push(left),
+                    (None, Some(_)) => stack.push(right),
+                    (None, None) => {}
+                }
+            }
+        }
+
+        hit.then_some((best_t, best_n, best_fi, best_bary))
     }
 
     /// Returns true if any triangle is hit along `(eps, max_t)`.
@@ -501,9 +563,8 @@ fn ray_aabb(origin: DVec3, dir: DVec3, lo: DVec3, hi: DVec3, max_t: f64) -> Opti
     Some(tmin)
 }
 
-/// Möller–Trumbore ray-triangle intersection (un-culled; caller filters by normal dot).
 #[allow(clippy::too_many_arguments)]
-fn ray_triangle(
+fn ray_triangle_bary(
     origin: DVec3,
     dir: DVec3,
     a: DVec3,
@@ -512,7 +573,7 @@ fn ray_triangle(
     eps: f64,
     max_t: f64,
     det_eps: f64,
-) -> Option<f64> {
+) -> Option<(f64, f64, f64)> {
     let e1 = b - a;
     let e2 = c - a;
     let h = dir.cross(e2);
@@ -533,10 +594,25 @@ fn ray_triangle(
     }
     let t = inv * e2.dot(q);
     if t > eps && t < max_t {
-        Some(t)
+        Some((t, u, v))
     } else {
         None
     }
+}
+
+/// Möller–Trumbore ray-triangle intersection (un-culled; caller filters by normal dot).
+#[allow(clippy::too_many_arguments)]
+fn ray_triangle(
+    origin: DVec3,
+    dir: DVec3,
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+    eps: f64,
+    max_t: f64,
+    det_eps: f64,
+) -> Option<f64> {
+    ray_triangle_bary(origin, dir, a, b, c, eps, max_t, det_eps).map(|(t, _, _)| t)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1180,7 +1256,7 @@ pub fn bake_ao(
 
     let occluders: Vec<PartBvh> = parts
         .iter()
-        .filter(|p| is_solid(p))
+        .filter(|p| is_solid(p) && p.visibility.ray)
         .filter_map(PartBvh::build)
         .collect();
 
@@ -1264,10 +1340,10 @@ pub fn bake_lighting(
     let amb_c = lookdev.ambient_color;
     let amb_s = lookdev.ambient_strength;
 
-    let occluders: Vec<PartBvh> = parts
+    let occluders: Vec<(bool, PartBvh)> = parts
         .iter()
-        .filter(|p| is_solid(p))
-        .filter_map(PartBvh::build)
+        .filter(|p| is_solid(p) && p.visibility.ray)
+        .filter_map(|p| PartBvh::build(p).map(|b| (p.visibility.shadow, b)))
         .collect();
 
     let mut total_verts = 0usize;
@@ -1288,7 +1364,7 @@ pub fn bake_lighting(
                 let mut occ = 0u32;
                 for s in 0..samples {
                     let dir = hemisphere_dir(n, s, samples, twist);
-                    if occluders.iter().any(|bvh| bvh.is_occluded(origin, dir, eps, ao_dist)) {
+                    if occluders.iter().any(|(_, bvh)| bvh.is_occluded(origin, dir, eps, ao_dist)) {
                         occ += 1;
                     }
                 }
@@ -1329,7 +1405,7 @@ pub fn bake_lighting(
                     }
                     let shadowed = occluders
                         .iter()
-                        .any(|bvh| bvh.is_occluded(origin, l_dir, eps, max_t));
+                        .any(|(casts_shadow, bvh)| *casts_shadow && bvh.is_occluded(origin, l_dir, eps, max_t));
                     if !shadowed {
                         let scale = l.intensity * atten * ndl / std::f32::consts::PI;
                         for k in 0..3 {
@@ -1363,15 +1439,11 @@ pub fn bake_lighting(
     }))
 }
 
-/// Projects each target part's bbox corners through the active camera VP matrix.
-/// Returns `(indices_to_cull, kept_names, culled_names)`.
-pub fn cull_frustum(
+fn camera_vp_matrix(
     parts: &[Part],
     lookdev: &crate::lookdev::Lookdev,
-    target_indices: &[usize],
-    margin: f64,
-) -> (Vec<usize>, Vec<String>, Vec<String>) {
-    let aspect = 16.0 / 9.0;
+    aspect: f64,
+) -> (crate::lookdev::ResolvedCamera, glam::Mat4) {
     let cam = crate::lookdev::resolve_camera(&lookdev.camera, parts, aspect);
     let eye = DVec3::from_array(cam.eye);
     let target = DVec3::from_array(cam.target);
@@ -1398,7 +1470,18 @@ pub fn cull_frustum(
             cam.far as f32,
         )
     };
-    let vp = proj * view;
+    (cam, proj * view)
+}
+
+/// Projects each target part's bbox corners through the active camera VP matrix.
+/// Returns `(indices_to_cull, kept_names, culled_names)`.
+pub fn cull_frustum(
+    parts: &[Part],
+    lookdev: &crate::lookdev::Lookdev,
+    target_indices: &[usize],
+    margin: f64,
+) -> (Vec<usize>, Vec<String>, Vec<String>) {
+    let (_, vp) = camera_vp_matrix(parts, lookdev, 16.0 / 9.0);
     let m = margin as f32;
 
     let mut cull_idx = Vec::new();
@@ -1437,6 +1520,722 @@ pub fn cull_frustum(
         }
     }
     (cull_idx, kept, culled)
+}
+
+// --- Phase 7: Arbitrary raycast, occlusion check, camera coverage, and normal map bake ---
+
+/// Arbitrary BVH raycast across `target_indices`, respecting `PartVisibility.ray` unless `include_hidden`.
+pub fn raycast_scene_json(
+    parts: &[Part],
+    target_indices: &[usize],
+    origin: [f64; 3],
+    direction: [f64; 3],
+    max_distance: Option<f64>,
+    include_hidden: bool,
+) -> Result<String, String> {
+    let orig = DVec3::from_array(origin);
+    if !orig.is_finite() {
+        return Err("raycast origin must be finite".to_string());
+    }
+    let dir_raw = DVec3::from_array(direction);
+    if !dir_raw.is_finite() {
+        return Err("raycast direction must be finite".to_string());
+    }
+    let Some(dir) = dir_raw.try_normalize() else {
+        return Err("raycast direction cannot be zero".to_string());
+    };
+    let max_t = match max_distance {
+        Some(d) => {
+            if !(d.is_finite() && d > 0.0) {
+                return Err(format!("max_distance must be positive finite, got {d:?}"));
+            }
+            d
+        }
+        None => f64::INFINITY,
+    };
+
+    let mut best_t = max_t;
+    let mut best: Option<(usize, DVec3, u32)> = None;
+    for &i in target_indices {
+        let p = &parts[i];
+        if !include_hidden && !p.visibility.ray {
+            continue;
+        }
+        let Some(bvh) = PartBvh::build(p) else { continue };
+        let eps = (bvh.diag * 1e-9).max(1e-12);
+        if let Some((t, n, fi, _)) = bvh.cast_closest_full(orig, dir, eps, best_t) {
+            best_t = t;
+            best = Some((i, n, fi));
+        }
+    }
+
+    let out = match best {
+        Some((pi, n, fi)) => {
+            let hit_pt = orig + dir * best_t;
+            serde_json::json!({
+                "hit": true,
+                "object": parts[pi].name,
+                "point": hit_pt.to_array().map(round6),
+                "normal": n.to_array().map(round6),
+                "distance": round6(best_t),
+                "face_index": fi,
+            })
+        }
+        None => serde_json::json!({ "hit": false }),
+    };
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+/// Checks whether `target_indices` are visible or blocked from `camera_pos` (or resolved camera).
+pub fn check_occlusion_json(
+    parts: &[Part],
+    lookdev: &crate::lookdev::Lookdev,
+    target_indices: &[usize],
+    target_name: &str,
+    camera_pos: Option<[f64; 3]>,
+    samples: usize,
+    ignore_fx: bool,
+) -> Result<String, String> {
+    if target_indices.is_empty() {
+        return Err("check_occlusion requires non-empty target".to_string());
+    }
+    if !(1..=256).contains(&samples) {
+        return Err(format!("occlusion samples must be 1..=256, got {samples}"));
+    }
+    let eye = match camera_pos {
+        Some(p) => {
+            let v = DVec3::from_array(p);
+            if !v.is_finite() {
+                return Err("camera_pos must be finite".to_string());
+            }
+            v
+        }
+        None => DVec3::from_array(crate::lookdev::resolve_camera(&lookdev.camera, parts, 16.0 / 9.0).eye),
+    };
+
+    let target_set: std::collections::HashSet<usize> = target_indices.iter().copied().collect();
+    let blockers: Vec<(usize, PartBvh)> = parts
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| !target_set.contains(i) && p.visibility.ray && (!ignore_fx || is_solid(p)))
+        .filter_map(|(i, p)| PartBvh::build(p).map(|b| (i, b)))
+        .collect();
+
+    let (lo, hi) = crate::mesh::bounds(
+        target_indices.iter().flat_map(|&i| parts[i].world_positions()),
+    );
+    let center = (lo + hi) * 0.5;
+    let diag = (hi - lo).length().max(1e-5);
+    let mut pts: Vec<DVec3> = Vec::with_capacity(samples);
+    pts.push(center);
+    if samples > 1 {
+        let inset = 0.85;
+        for sx in [-1.0, 1.0] {
+            for sy in [-1.0, 1.0] {
+                for sz in [-1.0, 1.0] {
+                    if pts.len() >= samples {
+                        break;
+                    }
+                    let corner = DVec3::new(
+                        if sx < 0.0 { lo.x } else { hi.x },
+                        if sy < 0.0 { lo.y } else { hi.y },
+                        if sz < 0.0 { lo.z } else { hi.z },
+                    );
+                    pts.push(center + (corner - center) * inset);
+                }
+            }
+        }
+    }
+    if pts.len() < samples {
+        let mut all_centroids = Vec::new();
+        for &ti in target_indices {
+            let p = &parts[ti];
+            for f in &p.mesh.faces {
+                let [a, b, c] = p.corners(f);
+                all_centroids.push((a + b + c) / 3.0);
+            }
+        }
+        if !all_centroids.is_empty() {
+            let need = samples - pts.len();
+            for k in 0..need {
+                let idx = (k * all_centroids.len()) / need;
+                pts.push(all_centroids[idx]);
+            }
+        }
+    }
+
+    let eps = (diag * 1e-4).max(1e-6);
+    let mut occluded_count = 0usize;
+    let mut blocker_hits: HashMap<String, usize> = HashMap::new();
+    let used = pts.len();
+    for sp in pts {
+        let delta = sp - eye;
+        let dist = delta.length();
+        if dist <= eps * 2.0 {
+            continue;
+        }
+        let dir = delta / dist;
+        let max_t = dist - eps;
+        let mut best_t = max_t;
+        let mut hit_name: Option<&str> = None;
+        for (bi, bvh) in &blockers {
+            if let Some((t, _)) = bvh.cast_closest(eye, dir, best_t) {
+                if t > eps && t < best_t {
+                    best_t = t;
+                    hit_name = Some(parts[*bi].name.as_str());
+                }
+            }
+        }
+        if let Some(name) = hit_name {
+            occluded_count += 1;
+            *blocker_hits.entry(name.to_string()).or_default() += 1;
+        }
+    }
+    let mut blocker_names: Vec<String> = blocker_hits.into_keys().collect();
+    blocker_names.sort();
+    let occ_ratio = occluded_count as f64 / used.max(1) as f64;
+    let out = serde_json::json!({
+        "target": target_name,
+        "occluded": occluded_count == used,
+        "partially_occluded": occluded_count > 0 && occluded_count < used,
+        "occlusion_ratio": (occ_ratio * 10000.0).round() / 10000.0,
+        "visible_ratio": ((1.0 - occ_ratio) * 10000.0).round() / 10000.0,
+        "samples_total": used,
+        "samples_visible": used - occluded_count,
+        "samples_occluded": occluded_count,
+        "blockers": blocker_names,
+        "camera_position": eye.to_array().map(round6),
+    });
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+fn clip_poly_plane(poly: &[glam::Vec4], plane_idx: usize) -> Vec<glam::Vec4> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let dist = |p: glam::Vec4| -> f32 {
+        match plane_idx {
+            0 => p.x + p.w, // x >= -w
+            1 => p.w - p.x, // x <= w
+            2 => p.y + p.w, // y >= -w
+            3 => p.w - p.y, // y <= w
+            4 => p.z,       // z >= 0 (DirectX/wgpu clip space)
+            _ => p.w - p.z, // z <= w
+        }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let da = dist(a);
+        let db = dist(b);
+        let in_a = da >= 0.0;
+        let in_b = db >= 0.0;
+        if in_a {
+            out.push(a);
+        }
+        if in_a != in_b {
+            let denom = da - db;
+            if denom.abs() > 1e-8 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out.push(a + (b - a) * t);
+            }
+        }
+    }
+    out
+}
+
+fn raster_tri_coverage(
+    grid: &mut [bool],
+    gw: usize,
+    gh: usize,
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+) {
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if area.abs() < 1e-9 {
+        return;
+    }
+    let x0 = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+    let x1 = (a[0].max(b[0]).max(c[0]).ceil().max(0.0) as usize).min(gw);
+    let y0 = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
+    let y1 = (a[1].max(b[1]).max(c[1]).ceil().max(0.0) as usize).min(gh);
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
+            let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                grid[y * gw + x] = true;
+            }
+        }
+    }
+}
+
+/// Computes exact screen coverage percentage via Sutherland-Hodgman frustum clipping + 128×72 rasterization.
+pub fn get_camera_coverage_json(
+    parts: &[Part],
+    lookdev: &crate::lookdev::Lookdev,
+    target_indices: &[usize],
+    target_name: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    method: &str,
+) -> Result<String, String> {
+    if target_indices.is_empty() {
+        return Err("get_camera_coverage requires non-empty target".to_string());
+    }
+    let m_low = method.to_ascii_lowercase();
+    if m_low != "bbox" && m_low != "raster" {
+        return Err(format!("coverage method must be 'bbox' or 'raster', got '{method}'"));
+    }
+    let rw = width.unwrap_or(1280);
+    let rh = height.unwrap_or(720);
+    if rw == 0 || rh == 0 {
+        return Err("coverage width and height must be positive".to_string());
+    }
+    let aspect = f64::from(rw) / f64::from(rh);
+    let (_, vp) = camera_vp_matrix(parts, lookdev, aspect);
+
+    let gw = 128usize;
+    let gh = 72usize;
+    let mut grid = vec![false; gw * gh];
+    let mut min_ndc = [f32::INFINITY; 2];
+    let mut max_ndc = [f32::NEG_INFINITY; 2];
+    let mut clipped = false;
+    let mut visible_verts = 0usize;
+    let mut total_verts = 0usize;
+
+    let mut tris: Vec<[glam::Vec4; 3]> = Vec::new();
+    if m_low == "bbox" {
+        let (lo, hi) = crate::mesh::bounds(
+            target_indices.iter().flat_map(|&i| parts[i].world_positions()),
+        );
+        let c = [
+            DVec3::new(lo.x, lo.y, lo.z),
+            DVec3::new(hi.x, lo.y, lo.z),
+            DVec3::new(lo.x, hi.y, lo.z),
+            DVec3::new(hi.x, hi.y, lo.z),
+            DVec3::new(lo.x, lo.y, hi.z),
+            DVec3::new(hi.x, lo.y, hi.z),
+            DVec3::new(lo.x, hi.y, hi.z),
+            DVec3::new(hi.x, hi.y, hi.z),
+        ];
+        total_verts = 8;
+        let cv: [glam::Vec4; 8] = c.map(|p| vp * glam::Vec4::new(p.x as f32, p.y as f32, p.z as f32, 1.0));
+        for v in &cv {
+            if v.w > 0.0 && v.x >= -v.w && v.x <= v.w && v.y >= -v.w && v.y <= v.w && v.z >= 0.0 && v.z <= v.w {
+                visible_verts += 1;
+            } else {
+                clipped = true;
+            }
+        }
+        let quads = [[0,2,3,1],[4,5,7,6],[0,1,5,4],[2,6,7,3],[0,4,6,2],[1,3,7,5]];
+        for q in quads {
+            tris.push([cv[q[0]], cv[q[1]], cv[q[2]]]);
+            tris.push([cv[q[0]], cv[q[2]], cv[q[3]]]);
+        }
+    } else {
+        for &i in target_indices {
+            let p = &parts[i];
+            total_verts += p.vert_count();
+            for wp in p.world_positions() {
+                let v = vp * glam::Vec4::new(wp.x as f32, wp.y as f32, wp.z as f32, 1.0);
+                if v.w > 0.0 && v.x >= -v.w && v.x <= v.w && v.y >= -v.w && v.y <= v.w && v.z >= 0.0 && v.z <= v.w {
+                    visible_verts += 1;
+                } else {
+                    clipped = true;
+                }
+            }
+            for f in &p.mesh.faces {
+                let cs = p.corners(f).map(|wp| vp * glam::Vec4::new(wp.x as f32, wp.y as f32, wp.z as f32, 1.0));
+                tris.push(cs);
+            }
+        }
+    }
+
+    for tri in tris {
+        let mut poly = vec![tri[0], tri[1], tri[2]];
+        for plane in 0..6 {
+            poly = clip_poly_plane(&poly, plane);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let screen: Vec<[f32; 2]> = poly
+            .iter()
+            .map(|c| {
+                let inv_w = if c.w.abs() > 1e-8 { 1.0 / c.w } else { 1.0 };
+                let nx = (c.x * inv_w).clamp(-1.0, 1.0);
+                let ny = (c.y * inv_w).clamp(-1.0, 1.0);
+                min_ndc[0] = min_ndc[0].min(nx);
+                min_ndc[1] = min_ndc[1].min(ny);
+                max_ndc[0] = max_ndc[0].max(nx);
+                max_ndc[1] = max_ndc[1].max(ny);
+                [(nx * 0.5 + 0.5) * gw as f32, (0.5 - ny * 0.5) * gh as f32]
+            })
+            .collect();
+        for k in 1..(screen.len() - 1) {
+            raster_tri_coverage(&mut grid, gw, gh, screen[0], screen[k], screen[k + 1]);
+        }
+    }
+
+    let covered = grid.iter().filter(|&&b| b).count();
+    let cov_pct = 100.0 * covered as f64 / (gw * gh) as f64;
+    let in_frame = covered > 0 || (min_ndc[0].is_finite() && max_ndc[0].is_finite());
+    let (bbox_ndc, screen_rect) = if min_ndc[0].is_finite() {
+        let x0 = ((min_ndc[0] * 0.5 + 0.5) * rw as f32).round().clamp(0.0, rw as f32) as u32;
+        let x1 = ((max_ndc[0] * 0.5 + 0.5) * rw as f32).round().clamp(0.0, rw as f32) as u32;
+        let y0 = ((0.5 - max_ndc[1] * 0.5) * rh as f32).round().clamp(0.0, rh as f32) as u32;
+        let y1 = ((0.5 - min_ndc[1] * 0.5) * rh as f32).round().clamp(0.0, rh as f32) as u32;
+        (
+            serde_json::json!({
+                "min": [(min_ndc[0] * 10000.0).round() / 10000.0, (min_ndc[1] * 10000.0).round() / 10000.0],
+                "max": [(max_ndc[0] * 10000.0).round() / 10000.0, (max_ndc[1] * 10000.0).round() / 10000.0],
+            }),
+            serde_json::json!([x0, y0, x1, y1]),
+        )
+    } else {
+        (serde_json::Value::Null, serde_json::json!([0, 0, 0, 0]))
+    };
+
+    serde_json::to_string(&serde_json::json!({
+        "target": target_name,
+        "method": m_low,
+        "coverage_pct": (cov_pct * 1000.0).round() / 1000.0,
+        "in_frame": in_frame,
+        "clipped": clipped,
+        "bbox_ndc": bbox_ndc,
+        "screen_rect_px": screen_rect,
+        "width": rw,
+        "height": rh,
+        "visible_vertices": visible_verts,
+        "total_vertices": total_verts,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+/// `rayon`-parallelized UV rasterizer + `PartBvh` cage raycast normal map baker with gutter dilation.
+#[allow(clippy::too_many_arguments)]
+pub fn bake_normal_map(
+    parts: &[Part],
+    low_indices: &[usize],
+    high_indices: &[usize],
+    low_name: &str,
+    high_name: &str,
+    out_path: &str,
+    width: u32,
+    height: u32,
+    max_ray_dist: Option<f64>,
+    cage_dist: Option<f64>,
+    space: &str,
+) -> Result<String, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
+    use rayon::prelude::*;
+
+    if !(16..=2048).contains(&width) || !(16..=2048).contains(&height) {
+        return Err(format!("normal map resolution must be 16..=2048, got {width}x{height}"));
+    }
+    let sp_low = space.to_ascii_lowercase();
+    if sp_low != "tangent" && sp_low != "world" {
+        return Err(format!("bake space must be 'tangent' or 'world', got '{space}'"));
+    }
+    if low_indices.is_empty() || high_indices.is_empty() {
+        return Err("bake_normal_map requires non-empty low_target and high_target".to_string());
+    }
+    for &li in low_indices {
+        let lp = &parts[li];
+        if lp.mesh.uvs.len() != lp.vert_count() || lp.mesh.uvs.is_empty() {
+            return Err(format!(
+                "low_target part '{}' has no UVs; run auto_uv_unwrap() first",
+                lp.name
+            ));
+        }
+    }
+
+    let (lo, hi) = crate::mesh::bounds(
+        low_indices
+            .iter()
+            .chain(high_indices.iter())
+            .flat_map(|&i| parts[i].world_positions()),
+    );
+    let diag = (hi - lo).length().max(1e-5);
+    let cage = match cage_dist {
+        Some(c) if c.is_finite() && c >= 0.0 => c,
+        Some(c) => return Err(format!("cage_dist must be finite non-negative, got {c:?}")),
+        None => diag * 0.05,
+    };
+    let max_d = match max_ray_dist {
+        Some(d) if d.is_finite() && d > 0.0 => d,
+        Some(d) => return Err(format!("max_ray_dist must be positive finite, got {d:?}")),
+        None => diag * 0.25,
+    };
+
+    // Build BVHs and interpolated smooth normals for high-poly targets.
+    struct HighTarget {
+        bvh: PartBvh,
+        face_normals: Vec<[glam::Vec3; 3]>,
+    }
+    let highs: Vec<HighTarget> = high_indices
+        .iter()
+        .filter_map(|&hi_i| {
+            let p = &parts[hi_i];
+            let bvh = PartBvh::build(p)?;
+            let face_normals = crate::mesh::compute_part_normals(p);
+            Some(HighTarget { bvh, face_normals })
+        })
+        .collect();
+    if highs.is_empty() {
+        return Err("high_target has no valid triangles".to_string());
+    }
+
+    struct LowTri {
+        p: [DVec3; 3],
+        n: [DVec3; 3],
+        uv_px: [[f64; 2]; 3],
+        t: DVec3,
+        b: DVec3,
+        area: f64,
+        y0: usize,
+        y1: usize,
+    }
+    let wf = f64::from(width);
+    let hf = f64::from(height);
+    let mut low_tris = Vec::new();
+    let mut row_buckets: Vec<Vec<usize>> = vec![Vec::new(); height as usize];
+
+    for &li in low_indices {
+        let lp = &parts[li];
+        let l_nrms = crate::mesh::compute_part_normals(lp);
+        for (fi, f) in lp.mesh.faces.iter().enumerate() {
+            let p = lp.corners(f);
+            let n = l_nrms[fi].map(|v| v.as_dvec3());
+            let uv0 = lp.mesh.uvs[f[0] as usize];
+            let uv1 = lp.mesh.uvs[f[1] as usize];
+            let uv2 = lp.mesh.uvs[f[2] as usize];
+            let uv_px = [
+                [f64::from(uv0[0]) * wf, (1.0 - f64::from(uv0[1])) * hf],
+                [f64::from(uv1[0]) * wf, (1.0 - f64::from(uv1[1])) * hf],
+                [f64::from(uv2[0]) * wf, (1.0 - f64::from(uv2[1])) * hf],
+            ];
+            let area = (uv_px[1][0] - uv_px[0][0]) * (uv_px[2][1] - uv_px[0][1])
+                - (uv_px[1][1] - uv_px[0][1]) * (uv_px[2][0] - uv_px[0][0]);
+            if area.abs() < 1e-8 {
+                continue;
+            }
+            let face_n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            let du1 = f64::from(uv1[0] - uv0[0]);
+            let dv1 = f64::from(uv1[1] - uv0[1]);
+            let du2 = f64::from(uv2[0] - uv0[0]);
+            let dv2 = f64::from(uv2[1] - uv0[1]);
+            let det = du1 * dv2 - du2 * dv1;
+            let e1 = p[1] - p[0];
+            let e2 = p[2] - p[0];
+            let t = if det.abs() > 1e-8 {
+                ((e1 * dv2 - e2 * dv1) / det).try_normalize()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let ref_up = if face_n.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
+                ref_up.cross(face_n).normalize_or_zero()
+            });
+            let t_ortho = (t - face_n * t.dot(face_n)).try_normalize().unwrap_or(DVec3::X);
+            let b_ortho = face_n.cross(t_ortho).normalize_or_zero();
+
+            let y0 = uv_px[0][1].min(uv_px[1][1]).min(uv_px[2][1]).floor().max(0.0) as usize;
+            let y1 = (uv_px[0][1].max(uv_px[1][1]).max(uv_px[2][1]).ceil().max(0.0) as usize)
+                .min(height as usize);
+            if y0 >= y1 {
+                continue;
+            }
+            let tid = low_tris.len();
+            low_tris.push(LowTri { p, n, uv_px, t: t_ortho, b: b_ortho, area, y0, y1 });
+            for bucket in &mut row_buckets[y0..y1] {
+                bucket.push(tid);
+            }
+        }
+    }
+
+    let bg_rgb: [u8; 3] = if sp_low == "tangent" { [128, 128, 255] } else { [128, 128, 128] };
+    let wi = width as usize;
+    let hi_u = height as usize;
+    let mut rgb = vec![0u8; wi * hi_u * 3];
+    let mut valid = vec![false; wi * hi_u];
+    let mut hit_flags = vec![false; wi * hi_u];
+
+    let eps = (diag * 1e-7).max(1e-9);
+    let ray_len = cage + max_d;
+
+    rgb.par_chunks_mut(wi * 3)
+        .zip(valid.par_chunks_mut(wi))
+        .zip(hit_flags.par_chunks_mut(wi))
+        .enumerate()
+        .for_each(|(y, ((row_rgb, row_valid), row_hit))| {
+            for px in row_rgb.as_chunks_mut::<3>().0 {
+                px.copy_from_slice(&bg_rgb);
+            }
+            let py = y as f64 + 0.5;
+            for &tid in &row_buckets[y] {
+                let lt = &low_tris[tid];
+                if y < lt.y0 || y >= lt.y1 {
+                    continue;
+                }
+                let x0 = lt.uv_px[0][0].min(lt.uv_px[1][0]).min(lt.uv_px[2][0]).floor().max(0.0) as usize;
+                let x1 = (lt.uv_px[0][0].max(lt.uv_px[1][0]).max(lt.uv_px[2][0]).ceil().max(0.0) as usize).min(wi);
+                let [a, b, c] = lt.uv_px;
+                for x in x0..x1 {
+                    if row_valid[x] {
+                        continue;
+                    }
+                    let px = x as f64 + 0.5;
+                    let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / lt.area;
+                    let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / lt.area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        continue;
+                    }
+                    let pos = lt.p[0] * w0 + lt.p[1] * w1 + lt.p[2] * w2;
+                    let n_low = (lt.n[0] * w0 + lt.n[1] * w1 + lt.n[2] * w2)
+                        .try_normalize()
+                        .unwrap_or(DVec3::Z);
+                    let ray_orig = pos + n_low * cage;
+                    let ray_dir = -n_low;
+
+                    let mut best_dist = f64::INFINITY;
+                    let mut hit_n = n_low;
+                    let mut got_hit = false;
+                    for ht in &highs {
+                        if let Some((t, _tn, fi, bw)) =
+                            ht.bvh.cast_closest_full(ray_orig, ray_dir, eps, ray_len)
+                        {
+                            if t < best_dist {
+                                best_dist = t;
+                                let fnrms = ht.face_normals[fi as usize];
+                                let interp = fnrms[0].as_dvec3() * bw[0]
+                                    + fnrms[1].as_dvec3() * bw[1]
+                                    + fnrms[2].as_dvec3() * bw[2];
+                                hit_n = interp.try_normalize().unwrap_or(_tn);
+                                got_hit = true;
+                            }
+                        }
+                    }
+
+                    let enc_n = if sp_low == "tangent" {
+                        let t_o = (lt.t - n_low * lt.t.dot(n_low)).try_normalize().unwrap_or(lt.t);
+                        let b_o = n_low.cross(t_o).try_normalize().unwrap_or(lt.b);
+                        DVec3::new(hit_n.dot(t_o), hit_n.dot(b_o), hit_n.dot(n_low))
+                            .try_normalize()
+                            .unwrap_or(DVec3::Z)
+                    } else {
+                        hit_n
+                    };
+
+                    row_rgb[x * 3] = ((enc_n.x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    row_rgb[x * 3 + 1] = ((enc_n.y * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    row_rgb[x * 3 + 2] = ((enc_n.z * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    row_valid[x] = true;
+                    row_hit[x] = got_hit;
+                }
+            }
+        });
+
+    let baked_pixels = valid.iter().filter(|&&v| v).count();
+    let hit_pixels = hit_flags.iter().filter(|&&v| v).count();
+
+    // 6-pass gutter dilation into empty UV seam margins.
+    let mut cur_rgb = rgb;
+    let mut cur_valid = valid;
+    let mut next_rgb = cur_rgb.clone();
+    let mut next_valid = cur_valid.clone();
+    for _ in 0..6 {
+        let mut expanded = false;
+        for y in 0..hi_u {
+            for x in 0..wi {
+                let idx = y * wi + x;
+                if cur_valid[idx] {
+                    continue;
+                }
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut cnt = 0u32;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 { continue; }
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && nx < wi as isize && ny < hi_u as isize {
+                            let ni = ny as usize * wi + nx as usize;
+                            if cur_valid[ni] {
+                                sr += u32::from(cur_rgb[ni * 3]);
+                                sg += u32::from(cur_rgb[ni * 3 + 1]);
+                                sb += u32::from(cur_rgb[ni * 3 + 2]);
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                if let (Some(r), Some(g), Some(b)) = (
+                    sr.checked_div(cnt),
+                    sg.checked_div(cnt),
+                    sb.checked_div(cnt),
+                ) {
+                    next_rgb[idx * 3] = r as u8;
+                    next_rgb[idx * 3 + 1] = g as u8;
+                    next_rgb[idx * 3 + 2] = b as u8;
+                    next_valid[idx] = true;
+                    expanded = true;
+                }
+            }
+        }
+        cur_rgb.copy_from_slice(&next_rgb);
+        cur_valid.copy_from_slice(&next_valid);
+        if !expanded {
+            break;
+        }
+    }
+
+    if let Some(parent) = std::path::Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory for '{out_path}': {e}"))?;
+        }
+    }
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| format!("cannot create '{out_path}': {e}"))?;
+    PngEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        CompressionType::Fast,
+        FilterType::Up,
+    )
+    .write_image(&cur_rgb, width, height, ExtendedColorType::Rgb8)
+    .map_err(|e| format!("cannot write '{out_path}': {e}"))?;
+
+    let total_px = (wi * hi_u).max(1) as f64;
+    let cov = 100.0 * baked_pixels as f64 / total_px;
+    serde_json::to_string(&serde_json::json!({
+        "type": "bake_normal_map",
+        "path": out_path,
+        "low_target": low_name,
+        "high_target": high_name,
+        "width": width,
+        "height": height,
+        "space": sp_low,
+        "cage_dist": cage,
+        "max_ray_dist": max_d,
+        "baked_pixels": baked_pixels,
+        "hit_pixels": hit_pixels,
+        "coverage_pct": (cov * 1000.0).round() / 1000.0,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1533,7 +2332,7 @@ mod tests {
             ],
             vec![[0, 1, 2], [0, 2, 3]],
         );
-        let report = min_wall_thickness(&[plane.clone()]);
+        let report = min_wall_thickness(std::slice::from_ref(&plane));
         assert!(report.min_wall_m.is_none(), "{report:?}");
         assert_eq!(report.parts_checked, vec!["open_plane"]);
         assert!(!report.warnings.is_empty(), "expected open-mesh warning");
@@ -1595,7 +2394,7 @@ mod tests {
         assert!(vol > 100.0 && vol < 120.0, "unexpected terrain volume {vol}");
         assert!(csg::to_manifold(&terrain).is_ok(), "terrain must be valid Manifold");
 
-        let (hz, n) = raycast_surface_z(&[terrain.clone()], &[0], 0.0, 0.0).expect("should hit center");
+        let (hz, n) = raycast_surface_z(std::slice::from_ref(&terrain), &[0], 0.0, 0.0).expect("should hit center");
         assert!((hz - 1.1).abs() < 1e-5, "expected ~1.1, got {hz}");
         assert!(n[2] > 0.9, "normal should face upward: {n:?}");
         let expected_n = DVec3::new(-0.08, -0.04, 1.0).normalize();
@@ -1607,14 +2406,14 @@ mod tests {
     fn closest_point_watertight_bake_ao_lighting_and_cull_frustum() {
         let b = cuboid("hero".into(), 2.0, 2.0, 2.0);
         let cp: serde_json::Value = serde_json::from_str(
-            &closest_point_on_target_json(&[b.clone()], &[0], DVec3::new(3.0, 0.0, 0.0)).unwrap(),
+            &closest_point_on_target_json(std::slice::from_ref(&b), &[0], DVec3::new(3.0, 0.0, 0.0)).unwrap(),
         )
         .unwrap();
         assert!((cp["distance"].as_f64().unwrap() - 2.0).abs() < 1e-5);
         assert!((cp["point"][0].as_f64().unwrap() - 1.0).abs() < 1e-5);
 
         let wt: serde_json::Value =
-            serde_json::from_str(&check_watertight_json(&[b.clone()], &[0]).unwrap()).unwrap();
+            serde_json::from_str(&check_watertight_json(std::slice::from_ref(&b), &[0]).unwrap()).unwrap();
         assert_eq!(wt["watertight"], true);
         assert_eq!(wt["open_edges_total"], 0);
 
@@ -1637,5 +2436,85 @@ mod tests {
         let (_, kept, culled) = cull_frustum(&[b, far], &ld_cam, &[0, 1], 0.0);
         assert!(kept.contains(&"hero".to_string()));
         assert!(culled.contains(&"offcam".to_string()));
+    }
+
+    #[test]
+    fn raycast_occlusion_coverage_and_bake_normal_map() {
+        let mut hero = cuboid("hero".into(), 2.0, 2.0, 2.0);
+        let mut wall = cuboid("wall".into(), 4.0, 0.4, 4.0);
+        wall.translate_by(DVec3::new(0.0, -3.0, 0.0));
+        let mut ld = crate::lookdev::Lookdev::default();
+        ld.camera.position = Some([0.0, -6.0, 0.0]);
+        ld.camera.target = Some([0.0, 0.0, 0.0]);
+
+        // Ray hits wall first; with wall visibility.ray = false, ray hits hero!
+        let r1: serde_json::Value = serde_json::from_str(
+            &raycast_scene_json(&[hero.clone(), wall.clone()], &[0, 1], [0.0, -6.0, 0.0], [0.0, 1.0, 0.0], None, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1["hit"], true);
+        assert_eq!(r1["object"], "wall");
+        assert!(r1["face_index"].is_u64());
+
+        let occ1: serde_json::Value = serde_json::from_str(
+            &check_occlusion_json(&[hero.clone(), wall.clone()], &ld, &[0], "hero", Some([0.0, -6.0, 0.0]), 9, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(occ1["occluded"], true);
+        assert_eq!(occ1["blockers"], serde_json::json!(["wall"]));
+
+        wall.visibility.ray = false;
+        let r2: serde_json::Value = serde_json::from_str(
+            &raycast_scene_json(&[hero.clone(), wall.clone()], &[0, 1], [0.0, -6.0, 0.0], [0.0, 1.0, 0.0], None, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2["object"], "hero");
+        let occ2: serde_json::Value = serde_json::from_str(
+            &check_occlusion_json(&[hero.clone(), wall], &ld, &[0], "hero", Some([0.0, -6.0, 0.0]), 9, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(occ2["occluded"], false);
+
+        let cov_b: serde_json::Value = serde_json::from_str(
+            &get_camera_coverage_json(&[hero.clone()], &ld, &[0], "hero", Some(320), Some(180), "bbox").unwrap(),
+        )
+        .unwrap();
+        let cov_r: serde_json::Value = serde_json::from_str(
+            &get_camera_coverage_json(&[hero.clone()], &ld, &[0], "hero", Some(320), Some(180), "raster").unwrap(),
+        )
+        .unwrap();
+        assert!(cov_b["coverage_pct"].as_f64().unwrap() > 1.0 && cov_b["coverage_pct"].as_f64().unwrap() <= 100.0);
+        assert!(cov_r["coverage_pct"].as_f64().unwrap() > 1.0 && cov_r["coverage_pct"].as_f64().unwrap() <= 100.0);
+        assert_eq!(cov_b["in_frame"], true);
+
+        // Bake tangent-space normal map from smoothed high-poly sphere/cube onto UV-unwrapped box.
+        crate::mesh::auto_uv_unwrap(&mut hero, "box", 1.0).unwrap();
+        let (high, _) = crate::mesh::subdivide_smooth(&cuboid("hi".into(), 2.2, 2.2, 2.2), 2).unwrap();
+        let dir = std::env::temp_dir().join(format!("nullmesh_bnrm_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_png = dir.join("nrm.png");
+        let bm: serde_json::Value = serde_json::from_str(
+            &bake_normal_map(
+                &[hero, high],
+                &[0],
+                &[1],
+                "hero",
+                "hi",
+                out_png.to_str().unwrap(),
+                64,
+                64,
+                Some(1.0),
+                Some(0.3),
+                "tangent",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(bm["baked_pixels"].as_u64().unwrap() > 100);
+        assert!(bm["hit_pixels"].as_u64().unwrap() > 50);
+        let img = image::ImageReader::open(&out_png).unwrap().decode().unwrap().to_rgb8();
+        let varied = img.pixels().any(|p| (p[0] as i32 - 128).abs() > 8 || (p[1] as i32 - 128).abs() > 8);
+        assert!(varied, "expected baked tangent-space normals to vary across curved high-poly surface");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

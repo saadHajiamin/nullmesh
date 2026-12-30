@@ -134,13 +134,13 @@ def snap_to_floor(ctx, target, z=0.0):
 
 @command("modifier")
 def stack_vertical(ctx, target, on, gap=0.0, align="center"):
-    """Stack `target` vertically on top of `on` separated by `gap`."""
+    """Stack `target` vertically on top of `on` separated by `gap` (`align`: 'center', 'min', 'none', or 'keep')."""
     if not isinstance(on, str) or not on:
         raise ValueError(f"on must be a part or group name, got {on!r}")
     if set(ctx.scene.names(target)) & set(ctx.scene.names(on)):
         raise ValueError(f"'{target}' and '{on}' overlap as targets")
     if align not in ("center", "min", "none", "keep"):
-        raise ValueError(f"align must be 'center', 'min' or 'none', got {align!r}")
+        raise ValueError(f"align must be 'center', 'min', 'none', or 'keep', got {align!r}")
     t_lo, t_hi = ctx.scene.bounds(target)
     o_lo, o_hi = ctx.scene.bounds(on)
     dx = dy = 0.0
@@ -518,7 +518,10 @@ def place_on_surface(ctx, target, surface, x=None, y=None, offset=0.0, align_nor
 
 @command("modifier")
 def center_pivot(ctx, target, mode="center"):
-    """Reset pivot metadata on matching parts to bounding-box `center`, `bottom`, or `top`."""
+    """Reset `meta["pivot"]` on matching parts to bounding-box `center`, `bottom`, or `top`.
+
+    Used by single-target `rotate`/`scale`, rigging, and motion transforms (multi-target transforms pivot around combined bbox center).
+    """
     if mode not in ("center", "bottom", "top"):
         raise ValueError(f"mode must be 'center', 'bottom', or 'top', got {mode!r}")
     pnames = ctx.scene.names(target)

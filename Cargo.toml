@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 glam = "0.34"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "pnm", "tga"] }
 manifold3d = { version = "0.5", default-features = false }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

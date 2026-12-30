@@ -2,14 +2,15 @@
 //! Zero windowing/GUI dependencies; selects hardware GPU first, then CPU (`llvmpipe`).
 
 use crate::lookdev::{
-    backdrop_mode_id, gobo_pattern_id, lut_preset_id, resolve_camera, resolve_ground,
-    resolve_lights, scene_bounds, GpuMaterial, LightKind, Lookdev, PartRole, ResolvedGround,
+    backdrop_mode_id, color_look_params, gobo_pattern_id, lut_preset_id, resolve_camera,
+    resolve_ground, resolve_lights, scene_bounds, view_transform_id, GpuMaterial, LightKind,
+    Lookdev, PartRole, ResolvedGround,
 };
-use crate::mesh::{compute_edge_wear_per_vertex, Part};
+use crate::mesh::{compute_edge_wear_per_vertex, compute_part_normals, Part};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use image::{ExtendedColorType, GenericImageView, ImageEncoder};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
@@ -18,6 +19,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
+#[cfg(test)]
 pub(crate) const CREASE_ANGLE_DEG: f64 = 35.0;
 const MAX_LIGHTS: usize = 8;
 const MAX_DIM: u32 = 4096;
@@ -135,6 +137,7 @@ struct ToneParams {
     lut_id: f32,
     color_grade: [f32; 4],
     resolution: [f32; 4],
+    cm_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -175,6 +178,13 @@ struct CachedEnv {
     view: wgpu::TextureView,
 }
 
+struct CachedTex {
+    file_len: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -182,8 +192,12 @@ struct GpuContext {
     shadow_res: u32,
     linear_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
+    tex_sampler: wgpu::Sampler,
     dummy_env_view: wgpu::TextureView,
+    dummy_color_array_view: wgpu::TextureView,
+    dummy_data_array_view: wgpu::TextureView,
     cached_env: Option<CachedEnv>,
+    tex_cache: HashMap<String, CachedTex>,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     pbr_bgl: wgpu::BindGroupLayout,
@@ -419,6 +433,143 @@ pub(crate) fn validate_env_image(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_material_texture(path: &str) -> Result<(), String> {
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("cannot open texture '{path}': {e}"))?
+        .decode()
+        .map_err(|e| format!("cannot decode texture '{path}': {e}"))?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("texture '{path}' has zero dimension"));
+    }
+    Ok(())
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x03ff;
+    let out_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = u32::from(mant);
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (u32::from(mant) << 13)
+    } else {
+        sign | ((u32::from(exp) + (127 - 15)) << 23) | (u32::from(mant) << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+fn upload_rgba_tex_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    layers: &[(&str, u32, u32, &[u8])],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    use image::imageops::{resize, FilterType};
+    use image::RgbaImage;
+
+    let layer_count = layers.len().max(2) as u32;
+    let mut target_w = 1u32;
+    let mut target_h = 1u32;
+    for &(_, w, h, _) in layers {
+        target_w = target_w.max(w);
+        target_h = target_h.max(h);
+    }
+    let max_dim = if layers.len() == 1 { 1024 } else { 512 };
+    target_w = target_w.clamp(1, max_dim);
+    target_h = target_h.clamp(1, max_dim);
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: target_w,
+            height: target_h,
+            depth_or_array_layers: layer_count,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+
+    let zero_buf = vec![0u8; (target_w * target_h * 4) as usize];
+    for li in 0..layer_count {
+        let pixels_owned;
+        let slice = if let Some(&(_, w, h, raw)) = layers.get(li as usize) {
+            if w == target_w && h == target_h {
+                raw
+            } else if let Some(img) = RgbaImage::from_raw(w, h, raw.to_vec()) {
+                pixels_owned = resize(&img, target_w, target_h, FilterType::Triangle).into_raw();
+                &pixels_owned
+            } else {
+                &zero_buf
+            }
+        } else {
+            &zero_buf
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: li },
+                aspect: wgpu::TextureAspect::All,
+            },
+            slice,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(target_w * 4),
+                rows_per_image: Some(target_h),
+            },
+            wgpu::Extent3d { width: target_w, height: target_h, depth_or_array_layers: 1 },
+        );
+    }
+
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (tex, view)
+}
+
+fn load_cached_rgba(
+    cache: &mut HashMap<String, CachedTex>,
+    path: &str,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if let Some(hit) = cache.get(path) {
+        if hit.file_len == file_len {
+            return Ok((hit.width, hit.height, hit.rgba.clone()));
+        }
+    }
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("cannot open texture '{path}': {e}"))?
+        .decode()
+        .map_err(|e| format!("cannot decode texture '{path}': {e}"))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let rgba = img.into_raw();
+    cache.insert(
+        path.to_string(),
+        CachedTex { file_len, width: w, height: h, rgba: rgba.clone() },
+    );
+    Ok((w, h, rgba))
+}
+
 fn upload_f16_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -516,8 +667,32 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
     });
+    let tex_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("nullmesh_tex_sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
     let (_dummy_tex, dummy_env_view) =
         upload_f16_texture(&device, &queue, "dummy_env", 1, 1, &[0, 0, 0, 0]);
+    let (_dummy_col_arr, dummy_color_array_view) = upload_rgba_tex_array(
+        &device,
+        &queue,
+        "dummy_color_arr",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &[],
+    );
+    let (_dummy_data_arr, dummy_data_array_view) = upload_rgba_tex_array(
+        &device,
+        &queue,
+        "dummy_data_arr",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+    );
 
     // --- Shadow pipeline ---
     let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -619,6 +794,32 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
@@ -1252,8 +1453,12 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         shadow_res,
         linear_sampler,
         env_sampler,
+        tex_sampler,
         dummy_env_view,
+        dummy_color_array_view,
+        dummy_data_array_view,
         cached_env: None,
+        tex_cache: HashMap::new(),
         shadow_bgl,
         shadow_pipeline,
         pbr_bgl,
@@ -1288,6 +1493,7 @@ pub(crate) fn aligned_bytes_per_row(width: u32, bpp: u32) -> u32 {
     (width * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
+#[cfg(test)]
 /// Computes per-corner crease-angle split normals.
 pub(crate) fn compute_split_normals(part: &Part, crease_deg: f64) -> Vec<[Vec3; 3]> {
     let cos_crease = crease_deg.to_radians().cos();
@@ -1334,34 +1540,114 @@ pub(crate) fn compute_split_normals(part: &Part, crease_deg: f64) -> Vec<[Vec3; 
         .collect()
 }
 
-pub(crate) fn build_vertices_ex(
+pub(crate) struct SceneGeometry {
+    pub opaque: Vec<Vertex>,
+    pub shadow: Vec<Vertex>,
+    pub fx_alpha: Vec<Vertex>,
+    pub fx_add: Vec<Vertex>,
+    pub materials: Vec<GpuMaterial>,
+    pub color_tex_paths: Vec<String>,
+    pub data_tex_paths: Vec<String>,
+}
+
+pub(crate) fn build_scene_geometry(
     parts: &[Part],
     ground: &ResolvedGround,
     scene_center: DVec3,
     cam_eye: DVec3,
-) -> (Vec<Vertex>, Vec<Vertex>, Vec<Vertex>, Vec<GpuMaterial>) {
+) -> Result<SceneGeometry, String> {
+    let mut color_tex_map: HashMap<String, f32> = HashMap::new();
+    let mut color_tex_paths: Vec<String> = Vec::new();
+    let mut data_tex_map: HashMap<String, f32> = HashMap::new();
+    let mut data_tex_paths: Vec<String> = Vec::new();
+
+    let mut intern_color = |path: &Option<String>| -> Result<f32, String> {
+        let Some(p) = path.as_deref() else { return Ok(-1.0) };
+        if p.is_empty() { return Ok(-1.0); }
+        if let Some(&idx) = color_tex_map.get(p) {
+            return Ok(idx);
+        }
+        if color_tex_paths.len() >= 256 {
+            return Err("scene exceeds 256 unique albedo texture layer limit".to_string());
+        }
+        let idx = color_tex_paths.len() as f32;
+        color_tex_paths.push(p.to_string());
+        color_tex_map.insert(p.to_string(), idx);
+        Ok(idx)
+    };
+    let mut intern_data = |path: &Option<String>| -> Result<f32, String> {
+        let Some(p) = path.as_deref() else { return Ok(-1.0) };
+        if p.is_empty() { return Ok(-1.0); }
+        if let Some(&idx) = data_tex_map.get(p) {
+            return Ok(idx);
+        }
+        if data_tex_paths.len() >= 256 {
+            return Err("scene exceeds 256 unique data texture layer limit".to_string());
+        }
+        let idx = data_tex_paths.len() as f32;
+        data_tex_paths.push(p.to_string());
+        data_tex_map.insert(p.to_string(), idx);
+        Ok(idx)
+    };
+
     let mut opaque = Vec::new();
+    let mut shadow = Vec::new();
     let mut fx_alpha_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
     let mut fx_add_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
     let mut materials: Vec<GpuMaterial> = Vec::with_capacity(parts.len() + 1);
 
-    for (pi, part) in parts.iter().enumerate() {
-        let mat = &part.material;
-        materials.push(mat.to_gpu());
-        let mat_idx = pi as u32;
-        let is_add = mat.additive;
-        let is_fx = is_add
-            || mat.role == PartRole::Fx
-            || mat.opacity < 0.999
-            || mat.transmission > 0.05
-            || mat.shader_mode == "hologram"
-            || mat.shader_mode == "glass";
-        let normals = compute_split_normals(part, CREASE_ANGLE_DEG);
+    let mut push_mat = |m: &crate::lookdev::Material, is_sc: bool, is_ho: bool, allow_blend: bool| -> Result<u32, String> {
+        let mut gm = m.to_gpu();
+        gm.tex_indices = [
+            intern_color(&m.albedo_tex_path)?,
+            intern_data(&m.roughness_tex_path)?,
+            intern_data(&m.metallic_tex_path)?,
+            intern_data(&m.normal_tex_path)?,
+        ];
+        gm.weather_b[2] = if is_sc { 1.0 } else { 0.0 };
+        gm.weather_b[3] = if is_ho { 1.0 } else { 0.0 };
+        let my_idx = materials.len() as u32;
+        materials.push(gm);
+        if allow_blend && m.blend_mode != "none" {
+            if let Some(ref bm) = m.blend_material {
+                let mut bgm = bm.to_gpu();
+                bgm.tex_indices = [
+                    intern_color(&bm.albedo_tex_path)?,
+                    intern_data(&bm.roughness_tex_path)?,
+                    intern_data(&bm.metallic_tex_path)?,
+                    intern_data(&bm.normal_tex_path)?,
+                ];
+                bgm.blend_info[0] = 0.0;
+                bgm.blend_info[1] = -1.0;
+                let b_idx = materials.len() as u32;
+                materials.push(bgm);
+                materials[my_idx as usize].blend_info[1] = b_idx as f32;
+            }
+        }
+        Ok(my_idx)
+    };
+
+    for part in parts {
+        if !part.visibility.render {
+            continue;
+        }
+        let primary_idx = push_mat(&part.material, part.shadow_catcher, part.holdout, true)?;
+        let mut slot_gpu_idxs = vec![primary_idx];
+        for sm in &part.material_slots {
+            slot_gpu_idxs.push(push_mat(sm, part.shadow_catcher, part.holdout, true)?);
+        }
+        let has_slots = !part.material_slots.is_empty()
+            && part.mesh.face_materials.len() == part.face_count();
+
+        let normals = compute_part_normals(part);
         let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
         let has_vc =
             part.mesh.vertex_colors.len() == part.vert_count() && !part.mesh.vertex_colors.is_empty();
         let has_ao = part.mesh.vertex_ao.len() == part.vert_count() && !part.mesh.vertex_ao.is_empty();
-        let computed_wear = if mat.edge_wear > 0.001 && part.mesh.edge_wear.len() != part.vert_count() {
+        let any_edge_wear = part.material.edge_wear > 0.001
+            || part.material_slots.iter().any(|sm| sm.edge_wear > 0.001)
+            || part.material.blend_material.as_ref().is_some_and(|bm| bm.edge_wear > 0.001);
+        let computed_wear = if any_edge_wear && part.mesh.edge_wear.len() != part.vert_count() {
             Some(compute_edge_wear_per_vertex(part))
         } else {
             None
@@ -1370,6 +1656,24 @@ pub(crate) fn build_vertices_ex(
             part.mesh.edge_wear.len() == part.vert_count() && !part.mesh.edge_wear.is_empty();
 
         for (fi, f) in part.mesh.faces.iter().enumerate() {
+            let slot = if has_slots {
+                (part.mesh.face_materials[fi] as usize).min(slot_gpu_idxs.len() - 1)
+            } else {
+                0
+            };
+            let mat = part.slot_material(slot as u16);
+            let mat_idx = slot_gpu_idxs[slot];
+            let is_add = mat.additive && !part.holdout && !part.shadow_catcher;
+            let is_fx = !part.holdout
+                && (part.shadow_catcher
+                    || is_add
+                    || mat.role == PartRole::Fx
+                    || mat.opacity < 0.999
+                    || mat.transmission > 0.05
+                    || mat.shader_mode == "hologram"
+                    || mat.shader_mode == "glass"
+                    || mat.tex_alpha_cutout);
+
             let corners = part.corners(f);
             let nrms = normals[fi];
             let tri = [0, 1, 2].map(|k| {
@@ -1399,6 +1703,9 @@ pub(crate) fn build_vertices_ex(
                     has_vcolor: if has_vc { 1.0 } else { 0.0 },
                 }
             });
+            if part.visibility.shadow && !part.shadow_catcher && !part.holdout && !is_fx {
+                shadow.extend_from_slice(&tri);
+            }
             if is_add {
                 let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
                 fx_add_tris.push((centroid.distance_squared(cam_eye), tri));
@@ -1420,8 +1727,7 @@ pub(crate) fn build_vertices_ex(
         let half = ground.size * 0.5;
         let (cx, cy, z) = (scene_center.x as f32, scene_center.y as f32, ground.z as f32);
         let h = half as f32;
-        let g_idx = materials.len() as u32;
-        materials.push(ground.material.to_gpu());
+        let g_idx = push_mat(&ground.material, false, false, true)?;
         let v = |x: f32, y: f32| Vertex {
             pos: [x, y, z],
             is_fg: 0.0,
@@ -1442,7 +1748,15 @@ pub(crate) fn build_vertices_ex(
     if materials.is_empty() {
         materials.push(GpuMaterial::default());
     }
-    (opaque, fx_alpha, fx_add, materials)
+    Ok(SceneGeometry {
+        opaque,
+        shadow,
+        fx_alpha,
+        fx_add,
+        materials,
+        color_tex_paths,
+        data_tex_paths,
+    })
 }
 
 #[cfg(test)]
@@ -1452,8 +1766,8 @@ pub(crate) fn build_vertices(
     scene_center: DVec3,
     cam_eye: DVec3,
 ) -> (Vec<Vertex>, Vec<Vertex>) {
-    let (opaque, fx_alpha, _, _) = build_vertices_ex(parts, ground, scene_center, cam_eye);
-    (opaque, fx_alpha)
+    let geom = build_scene_geometry(parts, ground, scene_center, cam_eye).expect("build_scene_geometry");
+    (geom.opaque, geom.fx_alpha)
 }
 
 fn create_tex(
@@ -1499,6 +1813,15 @@ fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>, 
 
 type RgbaFrame = (Vec<u8>, Vec<u8>, usize, f64, String);
 
+struct PbrFrame {
+    rgb: Vec<u8>,
+    mask_alpha: Vec<u8>,
+    hdr_rgba_f32: Option<Vec<f32>>,
+    fg_count: usize,
+    ms: f64,
+    adapter: String,
+}
+
 fn render_realtime_rgba_inner(
     parts: &[Part],
     lookdev: &Lookdev,
@@ -1506,6 +1829,19 @@ fn render_realtime_rgba_inner(
     height: u32,
     opts_json: &str,
 ) -> Result<RgbaFrame, String> {
+    let f = render_pbr_core(parts, lookdev, width, height, opts_json, 0.0, false)?;
+    Ok((f.rgb, f.mask_alpha, f.fg_count, f.ms, f.adapter))
+}
+
+fn render_pbr_core(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    width: u32,
+    height: u32,
+    opts_json: &str,
+    aov_mode: f32,
+    want_hdr_f32: bool,
+) -> Result<PbrFrame, String> {
     if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
         return Err(format!(
             "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
@@ -1559,14 +1895,6 @@ fn render_realtime_rgba_inner(
         true
     } else {
         false
-    };
-
-    let device = &ctx.device;
-    let queue = &ctx.queue;
-    let env_view = if has_hdri {
-        &ctx.cached_env.as_ref().unwrap().view
-    } else {
-        &ctx.dummy_env_view
     };
 
     let (scene_lo, _scene_hi, scene_center, scene_radius) = scene_bounds(parts);
@@ -1634,12 +1962,79 @@ fn render_realtime_rgba_inner(
         (0.0f32, Mat4::IDENTITY)
     };
 
-    let (opaque_verts, fx_verts, fx_add_verts, gpu_materials) =
-        build_vertices_ex(parts, &ground, scene_center, eye);
+    let geom = build_scene_geometry(parts, &ground, scene_center, eye)?;
+    let opaque_verts = geom.opaque;
+    let shadow_verts = geom.shadow;
+    let fx_verts = geom.fx_alpha;
+    let fx_add_verts = geom.fx_add;
+    let gpu_materials = geom.materials;
+
+    // Upload color & data texture arrays (falling back to 1x1x2 dummy arrays when empty).
+    let mut color_loaded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(geom.color_tex_paths.len());
+    for p in &geom.color_tex_paths {
+        color_loaded.push(load_cached_rgba(&mut ctx.tex_cache, p)?);
+    }
+    let mut data_loaded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(geom.data_tex_paths.len());
+    for p in &geom.data_tex_paths {
+        data_loaded.push(load_cached_rgba(&mut ctx.tex_cache, p)?);
+    }
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+    let env_view = if has_hdri {
+        &ctx.cached_env.as_ref().unwrap().view
+    } else {
+        &ctx.dummy_env_view
+    };
+    let uploaded_col_arr = (!color_loaded.is_empty()).then(|| {
+        let refs: Vec<(&str, u32, u32, &[u8])> = geom
+            .color_tex_paths
+            .iter()
+            .zip(&color_loaded)
+            .map(|(p, (w, h, b))| (p.as_str(), *w, *h, b.as_slice()))
+            .collect();
+        upload_rgba_tex_array(
+            device,
+            queue,
+            "color_tex_array",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &refs,
+        )
+    });
+    let uploaded_data_arr = (!data_loaded.is_empty()).then(|| {
+        let refs: Vec<(&str, u32, u32, &[u8])> = geom
+            .data_tex_paths
+            .iter()
+            .zip(&data_loaded)
+            .map(|(p, (w, h, b))| (p.as_str(), *w, *h, b.as_slice()))
+            .collect();
+        upload_rgba_tex_array(
+            device,
+            queue,
+            "data_tex_array",
+            wgpu::TextureFormat::Rgba8Unorm,
+            &refs,
+        )
+    });
+    let color_arr_view = uploaded_col_arr
+        .as_ref()
+        .map(|x| &x.1)
+        .unwrap_or(&ctx.dummy_color_array_view);
+    let data_arr_view = uploaded_data_arr
+        .as_ref()
+        .map(|x| &x.1)
+        .unwrap_or(&ctx.dummy_data_array_view);
+
     let opaque_vbuf = (!opaque_verts.is_empty()).then(|| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("opaque_vbuf"),
             contents: bytemuck::cast_slice(&opaque_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    });
+    let shadow_vbuf = (!shadow_verts.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow_vbuf"),
+            contents: bytemuck::cast_slice(&shadow_verts),
             usage: wgpu::BufferUsages::VERTEX,
         })
     });
@@ -1766,13 +2161,13 @@ fn render_realtime_rgba_inner(
             lookdev.backdrop_color_a[0],
             lookdev.backdrop_color_a[1],
             lookdev.backdrop_color_a[2],
-            0.0,
+            lookdev.sky_strength,
         ],
         backdrop_b: [
             lookdev.backdrop_color_b[0],
             lookdev.backdrop_color_b[1],
             lookdev.backdrop_color_b[2],
-            0.0,
+            aov_mode,
         ],
     };
 
@@ -1821,6 +2216,7 @@ fn render_realtime_rgba_inner(
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
+    let (look_contrast, look_sat) = color_look_params(&lookdev.color_look);
     let tone_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("tone_ubuf"),
         contents: bytemuck::bytes_of(&ToneParams {
@@ -1844,6 +2240,12 @@ fn render_realtime_rgba_inner(
                 (lookdev.backdrop_seed % 1000) as f32,
                 0.0,
             ],
+            cm_params: [
+                view_transform_id(&lookdev.view_transform),
+                look_contrast,
+                lookdev.gamma,
+                look_sat,
+            ],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1863,7 +2265,9 @@ fn render_realtime_rgba_inner(
         width,
         height,
         wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
     );
     let hdr_fogged = create_tex(
         device,
@@ -1879,7 +2283,9 @@ fn render_realtime_rgba_inner(
         width,
         height,
         wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
     );
     let depth_tex = create_tex(
         device,
@@ -1954,6 +2360,18 @@ fn render_realtime_rgba_inner(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(&ctx.env_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(color_arr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(data_arr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&ctx.tex_sampler),
             },
         ],
     });
@@ -2076,11 +2494,11 @@ fn render_realtime_rgba_inner(
             ..Default::default()
         });
         if has_shadow > 0.5 {
-            if let Some(ref vb) = opaque_vbuf {
+            if let Some(ref vb) = shadow_vbuf {
                 pass.set_pipeline(&ctx.shadow_pipeline);
                 pass.set_bind_group(0, &shadow_bg, &[]);
                 pass.set_vertex_buffer(0, vb.slice(..));
-                pass.draw(0..opaque_verts.len() as u32, 0..1);
+                pass.draw(0..shadow_verts.len() as u32, 0..1);
             }
         }
     }
@@ -2271,10 +2689,56 @@ fn render_realtime_rgba_inner(
         wgpu::TexelCopyBufferInfo { buffer: &mask_buf, layout },
         extent,
     );
+    let hdr_read_opt = want_hdr_f32.then(|| {
+        let padded_hdr = aligned_bytes_per_row(width, 8);
+        let hdr_size = u64::from(padded_hdr) * u64::from(height);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr_readback"),
+            size: hdr_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let src_tex = if aov_mode > 0.5 { &hdr_main } else { &hdr_dof };
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_hdr),
+                    rows_per_image: Some(height),
+                },
+            },
+            extent,
+        );
+        (buf, padded_hdr)
+    });
     queue.submit(Some(encoder.finish()));
 
     let ldr_raw = read_buffer(device, &ldr_buf)?;
     let mask_raw = read_buffer(device, &mask_buf)?;
+    let hdr_rgba_f32 = match hdr_read_opt {
+        Some((buf, padded_hdr)) => {
+            let raw = read_buffer(device, &buf)?;
+            let row_bytes = (width * 8) as usize;
+            let p_usize = padded_hdr as usize;
+            let mut f32_out = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height as usize {
+                let base = y * p_usize;
+                let row = &raw[base..base + row_bytes];
+                for pair in row.as_chunks::<2>().0 {
+                    f32_out.push(f16_to_f32(u16::from_le_bytes(*pair)));
+                }
+            }
+            Some(f32_out)
+        }
+        None => None,
+    };
 
     let row_len = (width * 4) as usize;
     let padded_usize = padded_row as usize;
@@ -2298,7 +2762,14 @@ fn render_realtime_rgba_inner(
     }
 
     let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-    Ok((rgb, mask_alpha, fg_count, ms, ctx.adapter_name.clone()))
+    Ok(PbrFrame {
+        rgb,
+        mask_alpha,
+        hdr_rgba_f32,
+        fg_count,
+        ms,
+        adapter: ctx.adapter_name.clone(),
+    })
 }
 
 fn render_realtime_inner(
@@ -2397,6 +2868,290 @@ pub fn render_realtime_rgb24(
         render_realtime_inner(parts, lookdev, width, height, opts_json)?;
     let meta = format_meta("", width, height, fg_count, ms, adapter)?;
     Ok((rgb, meta))
+}
+
+fn fnv1a_cryptomatte_f32(name: &str) -> (u32, f32) {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in name.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let exp = (h >> 23) & 0xff;
+    if exp == 0 || exp == 0xff {
+        h ^= 1 << 23;
+    }
+    (h, f32::from_bits(h))
+}
+
+/// Renders one or more linear HDR passes into a single multi-layer uncompressed scanline OpenEXR 2.0 file.
+/// Supported passes: `beauty` (alias `combined`), `diffuse`, `glossy`, `mist`, `cryptomatte`, `normal`, `depth`.
+pub fn render_passes_exr(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    out_path: &str,
+    width: u32,
+    height: u32,
+    passes: &[String],
+    opts_json: &str,
+) -> Result<String, String> {
+    use crate::exr::{write_scanline_exr, ExrChannel, ExrPixelType};
+
+    if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
+        return Err(format!(
+            "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
+        ));
+    }
+    if passes.is_empty() {
+        return Err("render_passes_exr requires at least one pass name".to_string());
+    }
+    let opts: serde_json::Value = if opts_json.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(opts_json)
+            .map_err(|e| format!("invalid render_passes_exr opts_json: {e}"))?
+    };
+    if let Some(fmt_v) = opts.get("format") {
+        if let Some(fmt_s) = fmt_v.as_str() {
+            if !fmt_s.trim().eq_ignore_ascii_case("exr") {
+                return Err(format!(
+                    "render_passes_exr only supports format='exr', got '{fmt_s}'"
+                ));
+            }
+        } else if !fmt_v.is_null() {
+            return Err(format!(
+                "render_passes_exr format must be 'exr', got {fmt_v}"
+            ));
+        }
+    }
+    let bit_depth: u64 = match opts.get("bit_depth") {
+        None | Some(serde_json::Value::Null) => 32,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("EXR bit_depth must be 16 or 32, got {v}"))?,
+    };
+    let exr_pt = match bit_depth {
+        16 => ExrPixelType::Half,
+        32 => ExrPixelType::Float,
+        other => {
+            return Err(format!("EXR bit_depth must be 16 or 32, got {other}"));
+        }
+    };
+    let started = Instant::now();
+    let px_count = (width as usize) * (height as usize);
+    let mut owned_channels: Vec<(String, ExrPixelType, Vec<f32>)> = Vec::new();
+    let mut seen_passes = std::collections::HashSet::new();
+    let mut emitted_passes = Vec::new();
+    let mut cryptomatte_manifest = serde_json::Map::new();
+    let mut adapter_name = String::new();
+
+    for raw in passes {
+        let p = raw.trim().to_ascii_lowercase();
+        let canonical = match p.as_str() {
+            "beauty" | "combined" => "beauty",
+            "diffuse" => "diffuse",
+            "glossy" => "glossy",
+            "mist" => "mist",
+            "cryptomatte" => "cryptomatte",
+            "normal" => "normal",
+            "depth" => "depth",
+            other => {
+                return Err(format!(
+                    "unknown EXR pass '{other}'; available: beauty, combined, diffuse, glossy, mist, cryptomatte, normal, depth"
+                ));
+            }
+        };
+        if !seen_passes.insert(canonical) {
+            continue;
+        }
+        emitted_passes.push(canonical.to_string());
+
+        match canonical {
+            "beauty" => {
+                let frame = render_pbr_core(parts, lookdev, width, height, opts_json, 0.0, true)?;
+                adapter_name = frame.adapter;
+                let hdr = frame.hdr_rgba_f32.ok_or("missing HDR beauty buffer")?;
+                let mut r = Vec::with_capacity(px_count);
+                let mut g = Vec::with_capacity(px_count);
+                let mut b = Vec::with_capacity(px_count);
+                let mut a = Vec::with_capacity(px_count);
+                for (px, &ma) in hdr.as_chunks::<4>().0.iter().zip(&frame.mask_alpha) {
+                    r.push(px[0]);
+                    g.push(px[1]);
+                    b.push(px[2]);
+                    let alpha = if lookdev.backdrop_mode == "transparent" {
+                        f32::from(ma) / 255.0
+                    } else {
+                        1.0
+                    };
+                    a.push(alpha);
+                }
+                owned_channels.push(("R".into(), exr_pt, r));
+                owned_channels.push(("G".into(), exr_pt, g));
+                owned_channels.push(("B".into(), exr_pt, b));
+                owned_channels.push(("A".into(), exr_pt, a));
+            }
+            "diffuse" | "glossy" => {
+                let mode_f = if canonical == "diffuse" { 1.0 } else { 2.0 };
+                let frame = render_pbr_core(parts, lookdev, width, height, opts_json, mode_f, true)?;
+                adapter_name = frame.adapter;
+                let hdr = frame.hdr_rgba_f32.ok_or("missing HDR AOV buffer")?;
+                let mut r = Vec::with_capacity(px_count);
+                let mut g = Vec::with_capacity(px_count);
+                let mut b = Vec::with_capacity(px_count);
+                for px in hdr.as_chunks::<4>().0 {
+                    r.push(px[0]);
+                    g.push(px[1]);
+                    b.push(px[2]);
+                }
+                owned_channels.push((format!("{canonical}.R"), exr_pt, r));
+                owned_channels.push((format!("{canonical}.G"), exr_pt, g));
+                owned_channels.push((format!("{canonical}.B"), exr_pt, b));
+            }
+            "mist" => {
+                let frame = render_pbr_core(parts, lookdev, width, height, opts_json, 3.0, true)?;
+                adapter_name = frame.adapter;
+                let hdr = frame.hdr_rgba_f32.ok_or("missing HDR mist buffer")?;
+                let z: Vec<f32> = hdr.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+                owned_channels.push(("mist.Z".into(), exr_pt, z));
+            }
+            "cryptomatte" => {
+                let (view, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
+                let verts = build_vision_vertices(parts, false, None, false);
+                let (rgba, _, _, adapter) = run_vision_pass_rgba(
+                    &verts,
+                    view,
+                    view_proj,
+                    [0.0, 1.0, 0.0, 6.0],
+                    wgpu::Color::TRANSPARENT,
+                    width,
+                    height,
+                )?;
+                adapter_name = adapter;
+                let hashes: Vec<(u32, f32)> = parts
+                    .iter()
+                    .map(|pt| {
+                        let (h, f) = fnv1a_cryptomatte_f32(&pt.name);
+                        cryptomatte_manifest
+                            .insert(pt.name.clone(), serde_json::Value::String(format!("{h:08x}")));
+                        (h, f)
+                    })
+                    .collect();
+                let mut cr = Vec::with_capacity(px_count);
+                let mut cg = Vec::with_capacity(px_count);
+                let cb = vec![0.0f32; px_count];
+                let ca = vec![0.0f32; px_count];
+                for px in rgba.as_chunks::<4>().0 {
+                    if px[3] >= 128 {
+                        let idx = usize::from(px[0])
+                            | (usize::from(px[1]) << 8)
+                            | (usize::from(px[2]) << 16);
+                        if let Some(&(_, fid)) = hashes.get(idx) {
+                            cr.push(fid);
+                            cg.push(1.0);
+                        } else {
+                            cr.push(0.0);
+                            cg.push(0.0);
+                        }
+                    } else {
+                        cr.push(0.0);
+                        cg.push(0.0);
+                    }
+                }
+                // Cryptomatte FNV-1a IDs must stay exact IEEE-754 float32 per the Cryptomatte spec.
+                owned_channels.push(("CryptoObject00.R".into(), ExrPixelType::Float, cr));
+                owned_channels.push(("CryptoObject00.G".into(), ExrPixelType::Float, cg));
+                owned_channels.push(("CryptoObject00.B".into(), ExrPixelType::Float, cb));
+                owned_channels.push(("CryptoObject00.A".into(), ExrPixelType::Float, ca));
+            }
+            "normal" => {
+                let (view, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
+                let verts = build_vision_vertices(parts, false, None, false);
+                let (rgba, _, _, adapter) = run_vision_pass_rgba(
+                    &verts,
+                    view,
+                    view_proj,
+                    [0.0, 1.0, 0.0, 2.0],
+                    wgpu::Color::TRANSPARENT,
+                    width,
+                    height,
+                )?;
+                adapter_name = adapter;
+                let mut nx = Vec::with_capacity(px_count);
+                let mut ny = Vec::with_capacity(px_count);
+                let mut nz = Vec::with_capacity(px_count);
+                for px in rgba.as_chunks::<4>().0 {
+                    if px[3] >= 128 {
+                        nx.push(f32::from(px[0]) / 255.0 * 2.0 - 1.0);
+                        ny.push(f32::from(px[1]) / 255.0 * 2.0 - 1.0);
+                        nz.push(f32::from(px[2]) / 255.0 * 2.0 - 1.0);
+                    } else {
+                        nx.push(0.0);
+                        ny.push(0.0);
+                        nz.push(0.0);
+                    }
+                }
+                owned_channels.push(("normal.X".into(), exr_pt, nx));
+                owned_channels.push(("normal.Y".into(), exr_pt, ny));
+                owned_channels.push(("normal.Z".into(), exr_pt, nz));
+            }
+            "depth" => {
+                let (view, view_proj, cam_near, cam_far) =
+                    compute_camera_matrices(parts, lookdev, width, height);
+                let verts = build_vision_vertices(parts, false, None, false);
+                let (rgba, _, _, adapter) = run_vision_pass_rgba(
+                    &verts,
+                    view,
+                    view_proj,
+                    [cam_near as f32, cam_far as f32, 0.0, 5.0],
+                    wgpu::Color { r: 1.0, g: 1.0, b: 0.0, a: 0.0 },
+                    width,
+                    height,
+                )?;
+                adapter_name = adapter;
+                let span = (cam_far - cam_near).max(1e-5) as f32;
+                let z: Vec<f32> = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| {
+                        let q = (u16::from(px[0]) << 8) | u16::from(px[1]);
+                        cam_near as f32 + (f32::from(q) / 65535.0) * span
+                    })
+                    .collect();
+                owned_channels.push(("depth.Z".into(), exr_pt, z));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let exr_channels: Vec<ExrChannel<'_>> = owned_channels
+        .iter()
+        .map(|(name, pt, data)| ExrChannel {
+            name: name.clone(),
+            pixel_type: *pt,
+            data,
+        })
+        .collect();
+    write_scanline_exr(out_path, width, height, &exr_channels)?;
+    let bytes = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let ch_names: Vec<&str> = owned_channels.iter().map(|(n, _, _)| n.as_str()).collect();
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+
+    serde_json::to_string(&serde_json::json!({
+        "type": "render_passes_exr",
+        "path": out_path,
+        "width": width,
+        "height": height,
+        "bit_depth": bit_depth,
+        "passes": emitted_passes,
+        "channels": ch_names,
+        "bytes": bytes,
+        "cryptomatte_manifest": cryptomatte_manifest,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter_name,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 /// Transparent-background RGBA sticker PNG tightly cropped around foreground pixels + `padding_px`.
@@ -2540,9 +3295,12 @@ fn build_vision_vertices(
     id_colors: Option<&[[u8; 3]]>,
     tangent_mode: bool,
 ) -> Vec<Vertex> {
-    let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
+    let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid && p.visibility.render);
     let mut verts = Vec::new();
     for (pi, part) in parts.iter().enumerate() {
+        if !part.visibility.render {
+            continue;
+        }
         if !include_fx && has_solid && part.material.role == PartRole::Fx {
             continue;
         }
@@ -2552,7 +3310,7 @@ fn build_vision_vertices(
         } else {
             part.material.base_color
         };
-        let normals = compute_split_normals(part, CREASE_ANGLE_DEG);
+        let normals = compute_part_normals(part);
         let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
         for (fi, f) in part.mesh.faces.iter().enumerate() {
             let corners = part.corners(f);
@@ -2625,6 +3383,25 @@ impl MulScalar for DVec3 {
 
 #[allow(clippy::too_many_arguments)]
 fn run_vision_pass(
+    verts: &[Vertex],
+    view: Mat4,
+    view_proj: Mat4,
+    params: [f32; 4],
+    clear_color: wgpu::Color,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, usize, f64, String), String> {
+    let (rgba, fg_count, ms, adapter) =
+        run_vision_pass_rgba(verts, view, view_proj, params, clear_color, width, height)?;
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[0..3]);
+    }
+    Ok((rgb, fg_count, ms, adapter))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vision_pass_rgba(
     verts: &[Vertex],
     view: Mat4,
     view_proj: Mat4,
@@ -2746,21 +3523,20 @@ fn run_vision_pass(
     let raw = read_buffer(device, &read_buf)?;
     let row_len = (width * 4) as usize;
     let padded_usize = padded_row as usize;
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     let mut fg_count: usize = 0;
     for y in 0..height as usize {
         let base = y * padded_usize;
         let row = &raw[base..base + row_len];
+        rgba.extend_from_slice(row);
         for x in 0..width as usize {
-            let p = x * 4;
-            rgb.extend_from_slice(&row[p..p + 3]);
-            if row[p + 3] >= 128 {
+            if row[x * 4 + 3] >= 128 {
                 fg_count += 1;
             }
         }
     }
     let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-    Ok((rgb, fg_count, ms, ctx.adapter_name.clone()))
+    Ok((rgba, fg_count, ms, ctx.adapter_name.clone()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3177,6 +3953,7 @@ pub fn render_clay_pass(
         .map(|mut p| {
             if p.material.role == PartRole::Solid {
                 p.material = clay_mat.clone();
+                p.material_slots.clear();
             }
             p
         })
@@ -3380,9 +4157,9 @@ mod tests {
     #[test]
     fn vertex_and_gpu_structs_are_aligned() {
         assert_eq!(std::mem::size_of::<Vertex>(), 64);
-        assert_eq!(std::mem::size_of::<GpuMaterial>() % 16, 0);
-        assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ToneParams>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 288);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 1040);
+        assert_eq!(std::mem::size_of::<ToneParams>(), 80);
     }
 
     #[test]
@@ -3395,7 +4172,7 @@ mod tests {
 
         let p_d16 = dir.join("d16.png");
         let meta_d16: serde_json::Value = serde_json::from_str(
-            &render_depth_map(&[box_p.clone()], &ld, p_d16.to_str().unwrap(), 96, 64, None, None, true, 16)
+            &render_depth_map(std::slice::from_ref(&box_p), &ld, p_d16.to_str().unwrap(), 96, 64, None, None, true, 16)
                 .unwrap(),
         )
         .unwrap();
@@ -3405,7 +4182,7 @@ mod tests {
 
         let p_tan = dir.join("tan.png");
         let meta_tan: serde_json::Value = serde_json::from_str(
-            &render_normal_map(&[box_p.clone()], &ld, p_tan.to_str().unwrap(), 96, 64, "tangent")
+            &render_normal_map(std::slice::from_ref(&box_p), &ld, p_tan.to_str().unwrap(), 96, 64, "tangent")
                 .unwrap(),
         )
         .unwrap();
@@ -3414,7 +4191,7 @@ mod tests {
 
         let p_wf = dir.join("wf.png");
         let meta_wf: serde_json::Value = serde_json::from_str(
-            &render_wireframe_pass(&[box_p.clone()], &ld, p_wf.to_str().unwrap(), 96, 64, [0.05, 0.95, 1.0], 1.5, true)
+            &render_wireframe_pass(std::slice::from_ref(&box_p), &ld, p_wf.to_str().unwrap(), 96, 64, [0.05, 0.95, 1.0], 1.5, true)
                 .unwrap(),
         )
         .unwrap();
@@ -3431,6 +4208,242 @@ mod tests {
         assert!(meta_stk["width"].as_u64().unwrap() < 128 || meta_stk["height"].as_u64().unwrap() < 96);
         let img_stk = image::ImageReader::open(&p_stk).unwrap().decode().unwrap();
         assert!(matches!(img_stk, image::DynamicImage::ImageRgba8(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let sum: u64 = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum();
+        sum as f64 / a.len().max(1) as f64
+    }
+
+    #[test]
+    fn p6v_material_overrides_and_overlay_colors_change_rendered_pixels() {
+        let mut ld = Lookdev::default();
+        ld.apply_light_preset("dramatic_rim", None, None).unwrap();
+        ld.camera.position = Some([2.4, -2.8, 1.8]);
+        ld.camera.target = Some([0.0, 0.0, 0.0]);
+        let sphere = crate::csg::sphere("s".into(), 1.0, 24).unwrap();
+
+        let render_mat = |json: serde_json::Value| -> Vec<u8> {
+            let mut p = sphere.clone();
+            p.material.apply_ext_json(json.as_object().unwrap()).unwrap();
+            render_realtime_rgb24(&[p], &ld, 64, 48, "{}").unwrap().0
+        };
+
+        // Chrome roughness override must change pixels (no forced clamp to 0.06).
+        let ch_sharp = render_mat(serde_json::json!({"shader_mode": "chrome", "metallic": 1.0, "roughness": 0.05}));
+        let ch_rough = render_mat(serde_json::json!({"shader_mode": "chrome", "metallic": 1.0, "roughness": 0.85}));
+        assert!(mean_abs_diff(&ch_sharp, &ch_rough) > 2.0, "chrome roughness override ineffective");
+
+        // Carbon fiber roughness override must change pixels.
+        let cf_gloss = render_mat(serde_json::json!({"shader_mode": "carbon_fiber", "roughness": 0.1, "clearcoat": 0.0}));
+        let cf_matte = render_mat(serde_json::json!({"shader_mode": "carbon_fiber", "roughness": 0.9, "clearcoat": 0.0}));
+        assert!(mean_abs_diff(&cf_gloss, &cf_matte) > 1.0, "carbon_fiber roughness override ineffective");
+
+        // Dedicated rust_color and outline_color slots must change pixels.
+        let rust_a = render_mat(serde_json::json!({"rust": 0.9, "rust_color": [0.9, 0.05, 0.05]}));
+        let rust_b = render_mat(serde_json::json!({"rust": 0.9, "rust_color": [0.05, 0.9, 0.05]}));
+        assert!(mean_abs_diff(&rust_a, &rust_b) > 2.0, "rust_color override ineffective");
+
+        let toon_r = render_mat(serde_json::json!({"shader_mode": "toon", "outline_color": [1.0, 0.0, 0.0], "shader_params": [2.0, 0.0, 0.0, 0.0]}));
+        let toon_b = render_mat(serde_json::json!({"shader_mode": "toon", "outline_color": [0.0, 0.0, 1.0], "shader_params": [2.0, 0.0, 0.0, 0.0]}));
+        assert!(mean_abs_diff(&toon_r, &toon_b) > 0.3, "toon outline_color override ineffective");
+    }
+
+    #[test]
+    fn p7_textures_triplanar_blend_slots_visibility_cm_and_exr_passes() {
+        let dir = std::env::temp_dir().join(format!("nullmesh_p7_gpu_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Generate 16x16 checkerboard RGBA PNG + normal PNG.
+        let checker_path = dir.join("checker.png");
+        let nrm_path = dir.join("bump.png");
+        let mut chk = image::RgbaImage::new(16, 16);
+        let mut nrm = image::RgbImage::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let on = ((x / 4) + (y / 4)) % 2 == 0;
+                chk.put_pixel(x, y, if on { image::Rgba([240, 40, 40, 255]) } else { image::Rgba([40, 220, 240, 255]) });
+                nrm.put_pixel(x, y, if on { image::Rgb([200, 128, 220]) } else { image::Rgb([56, 128, 220]) });
+            }
+        }
+        chk.save(&checker_path).unwrap();
+        nrm.save(&nrm_path).unwrap();
+
+        let mut ld = Lookdev::default();
+        ld.apply_light_preset("three_point", None, None).unwrap();
+        ld.camera.position = Some([2.6, -3.0, 1.8]);
+        ld.camera.target = Some([0.0, 0.0, 0.0]);
+
+        let mut base = cuboid("hero".into(), 2.0, 2.0, 2.0);
+        crate::mesh::auto_uv_unwrap(&mut base, "box", 1.0).unwrap();
+        let flat_rgb = render_realtime_rgb24(&[base.clone()], &ld, 64, 48, "{}").unwrap().0;
+
+        let mut tex_part = base.clone();
+        tex_part.material.apply_ext_json(serde_json::json!({
+            "albedo_tex_path": checker_path.to_str().unwrap(),
+            "normal_tex_path": nrm_path.to_str().unwrap(),
+            "normal_strength": 1.5,
+        }).as_object().unwrap()).unwrap();
+        let tex_rgb = render_realtime_rgb24(&[tex_part.clone()], &ld, 64, 48, "{}").unwrap().0;
+        assert!(mean_abs_diff(&flat_rgb, &tex_rgb) > 8.0, "texture sampling must alter pixels");
+
+        // Triplanar mapping enabled without UVs.
+        let mut tri_part = cuboid("tri".into(), 2.0, 2.0, 2.0);
+        tri_part.material.apply_ext_json(serde_json::json!({
+            "albedo_tex_path": checker_path.to_str().unwrap(),
+            "triplanar_enabled": true,
+            "triplanar_scale": 1.5,
+        }).as_object().unwrap()).unwrap();
+        let tri_rgb = render_realtime_rgb24(&[tri_part], &ld, 64, 48, "{}").unwrap().0;
+        assert!(mean_abs_diff(&flat_rgb, &tri_rgb) > 6.0, "triplanar mapping must alter pixels");
+
+        // Height-based material blend (red bottom -> blue top).
+        let mut blend_p = cuboid("bl".into(), 2.0, 2.0, 2.0);
+        blend_p.material.apply_ext_json(serde_json::json!({
+            "base_color": [0.95, 0.08, 0.08],
+            "blend_mode": "height",
+            "blend_params": [0.0, 0.25, 1.0, 1.0],
+            "blend_material": {"base_color": [0.08, 0.12, 0.95]},
+        }).as_object().unwrap()).unwrap();
+        let blend_rgb = render_realtime_rgb24(&[blend_p], &ld, 64, 48, "{}").unwrap().0;
+        assert!(mean_abs_diff(&flat_rgb, &blend_rgb) > 5.0);
+
+        // Visibility flags & holdout cutout.
+        let mut hidden = base.clone();
+        hidden.visibility.render = false;
+        let (_, _, hid_fg, _, _) = render_realtime_rgba_inner(&[hidden], &ld, 64, 48, "{}").unwrap();
+        assert_eq!(hid_fg, 0, "visibility.render=false must omit part pixels");
+
+        let mut ho = base.clone();
+        ho.holdout = true;
+        let (_, ho_mask, ho_fg, _, _) = render_realtime_rgba_inner(&[ho], &ld, 64, 48, "{}").unwrap();
+        assert_eq!(ho_fg, 0, "holdout must leave alpha mask 0");
+        assert!(ho_mask.iter().all(|&a| a == 0));
+
+        // Color management view transforms & sky_strength.
+        let mut ld_agx = ld.clone();
+        ld_agx.view_transform = "AgX".into();
+        ld_agx.color_look = "Punchy".into();
+        let agx_rgb = render_realtime_rgb24(&[base.clone()], &ld_agx, 64, 48, "{}").unwrap().0;
+        assert!(mean_abs_diff(&flat_rgb, &agx_rgb) > 1.5, "AgX + Punchy must differ from Filmic");
+
+        let mut ld_sky = ld.clone();
+        ld_sky.sky_strength = 3.0;
+        let sky_rgb = render_realtime_rgb24(&[base.clone()], &ld_sky, 64, 48, "{}").unwrap().0;
+        assert!(mean_abs_diff(&flat_rgb, &sky_rgb) > 4.0, "sky_strength must affect render");
+
+        // Multi-pass OpenEXR output with Cryptomatte FNV-1a manifest.
+        let exr_path = dir.join("passes.exr");
+        let passes = vec![
+            "beauty".to_string(),
+            "diffuse".to_string(),
+            "glossy".to_string(),
+            "mist".to_string(),
+            "cryptomatte".to_string(),
+        ];
+        let exr_meta: serde_json::Value = serde_json::from_str(
+            &render_passes_exr(&[base.clone()], &ld, exr_path.to_str().unwrap(), 64, 48, &passes, "{}").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exr_meta["type"], "render_passes_exr");
+        assert!(exr_meta["cryptomatte_manifest"]["hero"].is_string());
+        let exr_bytes = std::fs::read(&exr_path).unwrap();
+        assert_eq!(&exr_bytes[0..4], &20000630u32.to_le_bytes());
+        assert!(exr_bytes.len() > 64 * 48 * 4 * 10);
+
+        // Verify bit_depth=16 writes Half (2 B/sample) for non-cryptomatte passes and rejects invalid opts.
+        let half_path = dir.join("passes_half.exr");
+        let half_meta: serde_json::Value = serde_json::from_str(
+            &render_passes_exr(
+                &[base.clone()],
+                &ld,
+                half_path.to_str().unwrap(),
+                64,
+                48,
+                &["diffuse".to_string()],
+                r#"{"format":"exr","bit_depth":16}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(half_meta["bit_depth"], 16);
+        let float_path = dir.join("passes_float.exr");
+        let float_meta: serde_json::Value = serde_json::from_str(
+            &render_passes_exr(
+                &[base.clone()],
+                &ld,
+                float_path.to_str().unwrap(),
+                64,
+                48,
+                &["diffuse".to_string()],
+                r#"{"format":"exr","bit_depth":32}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(float_meta["bit_depth"], 32);
+        let half_bytes = std::fs::read(&half_path).unwrap();
+        let float_bytes = std::fs::read(&float_path).unwrap();
+        // 64 * 48 * 3 channels * (4 - 2) bytes = 18432 byte exact payload delta.
+        assert_eq!(float_bytes.len() - half_bytes.len(), 64 * 48 * 3 * 2);
+        // Verify chlist records pixel_type=1 (Half) for diffuse.R in half_bytes.
+        let needle = b"diffuse.R\0";
+        let pos = half_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("diffuse.R channel in EXR header");
+        let pt_off = pos + needle.len();
+        assert_eq!(
+            i32::from_le_bytes(half_bytes[pt_off..pt_off + 4].try_into().unwrap()),
+            1
+        );
+        // Verify invalid bit_depth and non-exr format are rejected.
+        assert!(render_passes_exr(
+            &[base.clone()],
+            &ld,
+            half_path.to_str().unwrap(),
+            64,
+            48,
+            &["diffuse".to_string()],
+            r#"{"bit_depth":8}"#,
+        )
+        .is_err());
+        assert!(render_passes_exr(
+            &[base.clone()],
+            &ld,
+            half_path.to_str().unwrap(),
+            64,
+            48,
+            &["diffuse".to_string()],
+            r#"{"format":"png","bit_depth":16}"#,
+        )
+        .is_err());
+        // Verify cryptomatte stays Float (pixel_type=2) even at bit_depth=16.
+        let cm_path = dir.join("passes_cm16.exr");
+        let _ = render_passes_exr(
+            &[base],
+            &ld,
+            cm_path.to_str().unwrap(),
+            64,
+            48,
+            &["cryptomatte".to_string()],
+            r#"{"format":"exr","bit_depth":16}"#,
+        )
+        .unwrap();
+        let cm_bytes = std::fs::read(&cm_path).unwrap();
+        let cm_needle = b"CryptoObject00.R\0";
+        let cm_pos = cm_bytes
+            .windows(cm_needle.len())
+            .position(|w| w == cm_needle)
+            .expect("CryptoObject00.R channel in EXR header");
+        let cm_pt_off = cm_pos + cm_needle.len();
+        assert_eq!(
+            i32::from_le_bytes(cm_bytes[cm_pt_off..cm_pt_off + 4].try_into().unwrap()),
+            2
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -257,7 +257,7 @@ def add_toon_shader(
     payload: dict = {
         "shader_mode": "toon",
         "shader_params": params,
-        "secondary_color": outline_c,
+        "outline_color": outline_c,
         "roughness": rough_f,
         "metallic": 0.0,
     }
@@ -280,7 +280,7 @@ def add_edge_wear(
     tgt = _target(target)
     amt = _num(amount, "amount", lo=0.0, hi=1.0)
     wc = _vec3(wear_color, "wear_color")
-    payload: dict = {"edge_wear": amt, "secondary_color": wc}
+    payload: dict = {"edge_wear": amt, "wear_color": wc}
     if roughness is not None:
         payload["roughness"] = _num(roughness, "roughness", lo=0.0, hi=1.0)
     if scale is not None:
@@ -332,7 +332,7 @@ def add_rust(
     amt = _num(amount, "amount", lo=0.0, hi=1.0)
     payload: dict = {"rust": amt}
     if color is not None:
-        payload["secondary_color"] = _vec3(color, "color")
+        payload["rust_color"] = _vec3(color, "color")
     if roughness is not None:
         payload["roughness"] = _num(roughness, "roughness", lo=0.0, hi=1.0)
     if scale is not None:

@@ -59,6 +59,9 @@ fn render_view(parts: &[Part], v: &View, center: DVec3, scale: f64, size: usize)
     let half = size as f64 * 0.5;
 
     for (pi, part) in parts.iter().enumerate() {
+        if !part.visibility.viewport {
+            continue;
+        }
         for face in &part.mesh.faces {
             let world = part.corners(face);
             let cross = (world[1] - world[0]).cross(world[2] - world[0]);

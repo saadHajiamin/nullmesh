@@ -20,6 +20,17 @@ from . import commands  # noqa: F401  (registers the core commands)
 from .registry import COMMANDS, Context, NullMeshError, lookup, names
 
 
+EXPORT_CMDS = frozenset({
+    "export",
+    "export_usd",
+    "export_fbx",
+    "compress_glb",
+    "export_stl",
+    "export_obj",
+    "export_to_blender",
+})
+
+
 class PipelineError(NullMeshError):
     def __init__(self, message: str, stage: int | None = None, command: str | None = None):
         super().__init__(message)
@@ -90,6 +101,15 @@ def check(call, stage, position=None):
     if (implicit and call.args and isinstance(getattr(call.args[0], "value", None), str)
             and not (len(params) > 2
                      and (isinstance(params[2].default, str) or params[2].name == "material"))):
+        if (
+            len(params) > 2
+            and params[2].default is inspect.Parameter.empty
+            and params[2].name in ("on", "reference", "surface", "other")
+        ):
+            fail(
+                f"inside a shape, '{name}()' cannot reference external scene objects "
+                f"('{params[2].name}' requires a scene part; apply outside the shape)"
+            )
         fail(drop_target)
     try:
         bound = signature.bind(None, *implicit, *call.args,
@@ -186,7 +206,7 @@ class State(Context):
             (call,) = parse(source)
             check(call, None)
             # Replaying history must never write files.
-            if COMMANDS[call.func.id].kind == "state" and call.func.id != "units":
+            if COMMANDS[call.func.id].kind == "state" and call.func.id not in ("units", "rename_object"):
                 raise PipelineError(f"saved history contains a non-geometry step: {source}")
             run(self, call)
 
@@ -348,7 +368,7 @@ class Session:
             assertions_dirty = bool(parsed_assertions)
             for call, stage in expanded:
                 cmd = call.func.id
-                if cmd in ("export", "export_usd", "export_fbx", "compress_glb") and parsed_assertions:
+                if cmd in EXPORT_CMDS and parsed_assertions:
                     assert_results = _assertions.run_assertions(work, parsed_assertions)
                     if not all(r["passed"] for r in assert_results):
                         return {

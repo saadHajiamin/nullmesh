@@ -277,6 +277,7 @@ def _rotate_part_about_pivot(
         mesh["vertex_colors"] or None,
         mesh["vertex_ao"] or None,
         mesh["edge_wear"] or None,
+        mesh.get("face_materials") or None,
     )
 
 
@@ -286,6 +287,246 @@ def _norm3(v: list[float], fallback: tuple[float, float, float] = (0.5, -0.7, 0.
         fl = math.sqrt(fallback[0] ** 2 + fallback[1] ** 2 + fallback[2] ** 2)
         return [fallback[0] / fl, fallback[1] / fl, fallback[2] / fl]
     return [v[0] / ln, v[1] / ln, v[2] / ln]
+
+
+def _vcross(a: list[float], b: list[float]) -> list[float]:
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+
+
+def _vdot(a: list[float], b: list[float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _rot_between(v: list[float], from_u: list[float], to_u: list[float]) -> list[float]:
+    f = _norm3(from_u, (0.0, 1.0, 0.0))
+    t = _norm3(to_u, (0.0, 1.0, 0.0))
+    dot = max(-1.0, min(1.0, _vdot(f, t)))
+    if dot > 1.0 - 1e-8:
+        return list(v)
+    if dot < -1.0 + 1e-8:
+        ref = [1.0, 0.0, 0.0] if abs(f[0]) < 0.8 else [0.0, 1.0, 0.0]
+        ortho = _norm3(_vcross(f, ref), (1.0, 0.0, 0.0))
+        d = _vdot(ortho, v)
+        return [2.0 * d * ortho[k] - v[k] for k in range(3)]
+    ax_u = _norm3(_vcross(f, t), (0.0, 0.0, 1.0))
+    ang = math.acos(dot)
+    return _rotate_vec_rodrigues(v, (ax_u[0], ax_u[1], ax_u[2]), ang)
+
+
+def _rot_euler_xyz(v: list[float], deg_xyz: list[float]) -> list[float]:
+    rx, ry, rz = math.radians(deg_xyz[0]), math.radians(deg_xyz[1]), math.radians(deg_xyz[2])
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    x, y, z = v
+    y, z = y * cx - z * sx, y * sx + z * cx
+    x, z = x * cy + z * sy, -x * sy + z * cy
+    x, y = x * cz - y * sz, x * sz + y * cz
+    return [x, y, z]
+
+
+def eval_curve_path(points: list[list[float]], u: float, closed: bool = False) -> list[float]:
+    """Evaluate piecewise cubic Bezier (`4` or `3k+1` points) or Catmull-Rom spline at `u`."""
+    n = len(points)
+    if n == 0:
+        return [0.0, 0.0, 0.0]
+    if n == 1:
+        return list(points[0])
+    x = (float(u) % 1.0) if closed else max(0.0, min(1.0, float(u)))
+    if not closed and n >= 4 and (n - 1) % 3 == 0:
+        n_segs = (n - 1) // 3
+        seg_f = x * n_segs
+        si = min(int(seg_f), n_segs - 1)
+        tt = seg_f - si
+        om = 1.0 - tt
+        p0, p1, p2, p3 = points[si * 3], points[si * 3 + 1], points[si * 3 + 2], points[si * 3 + 3]
+        return [
+            (om ** 3) * p0[k]
+            + 3.0 * (om ** 2) * tt * p1[k]
+            + 3.0 * om * (tt ** 2) * p2[k]
+            + (tt ** 3) * p3[k]
+            for k in range(3)
+        ]
+    if closed and n >= 3:
+        pts_loop = list(points)
+        seg_f = x * n
+        i = int(seg_f) % n
+        tt = seg_f - math.floor(seg_f)
+        t2, t3 = tt * tt, tt * tt * tt
+        p0 = pts_loop[(i - 1) % n]
+        p1 = pts_loop[i]
+        p2 = pts_loop[(i + 1) % n]
+        p3 = pts_loop[(i + 2) % n]
+        return [
+            0.5
+            * (
+                (2.0 * p1[k])
+                + (-p0[k] + p2[k]) * tt
+                + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2
+                + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3
+            )
+            for k in range(3)
+        ]
+    return catmull_rom(points, x)
+
+
+def _interp_scalar(v0: float, v1: float, u_raw: float, interp: str, handle_in=None, handle_out=None) -> float:
+    if interp == "constant":
+        return v0
+    if interp == "linear":
+        w = max(0.0, min(1.0, u_raw))
+        return v0 + (v1 - v0) * w
+    if interp == "bezier":
+        x = max(0.0, min(1.0, u_raw))
+        om = 1.0 - x
+        p1 = float(handle_out[1]) if isinstance(handle_out, (list, tuple)) and len(handle_out) >= 2 else (v0 + (v1 - v0) * 0.25)
+        p2 = float(handle_in[1]) if isinstance(handle_in, (list, tuple)) and len(handle_in) >= 2 else (v1 - (v1 - v0) * 0.25)
+        return (om ** 3) * v0 + 3.0 * (om ** 2) * x * p1 + 3.0 * om * (x ** 2) * p2 + (x ** 3) * v1
+    w = ease(u_raw, interp if interp in EASING_CURVES else "ease_in_out")
+    return v0 + (v1 - v0) * w
+
+
+def _interp_value(v0, v1, u_raw: float, interp: str, handle_in=None, handle_out=None):
+    if isinstance(v0, (list, tuple)) and isinstance(v1, (list, tuple)) and len(v0) == len(v1):
+        if interp == "constant":
+            return [float(c) for c in v0]
+        if interp == "linear":
+            w = max(0.0, min(1.0, u_raw))
+            return [float(v0[k]) + (float(v1[k]) - float(v0[k])) * w for k in range(len(v0))]
+        if interp == "bezier":
+            x = max(0.0, min(1.0, u_raw))
+            om = 1.0 - x
+            h_out = handle_out if isinstance(handle_out, (list, tuple)) and len(handle_out) == len(v0) else None
+            h_in = handle_in if isinstance(handle_in, (list, tuple)) and len(handle_in) == len(v0) else None
+            out = []
+            for k in range(len(v0)):
+                a, b = float(v0[k]), float(v1[k])
+                p1 = float(h_out[k]) if h_out is not None else a + (b - a) * 0.25
+                p2 = float(h_in[k]) if h_in is not None else b - (b - a) * 0.25
+                out.append((om ** 3) * a + 3.0 * (om ** 2) * x * p1 + 3.0 * om * (x ** 2) * p2 + (x ** 3) * b)
+            return out
+        w = ease(u_raw, interp if interp in EASING_CURVES else "ease_in_out")
+        return [float(v0[k]) + (float(v1[k]) - float(v0[k])) * w for k in range(len(v0))]
+    return _interp_scalar(float(v0), float(v1), u_raw, interp, handle_in, handle_out)
+
+
+def _eval_keyframe_series(series: list[dict], cur_frame: float):
+    ordered = sorted(series, key=lambda kf: float(kf["frame"]))
+    if cur_frame <= float(ordered[0]["frame"]):
+        return ordered[0]["value"]
+    if cur_frame >= float(ordered[-1]["frame"]):
+        return ordered[-1]["value"]
+    for i in range(len(ordered) - 1):
+        k0, k1 = ordered[i], ordered[i + 1]
+        f0, f1 = float(k0["frame"]), float(k1["frame"])
+        if f0 <= cur_frame <= f1:
+            span = max(f1 - f0, 1e-9)
+            u_raw = (cur_frame - f0) / span
+            return _interp_value(
+                k0["value"],
+                k1["value"],
+                u_raw,
+                str(k0.get("interpolation", "ease_in_out")),
+                handle_in=k1.get("handle_in"),
+                handle_out=k0.get("handle_out"),
+            )
+    return ordered[-1]["value"]
+
+
+def _apply_camera_rig(scene, rig: dict, fallback_center: list[float]) -> None:
+    preset = str(rig.get("preset", "3/4_hero"))
+    target_part = str(rig.get("target_part", "all"))
+    pos = rig.get("position")
+    tgt = rig.get("target")
+    if pos is not None:
+        look_pt = list(tgt) if tgt is not None else list(fallback_center)
+        scene.frame_camera(preset, target_part, [float(v) for v in pos], [float(v) for v in look_pt], 0.68)
+    else:
+        scene.frame_camera(preset, target_part, None, None if tgt is None else [float(v) for v in tgt], 0.68)
+    if rig.get("focal_length_mm") is not None:
+        scene.set_focal_length(float(rig["focal_length_mm"]))
+    cam_ext: dict = {}
+    if rig.get("aperture_fstop") is not None:
+        cam_ext["aperture_fstop"] = float(rig["aperture_fstop"])
+    if rig.get("dof_enabled") is not None:
+        cam_ext["dof_enabled"] = bool(rig["dof_enabled"])
+    if rig.get("focus_target") is not None:
+        cam_ext["focus_target"] = str(rig["focus_target"])
+    if rig.get("focus_distance") is not None:
+        cam_ext["focus_distance"] = float(rig["focus_distance"])
+    if rig.get("ortho") is not None:
+        cam_ext["ortho"] = bool(rig["ortho"])
+    if cam_ext:
+        scene.set_camera_ext(json.dumps(cam_ext))
+
+
+def _load_extra_safe(scene) -> dict:
+    try:
+        raw = scene.get_extra_json()
+        data = json.loads(raw) if raw else {}
+    except (ValueError, AttributeError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _remap_loop_time(t: float, loop_cfg: dict | None, tl_start: float, tl_end: float) -> tuple[float, int, str | None, str | None]:
+    if not isinstance(loop_cfg, dict) or not loop_cfg.get("enabled", True):
+        return float(t), 0, None, None
+    mode = str(loop_cfg.get("mode", "cycle"))
+    cycles = max(1e-6, float(loop_cfg.get("cycles", 1.0)))
+    lp_s = tl_start if loop_cfg.get("start_frame") is None else float(loop_cfg["start_frame"])
+    lp_e = tl_end if loop_cfg.get("end_frame") is None else float(loop_cfg["end_frame"])
+    tl_span = max(tl_end - tl_start, 1e-6)
+    cur_f = tl_start + tl_span * float(t)
+    lp_span = max(lp_e - lp_s, 1e-6)
+    u = max(0.0, min(1.0, (cur_f - lp_s) / lp_span))
+    raw = u * cycles
+    if mode == "ping_pong":
+        cycle_idx = int(math.floor(raw / 2.0))
+        u_rem = 1.0 - abs((raw % 2.0) - 1.0)
+    elif mode == "offset":
+        cycle_idx = int(math.floor(raw))
+        u_rem = raw - cycle_idx
+        if u >= 1.0 and u_rem <= 1e-12 and cycle_idx > 0:
+            u_rem = 1.0
+            cycle_idx -= 1
+    else:  # cycle
+        cycle_idx = int(math.floor(raw))
+        u_rem = raw % 1.0
+        if u >= 1.0 and u_rem <= 1e-12 and cycle_idx > 0:
+            u_rem = 0.0
+    rem_f = lp_s + u_rem * lp_span
+    t_eff = max(0.0, min(1.0, (rem_f - tl_start) / tl_span))
+    return t_eff, cycle_idx, mode, loop_cfg.get("target")
+
+
+def _blend_rgb24_py(frames: list[bytes]) -> bytes:
+    n = len(frames)
+    length = len(frames[0])
+    acc = [0] * length
+    for buf in frames:
+        for i in range(length):
+            acc[i] += buf[i]
+    out = bytearray(length)
+    half = n // 2
+    for i in range(length):
+        out[i] = min(255, (acc[i] + half) // n)
+    return bytes(out)
+
+
+def _blend_rgb24(frames: list[bytes]) -> bytes:
+    if len(frames) == 1:
+        return frames[0]
+    try:
+        from ._nullmesh import blend_rgb24_frames
+
+        return blend_rgb24_frames(frames)
+    except (ImportError, AttributeError):
+        return _blend_rgb24_py(frames)
 
 
 def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
@@ -300,13 +541,110 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
 
     motion = _ensure_motion(state)
     curve = motion.get("easing", "ease_in_out")
-    frame_scene = state.scene.copy()
 
-    # Apply part animation tracks deterministically on the clone.
+    # 1. Timeline & optional loop remapping.
+    tl = motion.get("timeline") or {}
+    tl_start = float(tl.get("start_frame", 1))
+    tl_end = float(tl.get("end_frame", 120))
+    if tl_end <= tl_start:
+        tl_end = tl_start + 1.0
+    t_loop, cycle_idx, loop_mode, loop_target = _remap_loop_time(t, motion.get("loop"), tl_start, tl_end)
+    t_global = t if loop_target is not None else t_loop
+    cur_frame = tl_start + (tl_end - tl_start) * t_global
+
+    def _target_t(tgt_name: str | None) -> tuple[float, int]:
+        if loop_mode is not None and loop_target is not None:
+            if tgt_name == loop_target or (isinstance(tgt_name, str) and tgt_name.startswith(f"{loop_target}.")):
+                return t_loop, cycle_idx
+            return float(t), 0
+        return t_global, cycle_idx
+
+    # 2. Clone scene atomically.
+    frame_scene = state.scene.copy()
+    extra = _load_extra_safe(frame_scene)
+
+    # 3. Apply static visibility & visibility_tracks natively via Scene.set_visibility.
+    vis_state: dict[str, bool] = {}
+    for pname, flags in (extra.get("visibility") or {}).items():
+        if isinstance(flags, dict) and "render" in flags:
+            vis_state[pname] = bool(flags["render"])
+    vis_tracks = motion.get("visibility_tracks") or []
+    if vis_tracks and hasattr(frame_scene, "set_visibility"):
+        existing_all = set(frame_scene.names("all")) if len(frame_scene) > 0 else set()
+        per_target: dict[str, list[dict]] = {}
+        for tr in vis_tracks:
+            per_target.setdefault(str(tr["target"]), []).append(tr)
+        for tgt_name, events in per_target.items():
+            t_cur, _ = _target_t(tgt_name)
+            f_cur = tl_start + (tl_end - tl_start) * t_cur
+            active_vis = None
+            for ev in sorted(events, key=lambda e: float(e["frame"])):
+                ev_f = float(ev["frame"])
+                ev_end = ev.get("end_frame")
+                if f_cur >= ev_f:
+                    if ev_end is not None and f_cur > float(ev_end):
+                        active_vis = not bool(ev["visible"])
+                    else:
+                        active_vis = bool(ev["visible"])
+            if active_vis is not None:
+                matched = [n for n in existing_all if n == tgt_name or n.startswith(f"{tgt_name}.")]
+                if tgt_name == "all":
+                    matched = list(existing_all)
+                for pname in matched:
+                    vis_state[pname] = active_vis
+        for pname, is_vis in vis_state.items():
+            if pname in existing_all:
+                frame_scene.set_visibility(pname, render=is_vis)
+
+    # 4. Apply morph_tracks vertex blending.
+    morph_store = extra.get("morph_targets") or {}
+    for mtr in motion.get("morph_tracks") or []:
+        t_cur, _ = _target_t(mtr.get("target"))
+        f_cur = tl_start + (tl_end - tl_start) * t_cur
+        s_f = float(mtr.get("start_frame", tl_start))
+        e_f = float(mtr.get("end_frame", tl_end))
+        u_m = max(0.0, min(1.0, (f_cur - s_f) / max(e_f - s_f, 1e-9)))
+        m_curve = mtr.get("easing") or curve
+        w_m = ease(u_m, m_curve)
+        w0 = float(mtr.get("start_weight", 0.0))
+        w1 = float(mtr.get("end_weight", 1.0))
+        weight = w0 + (w1 - w0) * w_m
+        mdata = morph_store.get(mtr.get("morph_id"))
+        pname = mtr.get("target")
+        if not isinstance(mdata, dict) or not pname:
+            continue
+        base_pos = mdata.get("base_positions")
+        tgt_pos = mdata.get("target_positions")
+        if not base_pos or not tgt_pos or len(base_pos) != len(tgt_pos):
+            continue
+        try:
+            mesh = frame_scene.get_mesh(pname)
+        except Exception:
+            continue
+        if len(mesh["positions"]) != len(base_pos):
+            continue
+        blended = [
+            [base_pos[i][k] + (tgt_pos[i][k] - base_pos[i][k]) * weight for k in range(3)]
+            for i in range(len(base_pos))
+        ]
+        fm = mesh.get("face_materials") or None
+        frame_scene.set_mesh(
+            pname,
+            blended,
+            mesh["faces"],
+            mesh["uvs"] or None,
+            mesh["vertex_colors"] or None,
+            mesh["vertex_ao"] or None,
+            mesh["edge_wear"] or None,
+            fm,
+        )
+
+    # 5. Apply part animation tracks deterministically on the clone.
     for track in motion.get("part_tracks", []):
         kind = track["type"]
+        t_cur, c_idx = _target_t(track.get("target"))
         s, e = track["start_t"], track["end_t"]
-        local = max(0.0, min(1.0, (t - s) / (e - s)))
+        local = max(0.0, min(1.0, (t_cur - s) / (e - s)))
         eased = ease(local, curve)
         ax = axis_index(track["axis"])
 
@@ -325,7 +663,8 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
                 delta[ax] = base_dist_off * scale * rem
                 frame_scene.translate(delta[0], delta[1], delta[2], part_name)
         elif kind == "spin":
-            angle = float(track["degrees"]) * eased
+            off_deg = (float(track["degrees"]) * c_idx) if loop_mode == "offset" else 0.0
+            angle = float(track["degrees"]) * eased + off_deg
             if abs(angle) <= 1e-12:
                 continue
             rot = [0.0, 0.0, 0.0]
@@ -334,8 +673,9 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
 
     # Float / hover sinusoidal tracks.
     for track in motion.get("float_tracks", []):
+        t_cur, _ = _target_t(track.get("target", "all"))
         s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
-        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        local = max(0.0, min(1.0, (t_cur - s) / max(e - s, 1e-9)))
         amp = float(track.get("amplitude", 0.15))
         cycles = float(track.get("cycles", 1.0))
         phase_rad = math.radians(float(track.get("phase_deg", 0.0)))
@@ -348,8 +688,9 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
 
     # Bipedal walk cycle tracks (root forward motion + limb swing about pivots + subtle bob).
     for track in motion.get("walk_tracks", []):
+        t_cur, c_idx = _target_t(track.get("target", "all"))
         s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
-        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        local = max(0.0, min(1.0, (t_cur - s) / max(e - s, 1e-9)))
         target = track.get("target", "all")
         dist = float(track.get("distance", 0.0))
         ax = axis_index(track.get("axis", "y"))
@@ -358,7 +699,6 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
         bob_amp = float(track.get("bob_amp", 0.03))
         phase = local * steps * math.pi
         swing = math.sin(phase) * swing_deg
-        # Axis perpendicular to forward walk direction (in XY plane) for limb pitch swing.
         perp_axis = (1.0, 0.0, 0.0) if ax == 1 else (0.0, -1.0, 0.0) if ax == 0 else (1.0, 0.0, 0.0)
 
         matched = frame_scene.names(target)
@@ -382,15 +722,17 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
                 _rotate_part_about_pivot(frame_scene, part_name, pivot, perp_axis, sgn * swing)
 
         root_delta = [0.0, 0.0, 0.0]
-        root_delta[ax] = dist * local
+        extra_dist = (dist * c_idx) if loop_mode == "offset" else 0.0
+        root_delta[ax] = dist * local + extra_dist
         root_delta[2] += abs(math.sin(phase)) * bob_amp
         if any(abs(v) > 1e-12 for v in root_delta):
             frame_scene.translate(root_delta[0], root_delta[1], root_delta[2], target)
 
     # Idle breathing tracks (chest/torso scale pulse).
     for track in motion.get("breathe_tracks", []):
+        t_cur, _ = _target_t(track.get("target", "all"))
         s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
-        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        local = max(0.0, min(1.0, (t_cur - s) / max(e - s, 1e-9)))
         amp = float(track.get("amplitude", 0.04))
         cycles = float(track.get("cycles", 1.0))
         pulse = math.sin(local * cycles * 2.0 * math.pi)
@@ -405,8 +747,9 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
 
     # Kinetic wave tile grid tracks.
     for track in motion.get("kinetic_wave_tracks", []):
+        t_cur, _ = _target_t(track.get("target", "all"))
         s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
-        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        local = max(0.0, min(1.0, (t_cur - s) / max(e - s, 1e-9)))
         amp = float(track.get("amplitude", 0.25))
         wavelength = max(float(track.get("wavelength", 2.0)), 1e-4)
         cycles = float(track.get("cycles", 1.0))
@@ -429,58 +772,271 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
             if abs(dz) > 1e-12:
                 frame_scene.translate(0.0, 0.0, dz, tile_name)
 
-    # Camera track evaluation (uses rest scene bounds to avoid jitter during assemble_parts).
+    # 6. Apply path_follow_tracks (position + tangent alignment + curvature banking roll).
+    axis_vecs = {
+        "x": [1.0, 0.0, 0.0], "-x": [-1.0, 0.0, 0.0],
+        "y": [0.0, 1.0, 0.0], "-y": [0.0, -1.0, 0.0],
+        "z": [0.0, 0.0, 1.0], "-z": [0.0, 0.0, -1.0],
+    }
+    for pf in motion.get("path_follow_tracks") or []:
+        tgt_name = pf.get("target")
+        pts = pf.get("points") or []
+        if not tgt_name or len(pts) < 2:
+            continue
+        t_cur, _ = _target_t(tgt_name)
+        f_cur = tl_start + (tl_end - tl_start) * t_cur
+        s_f = float(pf.get("start_frame", tl_start))
+        e_f = float(pf.get("end_frame", tl_end))
+        u_pf = max(0.0, min(1.0, (f_cur - s_f) / max(e_f - s_f, 1e-9)))
+        closed = bool(pf.get("closed", False))
+        p_now = eval_curve_path(pts, u_pf, closed=closed)
+        eps = 1e-3
+        u_prev = (u_pf - eps) % 1.0 if closed else max(0.0, u_pf - eps)
+        u_next = (u_pf + eps) % 1.0 if closed else min(1.0, u_pf + eps)
+        p_prev = eval_curve_path(pts, u_prev, closed=closed)
+        p_next = eval_curve_path(pts, u_next, closed=closed)
+        tang = _norm3([p_next[k] - p_prev[k] for k in range(3)], (0.0, 1.0, 0.0))
+        accel = [p_next[k] - 2.0 * p_now[k] + p_prev[k] for k in range(3)]
+        bank_k = float(pf.get("bank_strength", 0.0))
+        # Lateral turn cross(T, A).z drives bank roll around tangent.
+        turn_z = tang[0] * accel[1] - tang[1] * accel[0]
+        bank_rad = math.atan(bank_k * turn_z * 2500.0) if abs(bank_k) > 1e-9 else 0.0
+
+        lo, hi = frame_scene.bounds(tgt_name)
+        pivot = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+        matched = frame_scene.names(tgt_name)
+        if len(matched) == 1:
+            mp = frame_scene.get_part_meta(matched[0]).get("pivot")
+            if mp is not None:
+                pivot = list(mp)
+        align_tan = bool(pf.get("align_tangent", True))
+        fwd = axis_vecs.get(str(pf.get("forward_axis", "y")), [0.0, 1.0, 0.0])
+
+        if align_tan or abs(bank_rad) > 1e-9:
+            for pname in matched:
+                mesh = frame_scene.get_mesh(pname)
+                new_pos = []
+                for p in mesh["positions"]:
+                    rel = [p[k] - pivot[k] for k in range(3)]
+                    if align_tan:
+                        rel = _rot_between(rel, fwd, tang)
+                    if abs(bank_rad) > 1e-9:
+                        rel = _rotate_vec_rodrigues(rel, (tang[0], tang[1], tang[2]), bank_rad)
+                    new_pos.append([rel[k] + p_now[k] for k in range(3)])
+                fm = mesh.get("face_materials") or None
+                frame_scene.set_mesh(
+                    pname,
+                    new_pos,
+                    mesh["faces"],
+                    mesh["uvs"] or None,
+                    mesh["vertex_colors"] or None,
+                    mesh["vertex_ao"] or None,
+                    mesh["edge_wear"] or None,
+                    fm,
+                )
+        else:
+            frame_scene.translate(p_now[0] - pivot[0], p_now[1] - pivot[1], p_now[2] - pivot[2], tgt_name)
+
+    # 7. Apply keyframes (transform, material, light, camera).
+    kf_list = motion.get("keyframes") or []
+    cam_kf_overrides: dict = {}
+    light_kf_updates: list[tuple[str, str, object]] = []
+    if kf_list:
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        for kf in kf_list:
+            grouped.setdefault((str(kf["target"]), str(kf["property"])), []).append(kf)
+
+        part_xforms: dict[str, dict] = {}
+        for (tgt_name, prop), series in grouped.items():
+            t_cur, _ = _target_t(tgt_name)
+            f_cur = tl_start + (tl_end - tl_start) * t_cur
+            val = _eval_keyframe_series(series, f_cur)
+            if prop in ("position", "location", "rotation", "scale"):
+                part_xforms.setdefault(tgt_name, {})[prop] = val
+            elif prop.startswith("material."):
+                mfield = prop.split(".", 1)[1]
+                frame_scene.set_material_ext(tgt_name, json.dumps({mfield: val}))
+            elif prop.startswith("light."):
+                lfield = prop.split(".", 1)[1]
+                light_kf_updates.append((tgt_name, lfield, val))
+            elif prop.startswith("camera."):
+                cfield = prop.split(".", 1)[1]
+                cam_kf_overrides[cfield] = val
+
+        for tgt_name, xform in part_xforms.items():
+            matched = frame_scene.names(tgt_name)
+            lo, hi = frame_scene.bounds(tgt_name)
+            pivot = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+            if len(matched) == 1:
+                mp = frame_scene.get_part_meta(matched[0]).get("pivot")
+                if mp is not None:
+                    pivot = list(mp)
+            sc = xform.get("scale")
+            rot = xform.get("rotation")
+            pos_tgt = xform.get("position", xform.get("location"))
+            if sc is not None or rot is not None:
+                sx, sy, sz = (
+                    (float(sc[0]), float(sc[1]), float(sc[2]))
+                    if isinstance(sc, (list, tuple))
+                    else (float(sc), float(sc), float(sc))
+                ) if sc is not None else (1.0, 1.0, 1.0)
+                deg = [float(v) for v in rot] if rot is not None else [0.0, 0.0, 0.0]
+                for pname in matched:
+                    mesh = frame_scene.get_mesh(pname)
+                    new_pos = []
+                    for p in mesh["positions"]:
+                        rel = [(p[0] - pivot[0]) * sx, (p[1] - pivot[1]) * sy, (p[2] - pivot[2]) * sz]
+                        if rot is not None:
+                            rel = _rot_euler_xyz(rel, deg)
+                        new_pos.append([rel[k] + pivot[k] for k in range(3)])
+                    fm = mesh.get("face_materials") or None
+                    frame_scene.set_mesh(
+                        pname,
+                        new_pos,
+                        mesh["faces"],
+                        mesh["uvs"] or None,
+                        mesh["vertex_colors"] or None,
+                        mesh["vertex_ao"] or None,
+                        mesh["edge_wear"] or None,
+                        fm,
+                    )
+            if pos_tgt is not None:
+                dx = float(pos_tgt[0]) - pivot[0]
+                dy = float(pos_tgt[1]) - pivot[1]
+                dz = float(pos_tgt[2]) - pivot[2]
+                frame_scene.translate(dx, dy, dz, tgt_name)
+
+        if light_kf_updates:
+            sd = json.loads(frame_scene.to_json())
+            lights = sd.get("lookdev", {}).get("lights", [])
+            if lights:
+                for tgt_name, lfield, val in light_kf_updates:
+                    matched_l = [
+                        l for l in lights
+                        if l.get("name") == tgt_name or l.get("kind") == tgt_name or l.get("preset") == tgt_name
+                    ]
+                    if not matched_l and tgt_name in ("all", "light", "key", "sun", "0"):
+                        matched_l = [lights[0]]
+                    elif not matched_l and tgt_name.isdigit():
+                        idx = int(tgt_name)
+                        if 0 <= idx < len(lights):
+                            matched_l = [lights[idx]]
+                    for lobj in matched_l:
+                        lobj[lfield] = val
+                        if lfield == "position":
+                            lobj["position_is_relative"] = False
+                from ._nullmesh import Scene
+
+                frame_scene = Scene.from_json(json.dumps(sd))
+
+    # 8. Camera selection: camera_switches > camera_track > active_camera > default orbit.
+    cam_switches = motion.get("camera_switches") or []
+    cameras = motion.get("cameras") or {}
+    switched_rig = None
+    if cam_switches:
+        eligible = [m for m in cam_switches if float(m["frame"]) <= cur_frame]
+        if eligible:
+            latest = max(eligible, key=lambda m: float(m["frame"]))
+            switched_rig = cameras.get(latest.get("camera"))
+
     cam_track = motion.get("camera_track")
     if cam_track is None and motion.get("dolly_zoom") is not None:
         cam_track = {"type": "dolly_zoom", **motion["dolly_zoom"]}
-    if cam_track is None:
-        cam_track = {
-            "type": "orbit",
-            "radius": None,
-            "elevation_deg": float(elevation_deg),
-            "start_deg": 38.0,
-            "end_deg": 398.0,
-        }
 
-    u = ease(t, curve)
-    if cam_track["type"] == "orbit":
-        az_deg = cam_track["start_deg"] + (cam_track["end_deg"] - cam_track["start_deg"]) * u
+    if switched_rig is not None:
+        _apply_camera_rig(frame_scene, switched_rig, base_center)
+    elif cam_track is not None:
+        u = ease(t_global, curve)
+        if cam_track["type"] == "orbit":
+            az_deg = cam_track["start_deg"] + (cam_track["end_deg"] - cam_track["start_deg"]) * u
+            az = math.radians(az_deg)
+            el = math.radians(cam_track["elevation_deg"])
+            radius = (
+                float(cam_track["radius"])
+                if cam_track["radius"] is not None
+                else max(base_dist, base_radius * 2.8)
+            )
+            cx, cy, cz = base_center
+            eye = [
+                cx + radius * math.sin(az) * math.cos(el),
+                cy - radius * math.cos(az) * math.cos(el),
+                cz + radius * math.sin(el),
+            ]
+            frame_scene.frame_camera("3/4_hero", "all", eye, base_center, 0.68)
+        elif cam_track["type"] == "flythrough":
+            eye = catmull_rom(cam_track["points"], u)
+            tgt = cam_track["look_at"] if cam_track["look_at"] is not None else base_center
+            frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
+        elif cam_track["type"] == "dolly_zoom":
+            dz = motion.get("dolly_zoom") or cam_track
+            s, e = float(dz.get("start_t", 0.0)), float(dz.get("end_t", 1.0))
+            u_dz = ease(max(0.0, min(1.0, (t_global - s) / max(e - s, 1e-9))), curve)
+            f0 = float(dz.get("start_focal_mm", base_cam.get("focal_length_mm", 50.0)))
+            f1 = float(dz.get("end_focal_mm", 85.0))
+            focal = max(8.0, min(400.0, f0 + (f1 - f0) * u_dz))
+            tgt = dz.get("anchor_target") or base_target
+            d0 = float(dz.get("start_dist") or max(base_dist, base_radius * 2.8))
+            dist = max(base_radius * 1.05, d0 * (focal / max(f0, 1e-6)))
+            dir_vec = dz.get("direction") or _norm3([base_eye[k] - base_target[k] for k in range(3)])
+            eye = [tgt[k] + dir_vec[k] * dist for k in range(3)]
+            frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
+            frame_scene.set_focal_length(focal)
+    elif motion.get("active_camera") and motion["active_camera"] in cameras:
+        _apply_camera_rig(frame_scene, cameras[motion["active_camera"]], base_center)
+    else:
+        u = ease(t_global, curve)
+        az_deg = 38.0 + 360.0 * u
         az = math.radians(az_deg)
-        el = math.radians(cam_track["elevation_deg"])
-        radius = (
-            float(cam_track["radius"])
-            if cam_track["radius"] is not None
-            else max(base_dist, base_radius * 2.8)
-        )
+        el = math.radians(float(elevation_deg))
+        radius = max(base_dist, base_radius * 2.8)
         cx, cy, cz = base_center
-        # Azimuth 0 starts on -Y (front), matching `lookdev.rs` camera_view_direction("3/4_hero").
         eye = [
             cx + radius * math.sin(az) * math.cos(el),
             cy - radius * math.cos(az) * math.cos(el),
             cz + radius * math.sin(el),
         ]
         frame_scene.frame_camera("3/4_hero", "all", eye, base_center, 0.68)
-    elif cam_track["type"] == "flythrough":
-        eye = catmull_rom(cam_track["points"], u)
-        tgt = cam_track["look_at"] if cam_track["look_at"] is not None else base_center
-        frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
-    elif cam_track["type"] == "dolly_zoom":
-        dz = motion.get("dolly_zoom") or cam_track
-        s, e = float(dz.get("start_t", 0.0)), float(dz.get("end_t", 1.0))
-        u_dz = ease(max(0.0, min(1.0, (t - s) / max(e - s, 1e-9))), curve)
-        f0 = float(dz.get("start_focal_mm", base_cam.get("focal_length_mm", 50.0)))
-        f1 = float(dz.get("end_focal_mm", 85.0))
-        focal = max(8.0, min(400.0, f0 + (f1 - f0) * u_dz))
-        tgt = dz.get("anchor_target") or base_target
-        d0 = float(dz.get("start_dist") or max(base_dist, base_radius * 2.8))
-        # Maintain constant vertical subject framing: dist / focal_length_mm == const.
-        dist = max(base_radius * 1.05, d0 * (focal / max(f0, 1e-6)))
-        dir_vec = dz.get("direction") or _norm3([base_eye[k] - base_target[k] for k in range(3)])
-        eye = [tgt[k] + dir_vec[k] * dist for k in range(3)]
-        frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
-        frame_scene.set_focal_length(focal)
 
-    # Optional handheld camera shake (from motion["camera_shake"] or lookdev camera shake_amp).
+    # Apply camera keyframes over active rig/track.
+    if cam_kf_overrides:
+        cur_cam = json.loads(frame_scene.export_render_payload_json())["camera"]
+        cur_eye = list(cur_cam.get("position", cur_cam["eye"]))
+        cur_tgt = list(cur_cam["target"])
+        if "position" in cam_kf_overrides or "target" in cam_kf_overrides:
+            new_eye = [float(v) for v in cam_kf_overrides.get("position", cur_eye)]
+            new_tgt = [float(v) for v in cam_kf_overrides.get("target", cur_tgt)]
+            frame_scene.frame_camera("3/4_hero", "all", new_eye, new_tgt, 0.68)
+        if "focal_length_mm" in cam_kf_overrides:
+            frame_scene.set_focal_length(float(cam_kf_overrides["focal_length_mm"]))
+        ext_cam = {}
+        if "aperture_fstop" in cam_kf_overrides:
+            ext_cam["aperture_fstop"] = float(cam_kf_overrides["aperture_fstop"])
+        if "focus_distance" in cam_kf_overrides:
+            ext_cam["focus_distance"] = float(cam_kf_overrides["focus_distance"])
+            ext_cam["dof_enabled"] = True
+        if ext_cam:
+            frame_scene.set_camera_ext(json.dumps(ext_cam))
+
+    # Dynamic camera_track_target aiming onto live post-animation target bounds.
+    track_cfg = motion.get("camera_track_target")
+    if isinstance(track_cfg, dict) and track_cfg.get("target"):
+        sf = track_cfg.get("start_frame")
+        ef = track_cfg.get("end_frame")
+        in_range = (sf is None or cur_frame >= float(sf)) and (ef is None or cur_frame <= float(ef))
+        if in_range:
+            t_name = str(track_cfg["target"])
+            try:
+                tlo, thi = frame_scene.bounds(t_name)
+                live_center = [(tlo[k] + thi[k]) * 0.5 for k in range(3)]
+                cur_cam = json.loads(frame_scene.export_render_payload_json())["camera"]
+                cur_eye = list(cur_cam.get("position", cur_cam["eye"]))
+                offset = track_cfg.get("offset")
+                aim_eye = [live_center[k] + float(offset[k]) for k in range(3)] if offset is not None else cur_eye
+                frame_scene.frame_camera("3/4_hero", "all", aim_eye, live_center, 0.68)
+            except (ValueError, KeyError, TypeError, IndexError):
+                pass
+
+    # Optional handheld camera shake (accepts canonical amp/freq and legacy amplitude/frequency).
     shake = motion.get("camera_shake")
     if shake is None:
         ld_cam = json.loads(frame_scene.get_lookdev_json()).get("camera", {})
@@ -490,23 +1046,26 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
                 "freq": ld_cam.get("shake_freq", 1.0),
                 "seed": ld_cam.get("shake_seed", 0),
             }
-    if isinstance(shake, dict) and float(shake.get("amp", 0.0)) > 0.0:
-        amp = max(0.0, min(10.0, float(shake["amp"])))
-        freq = max(0.0, min(100.0, float(shake.get("freq", 1.0))))
-        seed = int(shake.get("seed", 0))
-        phases = [(seed * 1.6180339887 + k * 2.3999632297) % (2.0 * math.pi) for k in range(6)]
-        w = 2.0 * math.pi * max(freq, 0.1) * float(t)
-        off = [
-            amp * (0.65 * math.sin(w * 1.0 + phases[0]) + 0.35 * math.sin(w * 2.31 + phases[1])),
-            amp * (0.65 * math.cos(w * 1.17 + phases[2]) + 0.35 * math.sin(w * 2.07 + phases[3])),
-            amp * 0.55 * (0.65 * math.sin(w * 0.89 + phases[4]) + 0.35 * math.cos(w * 2.53 + phases[5])),
-        ]
-        rot = [
-            amp * 1.8 * math.sin(w * 1.33 + phases[1]),
-            amp * 1.8 * math.cos(w * 1.11 + phases[3]),
-            amp * 1.2 * math.sin(w * 0.97 + phases[5]),
-        ]
-        frame_scene.set_camera_ext(json.dumps({"shake_offset": off, "shake_rot_deg": rot}))
+    if isinstance(shake, dict):
+        raw_amp = shake.get("amp", shake.get("amplitude", 0.0))
+        if float(raw_amp) > 0.0:
+            amp = max(0.0, min(10.0, float(raw_amp)))
+            raw_freq = shake.get("freq", shake.get("frequency", 1.0))
+            freq = max(0.0, min(100.0, float(raw_freq)))
+            seed = int(shake.get("seed", 0))
+            phases = [(seed * 1.6180339887 + k * 2.3999632297) % (2.0 * math.pi) for k in range(6)]
+            w = 2.0 * math.pi * max(freq, 0.1) * float(t_global)
+            off = [
+                amp * (0.65 * math.sin(w * 1.0 + phases[0]) + 0.35 * math.sin(w * 2.31 + phases[1])),
+                amp * (0.65 * math.cos(w * 1.17 + phases[2]) + 0.35 * math.sin(w * 2.07 + phases[3])),
+                amp * 0.55 * (0.65 * math.sin(w * 0.89 + phases[4]) + 0.35 * math.cos(w * 2.53 + phases[5])),
+            ]
+            rot = [
+                amp * 1.8 * math.sin(w * 1.33 + phases[1]),
+                amp * 1.8 * math.cos(w * 1.11 + phases[3]),
+                amp * 1.2 * math.sin(w * 0.97 + phases[5]),
+            ]
+            frame_scene.set_camera_ext(json.dumps({"shake_offset": off, "shake_rot_deg": rot}))
 
     frame_state = copy.copy(state)
     frame_state.scene = frame_scene
@@ -573,6 +1132,13 @@ def render_turntable(
     ffmpeg = find_ffmpeg()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
 
+    motion = _ensure_motion(state)
+    mb = motion.get("motion_blur") if isinstance(motion.get("motion_blur"), dict) else None
+    mb_enabled = bool(mb and mb.get("enabled") and int(mb.get("samples", 1)) > 1 and float(mb.get("shutter_angle_deg", 0.0)) > 0.0)
+    mb_samples = int(mb["samples"]) if mb_enabled else 1
+    mb_span = (float(mb["shutter_angle_deg"]) / 360.0) / max(n_frames - 1, 1) if mb_enabled else 0.0
+    mb_pos = str(mb.get("position", "center")) if mb_enabled else "center"
+
     if suffix == ".mp4":
         fmt = "mp4"
         encoder = "libx264"
@@ -619,12 +1185,34 @@ def render_turntable(
         assert proc.stdin is not None
         for i in range(n_frames):
             t = i / max(1, n_frames - 1)
-            frame_state = evaluate_frame_scene(state, t, elevation_deg=el)
-            rgb, meta = _render_frame_rgb24(frame_state, w, h, mode, samples=samples)
-            if len(rgb) != expected_len:
-                raise NullMeshError(
-                    f"frame {i} byte length mismatch: expected {expected_len}, got {len(rgb)}"
-                )
+            if mb_enabled:
+                sub_frames: list[bytes] = []
+                meta: dict = {}
+                for si in range(mb_samples):
+                    frac = si / max(1, mb_samples - 1)
+                    if mb_pos == "start":
+                        off_t = frac * mb_span
+                    elif mb_pos == "end":
+                        off_t = (frac - 1.0) * mb_span
+                    else:
+                        off_t = (frac - 0.5) * mb_span
+                    t_sub = max(0.0, min(1.0, t + off_t))
+                    frame_state = evaluate_frame_scene(state, t_sub, elevation_deg=el)
+                    sub_rgb, sub_meta = _render_frame_rgb24(frame_state, w, h, mode, samples=samples)
+                    if len(sub_rgb) != expected_len:
+                        raise NullMeshError(
+                            f"frame {i} subframe {si} byte length mismatch: expected {expected_len}, got {len(sub_rgb)}"
+                        )
+                    sub_frames.append(sub_rgb)
+                    meta = sub_meta
+                rgb = _blend_rgb24(sub_frames)
+            else:
+                frame_state = evaluate_frame_scene(state, t, elevation_deg=el)
+                rgb, meta = _render_frame_rgb24(frame_state, w, h, mode, samples=samples)
+                if len(rgb) != expected_len:
+                    raise NullMeshError(
+                        f"frame {i} byte length mismatch: expected {expected_len}, got {len(rgb)}"
+                    )
             frames_blank += int(bool(meta.get("is_blank")))
             cov_sum += float(meta.get("alpha_coverage_pct", 0.0))
             try:
@@ -663,10 +1251,11 @@ def render_turntable(
         "width": w,
         "height": h,
         "frames": n_frames,
-        "fps": fps,
+        "fps": fps_val,
         "duration_s": round(n_frames / fps_val, 4),
         "ms": elapsed,
         "frames_blank": frames_blank,
         "mean_coverage_pct": round(cov_sum / max(1, n_frames), 3),
         "encoder": encoder,
+        "motion_blur_samples": mb_samples,
     }

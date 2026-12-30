@@ -24,8 +24,8 @@ struct SceneUniform {
     sun_params: vec4<f32>,
     caustics_params: vec4<f32>,
     caustics_extra: vec4<f32>,
-    backdrop_a: vec4<f32>,
-    backdrop_b: vec4<f32>,
+    backdrop_a: vec4<f32>,   // rgb, w=sky_strength
+    backdrop_b: vec4<f32>,   // rgb, w=aov_mode
 };
 
 @group(0) @binding(0)

@@ -148,7 +148,8 @@ def drop_physics(
     g = _req_float(gravity, "gravity", 0.01, 200.0)
     iters = _req_int(steps, "steps", 1, 500)
     tilt = _req_float(tilt_deg, "tilt_deg", 0.0, 45.0)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
 
     matched = ctx.scene.names(target)
     matched_set = set(matched)
@@ -287,11 +288,46 @@ def cloth_drape(
     if over is not None:
         over_lo, over_hi = ctx.scene.bounds(over)
 
-    step_drop = g * 0.008
+    def _sample_forces(pos_v: list[float]) -> list[float]:
+        fx, fy, fz = 0.0, 0.0, 0.0
+        for field in extra.get("force_fields", []):
+            kind = field.get("kind")
+            fp = field.get("position", [0.0, 0.0, 0.0])
+            rad = field.get("radius")
+            dx = pos_v[0] - float(fp[0])
+            dy = pos_v[1] - float(fp[1])
+            dz = pos_v[2] - float(fp[2])
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if rad is not None and dist > float(rad):
+                continue
+            falloff = 1.0 if rad is None or float(rad) <= 1e-6 else max(0.0, 1.0 - dist / float(rad))
+            strength = float(field.get("strength", 0.0))
+            if kind == "wind":
+                d = field.get("direction", [1.0, 0.0, 0.0])
+                fx += float(d[0]) * strength * falloff
+                fy += float(d[1]) * strength * falloff
+                fz += float(d[2]) * strength * falloff
+            elif kind == "gravity_well":
+                sgn = -1.0 if field.get("attract", True) else 1.0
+                if dist > 1e-4:
+                    inv = sgn * strength * falloff / max(dist, 0.25)
+                    fx += (dx / dist) * inv
+                    fy += (dy / dist) * inv
+                    fz += (dz / dist) * inv
+        return [fx, fy, fz]
+
+    has_forces = bool(extra.get("force_fields"))
+    step_dt = 0.008
+    step_drop = g * step_dt
     for _ in range(iters):
         for i in range(len(pos)):
             if i not in pinned:
                 pos[i][2] -= step_drop
+                if has_forces:
+                    acc = _sample_forces(pos[i])
+                    pos[i][0] += acc[0] * step_dt
+                    pos[i][1] += acc[1] * step_dt
+                    pos[i][2] += acc[2] * step_dt
 
         # PBD distance constraint projection.
         for (a, b), rest in edges:

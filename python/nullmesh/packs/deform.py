@@ -255,7 +255,14 @@ def displace_noise(ctx, target, amplitude=None, scale=2.0, octaves=3, seed=42, r
         params["amplitude"] = amp
     if refine_length is not None:
         params["refine_length"] = _pos_num(refine_length, "refine_length")
-    return json.loads(ctx.scene.deform_part(target, "displace_noise", json.dumps(params)))
+    res = json.loads(ctx.scene.deform_part(target, "displace_noise", json.dumps(params)))
+    for pn in ctx.scene.names(target):
+        meta = ctx.scene.get_part_meta(pn)
+        tags = list(meta.get("tags", []))
+        if "noise" not in tags:
+            tags.append("noise")
+            ctx.scene.set_part_meta(pn, tags=tags)
+    return res
 
 
 @command("modifier")
@@ -270,6 +277,13 @@ def fracture_voronoi(ctx, target, chunks=8, seed=42, gap=0.0, keep_original=Fals
     if not isinstance(keep_original, bool):
         raise ValueError(f"keep_original must be a bool, got {keep_original!r}")
     names = ctx.scene.fracture_voronoi(target, n, seed, g, keep_original)
+    for pn in names:
+        meta = ctx.scene.get_part_meta(pn)
+        tags = list(meta.get("tags", []))
+        for t in ("fracture", "procedural"):
+            if t not in tags:
+                tags.append(t)
+        ctx.scene.set_part_meta(pn, tags=tags)
     return {"type": "fracture_voronoi", "target": target, "chunks": len(names), "parts": names, "seed": seed, "gap": g}
 
 
@@ -444,6 +458,13 @@ def add_greebles(
         created.append(part_name)
 
     ctx.scene.add_group(part_scenes, base_name, labels, "greebles")
+    for pn in created:
+        meta = ctx.scene.get_part_meta(pn)
+        tags = list(meta.get("tags", []))
+        for t in ("greebles", "procedural"):
+            if t not in tags:
+                tags.append(t)
+        ctx.scene.set_part_meta(pn, tags=tags)
     return {"type": "add_greebles", "target": target, "name": base_name, "count": len(created), "parts": created}
 
 

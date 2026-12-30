@@ -112,17 +112,49 @@ def resolve_dims(res: int, explicit_w=None, explicit_h=None, even: bool = False)
     return int(width), int(height)
 
 
+def load_render_config(state) -> dict:
+    """Read `extra_json['render_config']` from `state.scene` without mutating it."""
+    scene = getattr(state, "scene", None)
+    if scene is None:
+        return {}
+    try:
+        raw = scene.get_extra_json()
+        data = json.loads(raw) if raw else {}
+    except (ValueError, AttributeError, TypeError):
+        return {}
+    rc = data.get("render_config") if isinstance(data, dict) else None
+    return rc if isinstance(rc, dict) else {}
+
+
+def _engine_to_mode(engine: str | None) -> str:
+    if not engine:
+        return "realtime"
+    key = str(engine).strip().lower()
+    if key == "snapshot":
+        return "snapshot"
+    if key == "pathtrace":
+        return "pathtrace"
+    return "realtime"
+
+
 class RealtimeBackend:
     """Tier 2: Headless Rust wgpu PBR renderer (res = vertical height at 16:9)."""
 
-    def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+    def render(self, state, mode: str, res: int | None, out_path: str, **opts) -> RenderMetadata:
         _prepare_png(out_path)
-        width, height = resolve_dims(
-            res,
-            opts.pop("width", None),
-            opts.pop("height", None),
-        )
+        rc = load_render_config(state)
+        explicit_w = opts.pop("width", None)
+        explicit_h = opts.pop("height", None)
         samples = opts.pop("samples", None)
+        if explicit_w is None and explicit_h is None and res is None:
+            explicit_w = rc.get("width")
+            explicit_h = rc.get("height")
+            eff_res = rc.get("res", 1080)
+        else:
+            eff_res = 1080 if res is None else res
+        if samples is None and "samples" in rc:
+            samples = rc["samples"]
+        width, height = resolve_dims(eff_res, explicit_w, explicit_h)
         filtered = {k: v for k, v in opts.items() if v is not None}
         raw = state.scene.render_realtime(out_path, width, height, json.dumps(filtered))
         info = json.loads(raw)
@@ -145,14 +177,34 @@ register_backend("snapshot", SnapshotBackend())
 register_backend("realtime", RealtimeBackend())
 
 
-def render(state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
-    backend = BACKENDS.get(mode)
-    if backend is None and mode == "pathtrace":
+def render(state, mode: str | None, res: int | None, out_path: str, **opts) -> RenderMetadata:
+    rc = load_render_config(state)
+    eff_mode = _engine_to_mode(rc.get("engine")) if mode is None else mode
+    if res is None:
+        if eff_mode == "snapshot":
+            eff_res = int(rc.get("res", 512))
+        else:
+            if opts.get("width") is None and opts.get("height") is None:
+                if rc.get("width") is not None:
+                    opts["width"] = rc["width"]
+                if rc.get("height") is not None:
+                    opts["height"] = rc["height"]
+                eff_res = rc.get("res", 1080)
+            else:
+                eff_res = 1080
+    else:
+        eff_res = res
+    if eff_mode == "pathtrace" and opts.get("samples") is None and "samples" in rc:
+        opts["samples"] = rc["samples"]
+    backend = BACKENDS.get(eff_mode)
+    if backend is None and eff_mode == "pathtrace":
         from .backends.pathtrace import PathtraceBackend
 
         backend = PathtraceBackend()
         register_backend("pathtrace", backend)
     if backend is None:
         avail = ", ".join(sorted(set(BACKENDS) | {"pathtrace"}))
-        raise NullMeshError(f"unknown render mode {mode!r}; available: {avail}")
-    return backend.render(state, mode, res, out_path, **opts)
+        raise NullMeshError(f"unknown render mode {eff_mode!r}; available: {avail}")
+    if eff_mode == "snapshot":
+        return backend.render(state, eff_mode, int(512 if eff_res is None else eff_res), out_path, **opts)
+    return backend.render(state, eff_mode, eff_res, out_path, **opts)

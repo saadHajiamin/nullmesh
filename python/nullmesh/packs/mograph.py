@@ -286,6 +286,21 @@ def _append_ring_mesh(positions: list, faces: list, center, major_r: float, mino
             faces.append([r0 + j, r1 + jn, r0 + jn])
 
 
+def _req_seed(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (-2147483648 <= val <= 2147483647):
+        raise ValueError(f"seed must be an integer between -2147483648 and 2147483647, got {val!r}")
+    return val
+
+
+def _resolve_name(scene: Scene, name, default_base: str) -> str:
+    if name is None:
+        return _unique_name(scene, default_base)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"name must be a non-empty string, got {name!r}")
+    _check_name_free(scene, name)
+    return name
+
+
 @command("shape")
 def add_text_3d(
     ctx,
@@ -299,7 +314,7 @@ def add_text_3d(
     bevel=0.015,
     color=(0.92, 0.94, 0.98),
     emission=0.0,
-    name="text_3d",
+    name=None,
 ):
     """Add extruded, beveled 3D typography from a built-in vector stroke font."""
     if not isinstance(text, str) or not text.strip():
@@ -314,7 +329,7 @@ def add_text_3d(
     ox, oy, oz = _req_vec3(pos, "pos")
     col = _req_rgb(color, "color")
     em = _req_float(emission, "emission", 0.0, 100.0)
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "text_3d")
 
     positions: list = []
     faces: list = []
@@ -322,12 +337,12 @@ def add_text_3d(
     if not positions:
         raise ValueError(f"text {text!r} produced no renderable glyphs")
     tmp = Scene()
-    tmp.add_mesh(name, positions, faces, tags=["mograph", "text_3d"])
+    tmp.add_mesh(actual_name, positions, faces, tags=["mograph", "text_3d"])
     mat_patch = {"preset": "ceramic_white", "base_color": col, "roughness": 0.28, "metallic": 0.15}
     if em > 0.0:
         mat_patch["emissive_color"] = col
         mat_patch["emissive_strength"] = em
-    tmp.set_material_ext(name, json.dumps(mat_patch))
+    tmp.set_material_ext(actual_name, json.dumps(mat_patch))
     ctx.scene.absorb(tmp)
 
 
@@ -340,7 +355,7 @@ def add_callout_label(
     offset=(0.6, 0.0, 0.8),
     text_height=0.16,
     color=(0.15, 0.88, 1.0),
-    name="callout",
+    name=None,
 ):
     """Add a floating HUD callout leader line, anchor dot, plaque, and 3D spec label."""
     if not isinstance(text, str) or not text.strip():
@@ -348,7 +363,7 @@ def add_callout_label(
     off = _req_vec3(offset, "offset")
     th = _req_float(text_height, "text_height", 0.02, strict_min=True)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "callout")
 
     if anchor is not None:
         anc = _req_vec3(anchor, "anchor")
@@ -410,7 +425,7 @@ def add_callout_label(
         )
         parts.append(lb_s)
         labels.append("label")
-    tmp.add_group(parts, name, labels, "callout")
+    tmp.add_group(parts, actual_name, labels, "callout")
     ctx.scene.absorb(tmp)
 
 
@@ -425,7 +440,7 @@ def add_dimension_line(
     tick=0.12,
     text_height=0.14,
     color=(0.98, 0.82, 0.18),
-    name="dimension",
+    name=None,
 ):
     """Add CAD-style dimension extension ticks, arrowheads, and numeric measurement label in scene units."""
     ax = axis_index(axis)
@@ -433,7 +448,7 @@ def add_dimension_line(
     tk = _req_float(tick, "tick", 0.01, strict_min=True)
     th = _req_float(text_height, "text_height", 0.02, strict_min=True)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "dimension")
 
     if start is not None and end is not None:
         p0 = _req_vec3(start, "start")
@@ -487,9 +502,9 @@ def add_dimension_line(
     _append_text_strokes(pos, faces, label_txt, mid_q, th, th * 0.14, th * 0.13, 0.2, plane="xz")
 
     tmp = Scene()
-    tmp.add_mesh(name, pos, faces, tags=["dimension", "mograph", "fx"])
+    tmp.add_mesh(actual_name, pos, faces, tags=["dimension", "mograph", "fx"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps({"preset": "ceramic_white", "base_color": col, "emissive_color": col, "emissive_strength": 3.0, "role": "fx"}),
     )
     ctx.scene.absorb(tmp)
@@ -505,7 +520,7 @@ def add_grid_floor(
     z=0.0,
     color=(0.24, 0.30, 0.38),
     major_color=(0.45, 0.62, 0.82),
-    name="grid_floor",
+    name=None,
 ):
     """Add a technical coordinate grid floor with minor lines, major ticks, and X/Y axis lines."""
     sz = _req_float(size, "size", 0.5, 500.0)
@@ -515,7 +530,7 @@ def add_grid_floor(
     z0 = _req_float(z, "z")
     col = _req_rgb(color, "color")
     mcol = _req_rgb(major_color, "major_color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "grid_floor")
 
     half = sz * 0.5
     n_half = min(60, int(round(half / st)))
@@ -556,7 +571,7 @@ def add_grid_floor(
         )
         parts.append(mj_s)
         labels.append("major")
-    tmp.add_group(parts, name, labels, "grid_floor")
+    tmp.add_group(parts, actual_name, labels, "grid_floor")
     ctx.scene.absorb(tmp)
 
 
@@ -598,7 +613,7 @@ def add_bar_chart_3d(
     labels=True,
     color=(0.22, 0.68, 0.96),
     pos=(0, 0, 0),
-    name="bar_chart",
+    name=None,
 ):
     """Build a data-driven 3D bar chart from a dict, list, or JSON string."""
     pairs = _parse_chart_data(data)
@@ -608,7 +623,7 @@ def add_bar_chart_3d(
     dp = _req_float(depth, "depth", 0.05, strict_min=True)
     col = _req_rgb(color, "color")
     ox, oy, oz = _req_vec3(pos, "pos")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "bar_chart")
 
     max_abs = max(max(abs(v) for _, v in pairs), 1e-6)
     n = len(pairs)
@@ -654,7 +669,7 @@ def add_bar_chart_3d(
         )
         parts.append(lb_s)
         part_labels.append("labels")
-    tmp.add_group(parts, name, part_labels, "bar_chart")
+    tmp.add_group(parts, actual_name, part_labels, "bar_chart")
     ctx.scene.absorb(tmp)
 
 
@@ -668,7 +683,7 @@ def add_radar_sweep(
     color=(0.1, 0.95, 0.55),
     sweep_deg=42.0,
     angle_deg=0.0,
-    name="radar",
+    name=None,
 ):
     """Add a glowing concentric scanner radar ring grid with an emissive sweep wedge."""
     rad = _req_float(radius, "radius", 0.2, strict_min=True)
@@ -678,7 +693,7 @@ def add_radar_sweep(
     col = _req_rgb(color, "color")
     sw = _req_float(sweep_deg, "sweep_deg", 2.0, 180.0)
     ang0 = _req_float(angle_deg, "angle_deg", -3600.0, 3600.0)
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "radar")
 
     ring_pos: list = []
     ring_faces: list = []
@@ -727,7 +742,7 @@ def add_radar_sweep(
         "sweep",
         json.dumps({"preset": "ceramic_white", "base_color": col, "emissive_color": col, "emissive_strength": 2.8, "opacity": 0.35, "additive": True, "role": "fx"}),
     )
-    tmp.add_group([rg_s, sw_s], name, ["rings", "sweep"], "radar")
+    tmp.add_group([rg_s, sw_s], actual_name, ["rings", "sweep"], "radar")
     ctx.scene.absorb(tmp)
 
 
@@ -746,6 +761,7 @@ def add_glitch_slice(
     moff = _req_float(max_offset, "max_offset", 0.0, 20.0)
     ax = axis_index(axis)
     sax = axis_index(shift_axis)
+    sd = _req_seed(seed)
     matched = ctx.scene.names(target)
     if len(matched) != 1:
         raise ValueError(f"add_glitch_slice expects a single part target, got {matched!r}")
@@ -753,7 +769,7 @@ def add_glitch_slice(
     lo, hi = ctx.scene.bounds(pname)
     span = max(hi[ax] - lo[ax], 1e-4)
     normal = [1.0 if i == ax else 0.0 for i in range(3)]
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
 
     created: list[str] = []
     current = pname
@@ -795,9 +811,14 @@ def add_kinetic_wave(
     cycles=1.0,
     direction=(1.0, 0.0),
     color=(0.18, 0.72, 0.92),
-    name="kinetic_wave",
+    name=None,
 ):
-    """Add a grid of tiles with a sinusoidal height ripple track registered in `ctx.motion`."""
+    """Add a grid of tiles with a sinusoidal height ripple track registered in `ctx.motion`.
+
+    Must be invoked at top level (not nested inside `group()`), because nested shape builders discard `ctx.motion`.
+    """
+    if not hasattr(ctx, "steps"):
+        raise ValueError("add_kinetic_wave() cannot be nested inside group() because motion tracks would be discarded")
     nx = _req_int(count_x, "count_x", 2, 24)
     ny = _req_int(count_y, "count_y", 2, 24)
     ts = _req_float(tile_size, "tile_size", 0.02, strict_min=True)
@@ -815,7 +836,7 @@ def add_kinetic_wave(
     dx_d /= dl
     dy_d /= dl
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "kinetic_wave")
 
     pitch = ts + gp
     ox0 = -0.5 * (nx - 1) * pitch
@@ -836,14 +857,14 @@ def add_kinetic_wave(
             ts_scene.set_material_ext(tlabel, json.dumps({"preset": "anodized_dark", "base_color": col, "roughness": 0.25, "metallic": 0.55}))
             tiles.append(ts_scene)
             tile_labels.append(tlabel)
-            tile_names.append(f"{name}.{tlabel}")
-    tmp.add_group(tiles, name, tile_labels, "kinetic_wave")
+            tile_names.append(f"{actual_name}.{tlabel}")
+    tmp.add_group(tiles, actual_name, tile_labels, "kinetic_wave")
     ctx.scene.absorb(tmp)
 
     if hasattr(ctx, "motion") and ctx.motion is not None:
         ctx.motion.setdefault("kinetic_wave_tracks", []).append(
             {
-                "target": name,
+                "target": actual_name,
                 "tiles": tile_names,
                 "amplitude": amp,
                 "wavelength": wl,
@@ -862,12 +883,12 @@ def add_bounding_box_hud(
     corner_frac=0.22,
     thickness=None,
     color=(0.15, 0.95, 1.0),
-    name="bbox_hud",
+    name=None,
 ):
     """Add 12 corner-bracket wireframe HUD struts framing the bounding box of `target`."""
     cf = _req_float(corner_frac, "corner_frac", 0.05, 0.48)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "bbox_hud")
     lo, hi = ctx.scene.bounds(target)
     pad = max((hi[k] - lo[k]) for k in range(3)) * 0.025
     x0, y0, z0 = lo[0] - pad, lo[1] - pad, lo[2] - pad
@@ -890,9 +911,9 @@ def add_bounding_box_hud(
                 _append_box_strut(pos, faces, c, (x, y, z + dz), hw)
 
     tmp = Scene()
-    tmp.add_mesh(name, pos, faces, tags=["bbox_hud", "mograph", "fx"])
+    tmp.add_mesh(actual_name, pos, faces, tags=["bbox_hud", "mograph", "fx"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps({"preset": "ceramic_white", "base_color": col, "emissive_color": col, "emissive_strength": 5.0, "additive": True, "role": "fx"}),
     )
     ctx.scene.absorb(tmp)
@@ -907,13 +928,13 @@ def add_orbit_rings(
     thickness=None,
     tilt_deg=22.0,
     color=(0.45, 0.78, 1.0),
-    name="orbit_rings",
+    name=None,
 ):
     """Add tilted concentric glowing planetary or UI orbit rings around `target` (or origin)."""
     n = _req_int(count, "count", 1, 12)
     tilt = _req_float(tilt_deg, "tilt_deg", -89.0, 89.0)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    actual_name = _resolve_name(ctx.scene, name, "orbit_rings")
 
     if target is not None:
         lo, hi = ctx.scene.bounds(target)
@@ -934,9 +955,9 @@ def add_orbit_rings(
         _append_ring_mesh(pos, faces, center, rr, minor_r, segs=48, sides=8, tilt_x_deg=tx, tilt_y_deg=ty)
 
     tmp = Scene()
-    tmp.add_mesh(name, pos, faces, tags=["orbit_rings", "mograph", "fx"])
+    tmp.add_mesh(actual_name, pos, faces, tags=["orbit_rings", "mograph", "fx"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps({"preset": "ceramic_white", "base_color": col, "emissive_color": col, "emissive_strength": 4.2, "additive": True, "role": "fx"}),
     )
     ctx.scene.absorb(tmp)

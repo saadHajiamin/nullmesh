@@ -55,6 +55,29 @@ def _scene_span(scene: Scene, ctx) -> tuple[list[float], float]:
     return [cx, cy, cz], radius
 
 
+def _req_seed(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (-2147483648 <= val <= 2147483647):
+        raise ValueError(f"seed must be an integer between -2147483648 and 2147483647, got {val!r}")
+    return val
+
+
+def _unique_name(scene: Scene, base: str) -> str:
+    existing = set(scene.names("all")) if len(scene) > 0 else set()
+    if base not in existing and not any(n.startswith(f"{base}.") for n in existing):
+        return base
+    idx = 2
+    while f"{base}_{idx}" in existing or any(n.startswith(f"{base}_{idx}.") for n in existing):
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _resolve_name(scene: Scene, name, default_base: str) -> str:
+    if name is None:
+        return _unique_name(scene, default_base)
+    _check_name_free(scene, name)
+    return name
+
+
 def _check_name_free(scene: Scene, name: str) -> None:
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"name must be a non-empty string, got {name!r}")
@@ -109,17 +132,18 @@ def add_god_rays(
     color=(1.0, 0.92, 0.72),
     opacity=0.18,
     seed=42,
-    name="god_rays",
+    name=None,
 ):
     """Add soft additive volumetric light shafts tagged as Fx (ignored by CAD assertions)."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 64):
         raise ValueError(f"count must be an integer between 1 and 64, got {count!r}")
+    sd = _req_seed(seed)
+    ang_d = _num(angle_deg, "angle_deg", lo=-360.0, hi=360.0)
     center, span = _scene_span(ctx.scene, ctx)
-    h = span * 1.9 if height is None else float(height)
-    r = span * 0.24 if radius is None else float(radius)
-    if h <= 0 or r <= 0:
-        raise ValueError("height and radius must be positive")
-    rng = random.Random(int(seed))
+    h = span * 1.9 if height is None else _num(height, "height", gt=0.0)
+    r = span * 0.24 if radius is None else _num(radius, "radius", gt=0.0)
+    actual_name = _resolve_name(ctx.scene, name, "god_rays")
+    rng = random.Random(sd)
     rays: list[Scene] = []
     for i in range(count):
         cone = Scene()
@@ -129,7 +153,7 @@ def add_god_rays(
         cone.add_cone(bot_r, ray_h, top_r, 20)
         az = math.tau * i / count + rng.uniform(-0.25, 0.25)
         spread = span * rng.uniform(0.18, 0.62) if count > 1 else 0.0
-        tilt = float(angle_deg) + rng.uniform(-4.0, 4.0)
+        tilt = ang_d + rng.uniform(-4.0, 4.0)
         cone.rotate(rng.uniform(-3.0, 3.0), tilt, rng.uniform(-15.0, 15.0), "all")
         cone.translate(
             center[0] + math.cos(az) * spread,
@@ -138,7 +162,7 @@ def add_god_rays(
             "all",
         )
         rays.append(cone)
-    _finalize_fx(ctx, rays, name, color, opacity, emissive_strength=0.30)
+    _finalize_fx(ctx, rays, actual_name, color, opacity, emissive_strength=0.30)
 
 
 @command("shape")
@@ -150,17 +174,17 @@ def add_dust_motes(
     color=(1.0, 0.96, 0.85),
     opacity=0.45,
     seed=42,
-    name="dust_motes",
+    name=None,
 ):
     """Add deterministic floating dust mote particles tagged as Fx."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 500):
         raise ValueError(f"count must be an integer between 1 and 500, got {count!r}")
+    sd = _req_seed(seed)
     center, span = _scene_span(ctx.scene, ctx)
-    r_vol = span * 1.15 if radius is None else float(radius)
-    p_size = max(r_vol * 0.010, ctx.mm(2)) if size is None else float(size)
-    if r_vol <= 0 or p_size <= 0:
-        raise ValueError("radius and size must be positive")
-    rng = random.Random(int(seed))
+    r_vol = span * 1.15 if radius is None else _num(radius, "radius", gt=0.0)
+    p_size = max(r_vol * 0.010, ctx.mm(2)) if size is None else _num(size, "size", gt=0.0)
+    actual_name = _resolve_name(ctx.scene, name, "dust_motes")
+    rng = random.Random(sd)
     motes: list[Scene] = []
     for _ in range(count):
         m = Scene()
@@ -177,7 +201,7 @@ def add_dust_motes(
             "all",
         )
         motes.append(m)
-    _finalize_fx(ctx, motes, name, color, opacity, emissive_strength=0.75)
+    _finalize_fx(ctx, motes, actual_name, color, opacity, emissive_strength=0.75)
 
 
 @command("shape")
@@ -192,25 +216,26 @@ def add_rain_particles(
     color=(0.75, 0.85, 1.0),
     opacity=0.45,
     seed=42,
-    name="rain",
+    name=None,
 ):
     """Add slanted rain streak particles tagged as Fx."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 500):
         raise ValueError(f"count must be an integer between 1 and 500, got {count!r}")
+    sd = _req_seed(seed)
+    slant = _num(slant_deg, "slant_deg", lo=-89.0, hi=89.0)
     center, span = _scene_span(ctx.scene, ctx)
-    r_vol = span * 1.25 if radius is None else float(radius)
-    h_vol = span * 1.9 if height is None else float(height)
-    streak_len = max(h_vol * 0.08, ctx.mm(25)) if length is None else float(length)
-    streak_r = max(streak_len * 0.025, ctx.mm(1)) if thickness is None else float(thickness)
-    if r_vol <= 0 or h_vol <= 0 or streak_len <= 0 or streak_r <= 0:
-        raise ValueError("radius, height, length and thickness must be positive")
-    rng = random.Random(int(seed))
+    r_vol = span * 1.25 if radius is None else _num(radius, "radius", gt=0.0)
+    h_vol = span * 1.9 if height is None else _num(height, "height", gt=0.0)
+    streak_len = max(h_vol * 0.08, ctx.mm(25)) if length is None else _num(length, "length", gt=0.0)
+    streak_r = max(streak_len * 0.025, ctx.mm(1)) if thickness is None else _num(thickness, "thickness", gt=0.0)
+    actual_name = _resolve_name(ctx.scene, name, "rain")
+    rng = random.Random(sd)
     drops: list[Scene] = []
     for _ in range(count):
         drop = Scene()
         dl = streak_len * rng.uniform(0.7, 1.35)
         drop.add_cylinder(streak_r, dl, 6)
-        drop.rotate(0.0, float(slant_deg), 0.0, "all")
+        drop.rotate(0.0, slant, 0.0, "all")
         ang = rng.uniform(0.0, math.tau)
         dist = r_vol * math.sqrt(rng.random())
         drop.translate(
@@ -220,7 +245,7 @@ def add_rain_particles(
             "all",
         )
         drops.append(drop)
-    _finalize_fx(ctx, drops, name, color, opacity, emissive_strength=0.55)
+    _finalize_fx(ctx, drops, actual_name, color, opacity, emissive_strength=0.55)
 
 
 @command("shape")
@@ -231,7 +256,7 @@ def add_laser_beam(
     radius=None,
     color=(1.0, 0.15, 0.1),
     strength=12.0,
-    name="laser_beam",
+    name=None,
 ):
     """Add an emissive additive laser beam connecting `start` and `end`, tagged as Fx."""
     p0 = _vec3(start, "start")
@@ -240,16 +265,14 @@ def add_laser_beam(
     length = math.sqrt(dx * dx + dy * dy + dz * dz)
     if length <= 1e-9:
         raise ValueError("laser start and end must be distinct points")
-    rad = max(length * 0.008, ctx.mm(2)) if radius is None else float(radius)
-    if rad <= 0:
-        raise ValueError(f"radius must be positive, got {radius!r}")
-    if float(strength) < 0:
-        raise ValueError(f"strength cannot be negative, got {strength!r}")
+    rad = max(length * 0.008, ctx.mm(2)) if radius is None else _num(radius, "radius", gt=0.0)
+    em_s = _num(strength, "strength", lo=0.0, hi=1000.0)
+    actual_name = _resolve_name(ctx.scene, name, "laser_beam")
     beam = Scene()
     beam.add_cylinder(rad, length, 16)
     _orient_cylinder_along(beam, dx, dy, dz)
     beam.translate((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5, (p0[2] + p1[2]) * 0.5, "all")
-    _finalize_fx(ctx, [beam], name, color, opacity=0.95, emissive_strength=float(strength))
+    _finalize_fx(ctx, [beam], actual_name, color, opacity=0.95, emissive_strength=em_s)
 
 
 def _sample_surface_points(scene: Scene, target: str, count: int, offset: float, rng: random.Random) -> list[list[float]]:
@@ -312,7 +335,7 @@ def add_particle_shell(
     color=(0.4, 0.85, 1.0),
     opacity=0.55,
     seed=42,
-    name="particle_shell",
+    name=None,
     mode="sphere",
 ):
     """Add a spherical shell or surface point cloud (`mode="surface"`) of glowing FX particles."""
@@ -320,6 +343,7 @@ def add_particle_shell(
         raise ValueError(f"count must be an integer between 1 and 500, got {count!r}")
     if not isinstance(mode, str) or mode.strip().lower() not in ("sphere", "surface"):
         raise ValueError(f"unknown mode {mode!r}; available: sphere, surface")
+    sd = _req_seed(seed)
     shell_mode = mode.strip().lower()
     if len(ctx.scene) == 0:
         center, base_r = [0.0, 0.0, 0.0], ctx.mm(1000)
@@ -335,7 +359,8 @@ def add_particle_shell(
     p_size = max(max(shell_r, base_r) * 0.025, ctx.mm(3)) if size is None else _num(size, "size", gt=0.0)
     if p_size <= 0 or (shell_mode == "sphere" and shell_r <= 0):
         raise ValueError("offset and size must yield positive shell radius and particle size")
-    rng = random.Random(int(seed))
+    actual_name = _resolve_name(ctx.scene, name, "particle_shell")
+    rng = random.Random(sd)
     particles: list[Scene] = []
     if shell_mode == "surface":
         if len(ctx.scene) == 0:
@@ -362,7 +387,7 @@ def add_particle_shell(
                 "all",
             )
             particles.append(p)
-    _finalize_fx(ctx, particles, name, color, opacity, emissive_strength=1.45)
+    _finalize_fx(ctx, particles, actual_name, color, opacity, emissive_strength=1.45)
 
 
 @command("shape")
@@ -375,15 +400,17 @@ def add_clouds(
     color=(0.94, 0.96, 1.0),
     opacity=0.38,
     seed=42,
-    name="clouds",
+    name=None,
 ):
     """Add a layered billowing cloud deck tagged as Fx (non-additive translucent shading)."""
     cnt = _int(count, "count", 1, 200)
+    sd = _req_seed(seed)
     center, span = _scene_span(ctx.scene, ctx)
     alt = center[2] + span * 2.2 if altitude is None else _num(altitude, "altitude")
     spr = span * 3.0 if spread is None else _num(spread, "spread", gt=0.0)
     puff_r = max(span * 0.48, ctx.mm(100)) if radius is None else _num(radius, "radius", gt=0.0)
-    rng = random.Random(int(seed))
+    actual_name = _resolve_name(ctx.scene, name, "clouds")
+    rng = random.Random(sd)
     puffs: list[Scene] = []
     # Distribute puffs in soft horizontal bank clusters with flattened undersides.
     bank_count = max(1, min(6, cnt // 3))
@@ -408,7 +435,7 @@ def add_clouds(
             "all",
         )
         puffs.append(p)
-    _finalize_fx(ctx, puffs, name, color, opacity, emissive_strength=0.18, additive=False, roughness=0.95)
+    _finalize_fx(ctx, puffs, actual_name, color, opacity, emissive_strength=0.18, additive=False, roughness=0.95)
 
 
 @command("shape")
@@ -423,7 +450,7 @@ def add_smoke_plume(
     color=(0.55, 0.58, 0.62),
     opacity=0.34,
     seed=42,
-    name="smoke_plume",
+    name=None,
 ):
     """Add a rising, expanding, drifting volumetric-look smoke plume tagged as Fx."""
     orig = _vec3(origin, "origin")
@@ -432,7 +459,9 @@ def add_smoke_plume(
     r0 = _num(start_radius, "start_radius", gt=0.0)
     r1 = _num(end_radius, "end_radius", gt=0.0)
     dr = _vec2(drift, "drift")
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "smoke_plume")
+    rng = random.Random(sd)
     shapes: list[Scene] = []
     for i in range(cnt):
         t = i / max(cnt - 1, 1)
@@ -441,7 +470,7 @@ def add_smoke_plume(
         p = Scene()
         p.add_sphere(rad, 9)
         p.scale(rng.uniform(0.9, 1.25), rng.uniform(0.9, 1.25), rng.uniform(0.75, 1.15), "all")
-        swirl = rad * 0.32 * math.sin(t * math.tau * 1.5 + seed * 0.17)
+        swirl = rad * 0.32 * math.sin(t * math.tau * 1.5 + sd * 0.17)
         jitter = rad * 0.25
         p.translate(
             orig[0] + dr[0] * (t ** 1.35) + swirl + rng.uniform(-jitter, jitter),
@@ -450,7 +479,7 @@ def add_smoke_plume(
             "all",
         )
         shapes.append(p)
-    _finalize_fx(ctx, shapes, name, color, opacity, emissive_strength=0.05, additive=False, roughness=0.96)
+    _finalize_fx(ctx, shapes, actual_name, color, opacity, emissive_strength=0.05, additive=False, roughness=0.96)
 
 
 @command("shape")
@@ -464,7 +493,7 @@ def add_fire(
     color=(1.0, 0.42, 0.08),
     opacity=0.65,
     seed=42,
-    name="fire",
+    name=None,
 ):
     """Add multi-layered emissive flames (hot inner core + outer flame tongues), tagged as Fx."""
     orig = _vec3(origin, "origin")
@@ -474,8 +503,9 @@ def add_fire(
     em = _num(intensity, "intensity", lo=0.0, hi=1000.0)
     op = _num(opacity, "opacity", gt=0.0, hi=1.0)
     base_col = _vec3(color, "color")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "fire")
+    rng = random.Random(sd)
 
     core_col = [1.0, min(1.0, base_col[1] * 1.85 + 0.25), min(1.0, base_col[2] * 3.0 + 0.25)]
     outer_col = [min(1.0, base_col[0]), max(0.0, base_col[1] * 0.55), max(0.0, base_col[2] * 0.3)]
@@ -517,8 +547,8 @@ def add_fire(
         tongues.append(cone)
         tiers.append((col_i, em_i, op_i))
 
-    tmp.add_group(tongues, name, None, "fx")
-    part_names = tmp.names(name)
+    tmp.add_group(tongues, actual_name, None, "fx")
+    part_names = tmp.names(actual_name)
     for pname, (col_i, em_i, op_i) in zip(part_names, tiers):
         tmp.apply_material(pname, "plastic", col_i, 0.25, 0.0, None, None, op_i)
         if em_i > 0.0:
@@ -542,7 +572,7 @@ def add_sparks(
     strength=9.0,
     opacity=0.85,
     seed=42,
-    name="sparks",
+    name=None,
 ):
     """Add a directional velocity-streaked glowing spark burst tagged as Fx."""
     orig = _vec3(origin, "origin")
@@ -557,6 +587,8 @@ def add_sparks(
     streak_l = max(spd * 0.16, ctx.mm(12)) if length is None else _num(length, "length", gt=0.0)
     streak_r = max(streak_l * 0.055, ctx.mm(1.5)) if thickness is None else _num(thickness, "thickness", gt=0.0)
     em = _num(strength, "strength", lo=0.0, hi=1000.0)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "sparks")
 
     # Orthonormal basis around burst axis.
     ref = [0.0, 0.0, 1.0] if abs(axis[2]) < 0.9 else [1.0, 0.0, 0.0]
@@ -573,7 +605,7 @@ def add_sparks(
         axis[0] * u[1] - axis[1] * u[0],
     ]
 
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
     sparks: list[Scene] = []
     for _ in range(cnt):
         ang = rng.uniform(0.0, spr_rad)
@@ -596,5 +628,5 @@ def add_sparks(
         _orient_cylinder_along(s, tan[0], tan[1], tan[2])
         s.translate(px, py, pz, "all")
         sparks.append(s)
-    _finalize_fx(ctx, sparks, name, color, opacity, emissive_strength=em, additive=True, roughness=0.2)
+    _finalize_fx(ctx, sparks, actual_name, color, opacity, emissive_strength=em, additive=True, roughness=0.2)
 

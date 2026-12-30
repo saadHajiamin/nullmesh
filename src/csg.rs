@@ -938,23 +938,328 @@ pub fn slice_part_plane(
     name_pos: String,
     name_neg: String,
 ) -> Result<Vec<Part>, String> {
+    bisect_mesh(part, normal, offset, true, false, false, name_pos, name_neg)
+}
+
+fn poly_signed_area(ring: &[[f64; 2]]) -> f64 {
+    let mut s = 0.0;
+    let n = ring.len();
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        s += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * s
+}
+
+/// Extrudes 2D polygon outlines with slices, twist, and top scale (centered on z = 0).
+pub fn extrude_profile(
+    name: String,
+    outlines: &[Vec<[f64; 2]>],
+    height: f64,
+    slices: i32,
+    twist_deg: f64,
+    scale_top: (f64, f64),
+) -> Result<Part, String> {
+    if outlines.is_empty() || outlines.iter().all(|o| o.len() < 3) {
+        return Err("extrude_profile requires at least one closed outline with >= 3 points".to_string());
+    }
+    if !(height.is_finite() && height > 0.0) {
+        return Err(format!("extrude height must be positive finite, got {height:?}"));
+    }
+    if !(1..=512).contains(&slices) {
+        return Err(format!("extrude slices must be 1..=512, got {slices}"));
+    }
+    if !twist_deg.is_finite() {
+        return Err(format!("extrude twist_deg must be finite, got {twist_deg:?}"));
+    }
+    if !(scale_top.0.is_finite() && scale_top.0 >= 0.0 && scale_top.1.is_finite() && scale_top.1 >= 0.0) {
+        return Err(format!("extrude scale_top must be finite non-negative, got {scale_top:?}"));
+    }
+    for &[x, y] in outlines.iter().flatten() {
+        if !(x.is_finite() && y.is_finite()) {
+            return Err("extrude outline contains non-finite coordinates".to_string());
+        }
+    }
+    let mut normalized: Vec<Vec<[f64; 2]>> = outlines.to_vec();
+    let total_area: f64 = normalized.iter().map(|r| poly_signed_area(r)).sum();
+    if total_area < 0.0 {
+        for r in &mut normalized {
+            r.reverse();
+        }
+    }
+    let cs = CrossSection::from_polygons(&normalized);
+    if cs.is_empty() {
+        return Err("extrude_profile produced an empty 2D cross-section".to_string());
+    }
+    let solid = Manifold::extrude_with_options(&cs, height, slices, twist_deg, scale_top.0, scale_top.1);
+    from_manifold(&solid.translate(0.0, 0.0, -height * 0.5), name)
+}
+
+/// Revolves a 2D `(radius, z)` profile around the NullMesh `+Z` axis.
+/// Despite `manifold3d`'s docstring mentioning Y, `Manifold::revolve` revolves around `+Z` directly.
+pub fn revolve_profile(
+    name: String,
+    profile: &[[f64; 2]],
+    angle_deg: f64,
+    segments: u32,
+) -> Result<Part, String> {
+    if profile.len() < 3 {
+        return Err(format!("revolve_profile needs >= 3 points, got {}", profile.len()));
+    }
+    if !(angle_deg.is_finite() && angle_deg.abs() > 1e-6 && angle_deg.abs() <= 360.0) {
+        return Err(format!("revolve angle_deg must be non-zero in -360..=360, got {angle_deg:?}"));
+    }
+    if !(3..=512).contains(&segments) {
+        return Err(format!("revolve segments must be 3..=512, got {segments}"));
+    }
+    if profile.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Err("revolve profile contains non-finite coordinates".to_string());
+    }
+    if !profile.iter().any(|p| p[0] > 0.0) {
+        return Err("revolve profile must have at least one point with radius (x) > 0".to_string());
+    }
+    let mut ring = profile.to_vec();
+    if poly_signed_area(&ring) < 0.0 {
+        ring.reverse();
+    }
+    let cs = CrossSection::from_simple_polygon(&ring);
+    if cs.is_empty() {
+        return Err("revolve_profile cross-section is empty".to_string());
+    }
+    let solid = Manifold::revolve(&cs, segments as i32, angle_deg);
+    from_manifold(&solid, name)
+}
+
+/// Offsets 2D polygon contours using `manifold3d::CrossSection::offset`.
+pub fn offset_profile(
+    outlines: &[Vec<[f64; 2]>],
+    delta: f64,
+    join_type: &str,
+    miter_limit: f64,
+    segments: u32,
+) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    use manifold3d::JoinType;
+
+    if outlines.is_empty() || outlines.iter().all(|o| o.len() < 3) {
+        return Err("offset_profile requires at least one closed outline with >= 3 points".to_string());
+    }
+    if !delta.is_finite() {
+        return Err(format!("offset delta must be finite, got {delta:?}"));
+    }
+    if !(miter_limit.is_finite() && miter_limit > 0.0) {
+        return Err(format!("miter_limit must be positive finite, got {miter_limit:?}"));
+    }
+    if !(1..=256).contains(&segments) {
+        return Err(format!("offset segments must be 1..=256, got {segments}"));
+    }
+    let jt = match join_type.to_ascii_lowercase().as_str() {
+        "round" => JoinType::Round,
+        "square" => JoinType::Square,
+        "miter" => JoinType::Miter,
+        "bevel" => JoinType::Bevel,
+        other => {
+            return Err(format!(
+                "unknown join_type '{other}'; available: round, square, miter, bevel"
+            ));
+        }
+    };
+    let mut normalized: Vec<Vec<[f64; 2]>> = outlines.to_vec();
+    let total_area: f64 = normalized.iter().map(|r| poly_signed_area(r)).sum();
+    if total_area < 0.0 {
+        for r in &mut normalized {
+            r.reverse();
+        }
+    }
+    let cs = CrossSection::from_polygons(&normalized);
+    if cs.is_empty() {
+        return Err("offset_profile input contour is empty".to_string());
+    }
+    let out = cs.offset(delta, jt, miter_limit, segments as i32);
+    let polys = out.to_polygons();
+    if polys.is_empty() {
+        return Err(format!("offset_profile(delta={delta}) collapsed contour to empty"));
+    }
+    Ok(polys)
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    pos: DVec3,
+    uv: [f32; 2],
+    vc: [f32; 3],
+    ao: f32,
+    wear: f32,
+}
+
+fn lerp_clip_vert(a: ClipVert, b: ClipVert, t: f64) -> ClipVert {
+    let tf = t as f32;
+    ClipVert {
+        pos: a.pos.lerp(b.pos, t),
+        uv: [a.uv[0] + (b.uv[0] - a.uv[0]) * tf, a.uv[1] + (b.uv[1] - a.uv[1]) * tf],
+        vc: [
+            a.vc[0] + (b.vc[0] - a.vc[0]) * tf,
+            a.vc[1] + (b.vc[1] - a.vc[1]) * tf,
+            a.vc[2] + (b.vc[2] - a.vc[2]) * tf,
+        ],
+        ao: a.ao + (b.ao - a.ao) * tf,
+        wear: a.wear + (b.wear - a.wear) * tf,
+    }
+}
+
+fn clip_part_open_halfspace(part: &Part, normal: DVec3, offset: f64, keep_positive: bool, name: String) -> Option<Part> {
+    let m = &part.mesh;
+    let has_uv = m.uvs.len() == part.vert_count() && !m.uvs.is_empty();
+    let has_vc = m.vertex_colors.len() == part.vert_count() && !m.vertex_colors.is_empty();
+    let has_ao = m.vertex_ao.len() == part.vert_count() && !m.vertex_ao.is_empty();
+    let has_wear = m.edge_wear.len() == part.vert_count() && !m.edge_wear.is_empty();
+    let has_fm = m.face_materials.len() == part.face_count() && !m.face_materials.is_empty();
+    let sign = if keep_positive { 1.0 } else { -1.0 };
+
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut uvs = Vec::new();
+    let mut vcols = Vec::new();
+    let mut vao = Vec::new();
+    let mut vwear = Vec::new();
+    let mut fm = Vec::new();
+    let mut vert_map: HashMap<[i64; 3], u32> = HashMap::new();
+
+    let mut push_vert = |cv: ClipVert| -> u32 {
+        let key = [
+            (cv.pos.x * 1e7).round() as i64,
+            (cv.pos.y * 1e7).round() as i64,
+            (cv.pos.z * 1e7).round() as i64,
+        ];
+        if !has_uv && !has_vc && !has_ao && !has_wear {
+            if let Some(&id) = vert_map.get(&key) {
+                return id;
+            }
+        }
+        let id = positions.len() as u32;
+        positions.push(cv.pos);
+        if has_uv { uvs.push(cv.uv); }
+        if has_vc { vcols.push(cv.vc); }
+        if has_ao { vao.push(cv.ao); }
+        if has_wear { vwear.push(cv.wear); }
+        if !has_uv && !has_vc && !has_ao && !has_wear {
+            vert_map.insert(key, id);
+        }
+        id
+    };
+
+    for (fi, f) in m.faces.iter().enumerate() {
+        let input: [ClipVert; 3] = [0, 1, 2].map(|k| {
+            let vi = f[k] as usize;
+            ClipVert {
+                pos: part.pos(f[k]),
+                uv: if has_uv { m.uvs[vi] } else { [0.0, 0.0] },
+                vc: if has_vc { m.vertex_colors[vi] } else { [0.0; 3] },
+                ao: if has_ao { m.vertex_ao[vi] } else { 1.0 },
+                wear: if has_wear { m.edge_wear[vi] } else { 0.0 },
+            }
+        });
+        let mut poly: Vec<ClipVert> = Vec::with_capacity(4);
+        for e in 0..3 {
+            let a = input[e];
+            let b = input[(e + 1) % 3];
+            let da = (normal.dot(a.pos) - offset) * sign;
+            let db = (normal.dot(b.pos) - offset) * sign;
+            let in_a = da >= -1e-9;
+            let in_b = db >= -1e-9;
+            if in_a {
+                poly.push(a);
+            }
+            if in_a != in_b {
+                let denom = da - db;
+                if denom.abs() > 1e-15 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    poly.push(lerp_clip_vert(a, b, t));
+                }
+            }
+        }
+        if poly.len() >= 3 {
+            let slot = if has_fm { m.face_materials[fi] } else { 0 };
+            for k in 1..(poly.len() - 1) {
+                let a = push_vert(poly[0]);
+                let b = push_vert(poly[k]);
+                let c = push_vert(poly[k + 1]);
+                if a != b && b != c && c != a {
+                    faces.push([a, b, c]);
+                    if has_fm { fm.push(slot); }
+                }
+            }
+        }
+    }
+
+    if faces.is_empty() {
+        return None;
+    }
+    let mut out = Part::from_mesh_data(
+        name,
+        crate::mesh::MeshData {
+            positions,
+            faces,
+            uvs,
+            vertex_colors: vcols,
+            vertex_ao: vao,
+            edge_wear: vwear,
+            face_materials: fm,
+        },
+        part.material.clone(),
+    )
+    .with_meta_from(part);
+    out.material_slots = part.material_slots.clone();
+    Some(out)
+}
+
+/// Slices a part along plane `normal · x = offset` with optional Manifold capping (`cap=true`)
+/// or open triangle-plane clipping (`cap=false`), plus `clear_inner` / `clear_outer`.
+#[allow(clippy::too_many_arguments)]
+pub fn bisect_mesh(
+    part: &Part,
+    normal: DVec3,
+    offset: f64,
+    cap: bool,
+    clear_inner: bool,
+    clear_outer: bool,
+    name_pos: String,
+    name_neg: String,
+) -> Result<Vec<Part>, String> {
     let Some(n) = normal.try_normalize() else {
-        return Err("slice normal cannot be zero".to_string());
+        return Err("bisect normal cannot be zero".to_string());
     };
     if !offset.is_finite() {
-        return Err(format!("slice offset must be finite, got {offset:?}"));
+        return Err(format!("bisect offset must be finite, got {offset:?}"));
     }
-    let solid = to_manifold(part)?;
-    let (pos, neg) = solid.split_by_plane(n.to_array(), offset);
+    if clear_inner && clear_outer {
+        return Err("cannot set both clear_inner=true and clear_outer=true".to_string());
+    }
     let mut out = Vec::new();
-    if !pos.is_empty() && pos.volume() > solid.volume() * NEGLIGIBLE {
-        out.push(from_manifold(&pos, name_pos)?.with_meta_from(part));
-    }
-    if !neg.is_empty() && neg.volume() > solid.volume() * NEGLIGIBLE {
-        out.push(from_manifold(&neg, name_neg)?.with_meta_from(part));
+    if cap {
+        let solid = to_manifold(part)?;
+        let total_vol = solid.volume();
+        let (pos, neg) = solid.split_by_plane(n.to_array(), offset);
+        if !clear_outer && !pos.is_empty() && pos.volume() > total_vol * NEGLIGIBLE {
+            out.push(from_manifold(&pos, name_pos)?.with_meta_from(part));
+        }
+        if !clear_inner && !neg.is_empty() && neg.volume() > total_vol * NEGLIGIBLE {
+            out.push(from_manifold(&neg, name_neg)?.with_meta_from(part));
+        }
+    } else {
+        if !clear_outer {
+            if let Some(p) = clip_part_open_halfspace(part, n, offset, true, name_pos) {
+                out.push(p);
+            }
+        }
+        if !clear_inner {
+            if let Some(p) = clip_part_open_halfspace(part, n, offset, false, name_neg) {
+                out.push(p);
+            }
+        }
     }
     if out.is_empty() {
-        return Err(format!("slice_part_plane produced no non-empty geometry for '{}'", part.name));
+        return Err(format!("bisect_mesh produced no non-empty geometry for '{}'", part.name));
     }
     Ok(out)
 }
@@ -1063,5 +1368,39 @@ mod tests {
         let (dec, _) = decimate_mesh(&b, 0.8, None).unwrap();
         assert!(is_watertight(&dec));
         assert!((mass(&dec).0 - 8.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extrude_revolve_offset_and_bisect_profile_ops() {
+        let sq = vec![vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]];
+        let ext = extrude_profile("tw".into(), &sq, 3.0, 8, 90.0, (0.5, 0.5)).unwrap();
+        assert!(is_watertight(&ext));
+        let (elo, ehi) = ext.bounds();
+        assert!((ehi.z - elo.z - 3.0).abs() < 1e-4);
+
+        let prof = vec![[1.0, -0.5], [2.0, -0.5], [2.0, 0.5], [1.0, 0.5]];
+        let ring = revolve_profile("ring".into(), &prof, 360.0, 32).unwrap();
+        assert!(is_watertight(&ring));
+        let expected_vol = std::f64::consts::PI * (4.0 - 1.0) * 1.0;
+        assert!((mass(&ring).0 - expected_vol).abs() < 0.25, "vol={}", mass(&ring).0);
+        let (rlo, rhi) = ring.bounds();
+        assert!((rhi.z - rlo.z - 1.0).abs() < 1e-4, "Z-up bounds={rlo:?}..{rhi:?}");
+
+        let off = offset_profile(&sq, 0.5, "miter", 4.0, 8).unwrap();
+        assert_eq!(off.len(), 1);
+        let max_x = off[0].iter().map(|p| p[0].abs()).fold(0.0f64, f64::max);
+        assert!((max_x - 1.5).abs() < 1e-4, "max_x={max_x}");
+
+        let b = cuboid("b".into(), 2.0, 2.0, 2.0);
+        let capped = bisect_mesh(&b, DVec3::Z, 0.0, true, true, false, "top".into(), "bot".into()).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].name, "top");
+        assert!(is_watertight(&capped[0]));
+        assert!((mass(&capped[0]).0 - 4.0).abs() < 1e-3);
+
+        let open = bisect_mesh(&b, DVec3::Z, 0.0, false, true, false, "top_open".into(), "bot_open".into()).unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(!is_watertight(&open[0]));
+        assert!((open[0].bounds().0.z - 0.0).abs() < 1e-6);
     }
 }

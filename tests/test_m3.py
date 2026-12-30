@@ -239,6 +239,18 @@ print(json.dumps(sorted(m for m in sys.modules if m.startswith("nullmesh.packs."
     assert json.loads(out.stdout) == []
 
 
+def test_macro_shadow_pack_after_pack_loaded(tmp_path, monkeypatch):
+    """Regression: loading a pack command into COMMANDS must still report 'shadow pack'."""
+    from nullmesh.registry import lookup
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("NULLMESH_HOME", str(home))
+    assert lookup("gear") is not None
+    res = Session().eval('save_macro("gear", ["sphere(1)"])')
+    assert not res["ok"] and "shadow pack" in res["error"]
+
+
+
 # ---------------------------------------------------------------------------
 # 2. --assert Spatial Gates & Uncapped Rust Analysis
 # ---------------------------------------------------------------------------

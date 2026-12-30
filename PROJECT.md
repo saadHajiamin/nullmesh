@@ -167,8 +167,8 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 | P6-M1 | W1: Geometry, Modeling, Deform, CAD, Arch & Layout | `python/nullmesh/packs/{primitives,modeling,deform,cad,arch,layout}.py`, `tests/test_stdlib_geom.py` | P6-M0 | DONE (67 cmds, Caveat #1 Py fixed, 54/55 pytest; only expected pre-integration manifest test) |
 | P6-M2 | W2: Shaders, Materials, Lighting, FX, Camera/Post, Diagnostics & Vision | `python/nullmesh/packs/{shaders,materials,lighting,fx,camera_post,diagnostics,vision}.py`, `tests/test_stdlib_lookdev.py` | P6-M0 | DONE (59 cmds, 95/95 pytest w/ real wgpu pixel diffs) |
 | P6-M3 | W3: Nature, Organic, Physics, Animation, Rigging, MoGraph, Pipeline, `jobs.py` (Caveat #2) & `motion.py` | `python/nullmesh/packs/{nature,organic,physics,animation,rigging,mograph,pipeline}.py`, `python/nullmesh/jobs.py`, `python/nullmesh/motion.py`, `tests/test_stdlib_sim.py` | P6-M0 | DONE (66 cmds, Caveat #2 fixed, motion tracks, 35/35 pytest) |
-| P6-M4 | Integration, Registry, DSL, Docs & Full 200-Fn Contract Tests | `python/nullmesh/registry.py`, `python/nullmesh/dsl.py`, `tests/test_m5.py`, `tests/test_stdlib_200_contract.py`, `README.md`, `AGENTS.md` | P6-M1, P6-M2, P6-M3 | IN_PROGRESS |
-| P6-V | Verification Wave (2 Reviewers, 2 Challengers, 1 Forensic Auditor) + Sentinel Victory Audit | read-only verification | P6-M4 | PLANNED |
+| P6-M4 | Integration, Registry, DSL, Docs & Full 200-Fn Contract Tests | `python/nullmesh/registry.py`, `python/nullmesh/dsl.py`, `tests/test_m5.py`, `tests/test_stdlib_200_contract.py`, `README.md`, `AGENTS.md` | P6-M1, P6-M2, P6-M3 | DONE (`9a88c31`, 231 cmds / 20 packs, 38 Rust + 232 pytest, 3.90 MB wheel, MCP 635.2 tok, AGENTS 727.5 tok) |
+| P6-V | Verification Wave (2 Reviewers, 2 Challengers, 1 Forensic Auditor) + Sentinel Victory Audit | read-only verification | P6-M4 | DONE (findings resolved in P7) |
 
 ### Phase 6 Interface Contracts (P6-M0 Rust → Python Packs)
 - **Raw mesh & meta**: `get_mesh(name)`, `add_mesh(...)`, `set_mesh(...)`, `remove_part(name)`, `rename_part(old, new)`, `set_part_meta(...)`, `get_part_meta(name)`, `instance_clone(source, new_name, offset=None)` (shared `Arc<MeshData>`), `get_extra_json()`, `set_extra_json(s)`, `get_lookdev_json()`, `to_json()`, `Scene.from_json(s)`.
@@ -176,3 +176,42 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 - **Lookdev / Shaders / Lights / Camera / Post-FX**: `set_material_ext(target, json)`, `add_custom_light(json)`, `set_lookdev_ext(json)`, `set_camera_ext(json)` with `GpuMaterial` storage buffer in `pbr.wgsl`, `dof.wgsl`, configurable `bloom.wgsl`, upgraded `tonemap.wgsl`, `wireframe.wgsl`, `hdri` RGBE loader, procedural shader modes, weathering overlays, gobo, caustics, and backdrop modes (`cyclorama`, `gradient`, `solid`, `transparent`, `starfield`).
 - **Vision & Export**: `render_depth_map(..., bit_depth=8|16)`, `render_normal_map(..., space="camera"|"world"|"tangent")`, `render_wireframe_pass(...)`, `render_alpha_sticker(...)`, `export_blueprint_svg(path, units_str="m", scale=None, views=None)`, upgraded `write_glb` (materials/UVs/colors/hierarchy), `write_compressed_glb` (`KHR_mesh_quantization`), `write_usd` (`.usda`), `write_fbx` (FBX 7.4 ASCII).
 
+---
+
+## Phase 7: 300-Function Standard Library & P6-V Bugfixes
+
+### Overview
+- Expands NullMesh from **231 commands / 20 packs** (`9a88c31`) to **300 registered commands** (**39 core + 261 pack** across **27 strictly lazy-loaded packs** = 7 new + `pipeline` +1), covering ALL 200 Phase 6 + ALL 69 Phase 7 = **269 requested names** with zero overlap, zero stubs, and full backward compatibility.
+- Resolves all P6-V audit findings across Rust shaders (`GpuMaterial` 288B dedicated `wear_color`/`rust_color`/`dust_color`/`outline_color`, `toon` `bands >= 2.0`, `hologram` `opacity`, `subsurface_radius`, un-clamped procedural shader knobs), `io.rs` quantization (`-32767..=32767`), `mesh.rs` `transform()` pivot handling, `arch.py` unit scaling + doorway hinge clearance, `macros.py` pack-shadow ordering, `jobs.py` PID/reaping hardening, `physics.py` spring/force sim & `bake_sim_frame`, `rigging.py` axis-aware `mirror_pose`, `animation.py` force-aware `cloth_drape`, and `pipeline.py` expanded `randomize_seed` tags.
+- Preserves ALL locked-in constraints: zero Blender runtime dep, zero GUI/windowing/`gles`, `image` built-ins only `["png", "bmp", "pnm", "tga"]`, `pyyaml>=6` only core dep, lazy loading across all 27 packs, pure-AST `search_functions`/`get_function_schema`, 6-tool FastMCP (`< 1,000` tok), and `AGENTS.md` (`< 800` tok, 5 blocks).
+
+### Phase 7 Additions to Code Layout
+- **Rust (`src/`)**:
+  - `src/exr.rs` — Pure-Rust uncompressed scanline multi-layer OpenEXR 2.0 writer (`Float` & `Half`, FNV-1a Cryptomatte IDs).
+  - `src/import_io.rs` — Pure-Rust mesh importer (`.stl` binary/ASCII, `.obj`+`.mtl`, `.glb` incl. `KHR_mesh_quantization`, planar/faceted ISO 10303-21 `.step`/`.stp`).
+  - `src/wgpu_render.rs`, `src/shaders/{pbr,fog,tonemap,vision}.wgsl` — `texture_2d_array` bindings, triplanar mapping, alpha cutout decals, per-face `material_slots`, single-level `blend_material`, `PartVisibility`, `shadow_catcher`/`holdout`, `ToneParams` 80B (`AgX`/`ACES`/`Filmic`/`Standard`/`Raw`), and linear AOV/Cryptomatte EXR passes.
+  - `src/csg.rs`, `src/mesh.rs`, `src/analysis.rs`, `src/io.rs`, `src/lib.rs` — `extrude_profile`, `revolve_profile`, `offset_profile`, `bisect_mesh`, `recalculate_normals`, `merge_by_distance`, `fill_holes`, `set_shading`, `raycast_json`, `check_occlusion_json`, `get_camera_coverage_json`, `bake_normal_map`, `assign_material_slot`, `set_visibility`, `render_passes_exr`, `write_obj`, `blend_rgb24_frames`.
+- **Python Lazy Packs (`python/nullmesh/packs/`)**:
+  - `curves.py` (10): `add_polyline`, `add_bezier_curve`, `extrude_profile`, `revolve_profile`, `sweep_along_path`, `loft_profiles`, `offset_profile`, `fillet_corners`, `bisect_mesh`, `bridge_edge_loops`
+  - `mesh_ops.py` (10): `select_faces`, `select_edges`, `select_by_tag`, `recalculate_normals`, `merge_by_distance`, `fill_holes`, `separate_loose_parts`, `join_meshes`, `apply_transforms`, `set_shading`
+  - `assets_uv.py` (10): `import_mesh`, `import_svg`, `apply_image_texture`, `add_decal`, `set_uv_scale`, `triplanar_map`, `bake_normal_map`, `assign_material_slot`, `blend_materials`, `set_vertex_color`
+  - `spatial.py` (10): `get_bounds`, `get_volume_area`, `raycast`, `check_floating`, `check_occlusion`, `check_scale_ratio`, `get_camera_coverage`, `get_distance`, `assert_no_overlap`, `get_part_stats`
+  - `scene_graph.py` (9): `set_transform`, `move_relative`, `delete_object`, `rename_object`, `set_visibility`, `set_parent`, `duplicate_object`, `search_functions`, `get_function_schema`
+  - `timeline.py` (10): `set_timeline`, `add_keyframe`, `add_camera`, `switch_camera`, `track_camera_to`, `animate_visibility`, `animate_morph`, `animate_path_follow`, `loop_animation`, `add_motion_blur`
+  - `render_config.py` (9): `set_render_config`, `set_world_environment`, `set_color_management`, `set_shadow_catcher`, `set_holdout_mask`, `add_render_pass`, `export_to_blender`, `export_stl`, `export_obj`
+  - `pipeline.py` (+1 → 11): `+load_checkpoint`
+- **Core (`python/nullmesh/`)**:
+  - `commands.py` — Concise 1-line docstrings on all 39 core commands; `render()` defaults `mode=None, res=None` honoring `render_config`.
+  - `render_backend.py` — `load_render_config` / `_engine_to_mode` honoring `width`/`height`/`res`/`samples`/`engine`.
+  - `dsl.py` — `EXPORT_CMDS` gates all 7 exporters (`export`, `export_usd`, `export_fbx`, `compress_glb`, `export_stl`, `export_obj`, `export_to_blender`); `"rename_object"` replay whitelist.
+  - `motion.py` — Full Cat 26 evaluation order (timeline/loop, visibility, morph, path-follow w/ banking, keyframes, camera switching/tracking, shutter motion blur).
+- **Tests (`tests/`)**: `test_p7_geom_assets.py`, `test_p7_scene_pipeline.py`, `test_p7_300_contract.py`.
+
+### Phase 7 Milestones
+| # | Name | Owner | Scope | Status |
+|---|---|---|---|---|
+| M-Rust | Rust Core, WGSL, EXR, Importers & PyO3 | `worker_p7_rust` | `Cargo.toml`, `src/*.rs`, `src/shaders/*.wgsl` | DONE (`52/52` cargo tests, 0 clippy warnings, 10 direct crates) |
+| M-Geom | P6-V + Cats 21–24 (40 cmds) | `worker_p7_geom` | 10 existing packs + `{curves,mesh_ops,assets_uv,spatial}.py`, `tests/test_p7_geom_assets.py` | DONE |
+| M-Scene | P6-V + Core + Cats 25–27 (29 cmds) | `worker_p7_scene` | core modules + 4 existing packs + `{scene_graph,timeline,render_config}.py`, `tests/test_p7_scene_pipeline.py` | DONE |
+| M-Int | Integration, Docs, Contract Tests & Wheel | `worker_p7_integrate` | `registry.py`, `README.md`, `AGENTS.md`, `PROJECT.md`, `tests/test_{m5,stdlib_200_contract,p7_300_contract}.py`, integration fixes | DONE (`293/293` pytest, `86/86` order, `9/9` m3, 4.49 MB wheel) |
+| M-Verify | Focused Verification + Fix + Re-Verification | `verifier_p7_rust_core`, `verifier_p7_py_packs`, `worker_p7_fix`, `verifier_p7_reverify` | Independent Rust/WGSL/core + Python packs 21–27 verification, 14 defects + 3 sub-bugs fixed & re-verified (`APPROVE`) | DONE (0 clippy warnings, `52/52` Rust, `295/295` pytest, `86/86` order, `9/9` m3, `4,503,139` B wheel + core-only smoke, `AGENTS.md` `745.2` tok, FastMCP 6 tools `752.2` tok) |

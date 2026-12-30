@@ -279,7 +279,7 @@ def render_contact_sheet(
             canvas[p : p + 3] = divider
 
     _write_rgb8_png(out, bytes(canvas), sheet_w, sheet_h)
-    avg_cov = round(total_cov / max(c * r, 1), 3)
+    avg_cov = round(total_cov / max(len(variants), 1), 3)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
     return {
         "type": "contact_sheet",

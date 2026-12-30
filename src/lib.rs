@@ -1,5 +1,7 @@
 mod analysis;
 mod csg;
+mod exr;
+mod import_io;
 mod io;
 mod lookdev;
 mod mesh;
@@ -67,6 +69,20 @@ fn legal_name(n: &str) -> PyResult<()> {
     Ok(())
 }
 
+/// Validates existing/renamed group-member names (`group.member` segments).
+/// Keeps `legal_name` strict (no `.`) for standalone user-created parts.
+fn legal_group_member_name(n: &str) -> PyResult<()> {
+    if !n.contains('.') {
+        return legal_name(n);
+    }
+    if n.split('.').all(|seg| legal_name(seg).is_ok()) {
+        return Ok(());
+    }
+    Err(err(format!(
+        "invalid name '{n}': use dot-separated segments of letters, digits, _ or -, and not \"all\""
+    )))
+}
+
 fn resolve_wh(res: u32, width: Option<u32>, height: Option<u32>) -> PyResult<(u32, u32)> {
     let h = height.unwrap_or(res);
     let w = width.unwrap_or_else(|| ((f64::from(res) * 16.0 / 9.0).round() as u32).max(16));
@@ -74,6 +90,19 @@ fn resolve_wh(res: u32, width: Option<u32>, height: Option<u32>) -> PyResult<(u3
         return Err(err(format!("render dimensions must be 16..=4096, got {w}x{h}")));
     }
     Ok((w, h))
+}
+
+fn parse_material_arg(ms: &str) -> PyResult<Material> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(ms) {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| err("material JSON must be an object"))?;
+        let mut mat = Material::default();
+        mat.apply_ext_json(obj).map_err(err)?;
+        Ok(mat)
+    } else {
+        Material::from_preset(ms).map_err(err)
+    }
 }
 
 fn part_meta_dict(py: Python<'_>, part: &Part) -> PyResult<Py<PyDict>> {
@@ -87,6 +116,17 @@ fn part_meta_dict(py: Python<'_>, part: &Part) -> PyResult<Py<PyDict>> {
     d.set_item("vertex_count", part.vert_count())?;
     d.set_item("face_count", part.face_count())?;
     d.set_item("shared_refs", Arc::strong_count(&part.mesh))?;
+    d.set_item("shading_mode", &part.shading_mode)?;
+    d.set_item("auto_smooth_angle_deg", part.auto_smooth_angle_deg)?;
+    let vis = PyDict::new(py);
+    vis.set_item("viewport", part.visibility.viewport)?;
+    vis.set_item("render", part.visibility.render)?;
+    vis.set_item("shadow", part.visibility.shadow)?;
+    vis.set_item("ray", part.visibility.ray)?;
+    d.set_item("visibility", vis)?;
+    d.set_item("shadow_catcher", part.shadow_catcher)?;
+    d.set_item("holdout", part.holdout)?;
+    d.set_item("material_slot_count", part.material_slots.len() + 1)?;
     Ok(d.unbind())
 }
 
@@ -301,20 +341,34 @@ impl Scene {
         d.set_item("vertex_colors", &p.mesh.vertex_colors)?;
         d.set_item("vertex_ao", &p.mesh.vertex_ao)?;
         d.set_item("edge_wear", &p.mesh.edge_wear)?;
+        d.set_item("face_materials", &p.mesh.face_materials)?;
         d.set_item("pivot", p.pivot)?;
         d.set_item("parent", &p.parent)?;
         d.set_item("tags", &p.tags)?;
         d.set_item("instance_of", &p.instance_of)?;
         d.set_item("instance_offset", p.instance_offset)?;
-        let mat_json = serde_json::to_string(&p.material).map_err(|e| err(e.to_string()))?;
+        d.set_item("shading_mode", &p.shading_mode)?;
+        d.set_item("auto_smooth_angle_deg", p.auto_smooth_angle_deg)?;
+        let vis = PyDict::new(py);
+        vis.set_item("viewport", p.visibility.viewport)?;
+        vis.set_item("render", p.visibility.render)?;
+        vis.set_item("shadow", p.visibility.shadow)?;
+        vis.set_item("ray", p.visibility.ray)?;
+        d.set_item("visibility", vis)?;
+        d.set_item("shadow_catcher", p.shadow_catcher)?;
+        d.set_item("holdout", p.holdout)?;
         let json_mod = py.import("json")?;
+        let mat_json = serde_json::to_string(&p.material).map_err(|e| err(e.to_string()))?;
         let mat_obj = json_mod.call_method1("loads", (mat_json,))?;
         d.set_item("material", mat_obj)?;
+        let slots_json = serde_json::to_string(&p.material_slots).map_err(|e| err(e.to_string()))?;
+        let slots_obj = json_mod.call_method1("loads", (slots_json,))?;
+        d.set_item("material_slots", slots_obj)?;
         Ok(d.unbind())
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None, pivot=None, parent=None, tags=None, material=None))]
+    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None, pivot=None, parent=None, tags=None, material=None, face_materials=None, material_slots=None))]
     fn add_mesh(
         &mut self,
         name: &str,
@@ -328,17 +382,28 @@ impl Scene {
         parent: Option<String>,
         tags: Option<Vec<String>>,
         material: Option<&str>,
+        face_materials: Option<Vec<u16>>,
+        material_slots: Option<Vec<String>>,
     ) -> PyResult<()> {
         let final_name = self.new_name(Some(name.to_string()), "mesh")?;
-        let data = mesh::validate_raw_mesh(positions, faces, uvs, vertex_colors, vertex_ao, edge_wear)
-            .map_err(err)?;
-        let mut mat = Material::default();
-        if let Some(ms) = material {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(ms) {
-                let obj = val.as_object().ok_or_else(|| err("material JSON must be an object"))?;
-                mat.apply_ext_json(obj).map_err(err)?;
-            } else {
-                mat = Material::from_preset(ms).map_err(err)?;
+        let data = mesh::validate_raw_mesh(
+            positions,
+            faces,
+            uvs,
+            vertex_colors,
+            vertex_ao,
+            edge_wear,
+            face_materials,
+        )
+        .map_err(err)?;
+        let mat = match material {
+            Some(ms) => parse_material_arg(ms)?,
+            None => Material::default(),
+        };
+        let mut slots = Vec::new();
+        if let Some(slot_strs) = material_slots {
+            for s in &slot_strs {
+                slots.push(parse_material_arg(s)?);
             }
         }
         if let Some(piv) = pivot {
@@ -348,12 +413,13 @@ impl Scene {
         part.pivot = pivot;
         part.parent = parent;
         part.tags = tags.unwrap_or_default();
+        part.material_slots = slots;
         self.parts.push(part);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None))]
+    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None, face_materials=None))]
     fn set_mesh(
         &mut self,
         name: &str,
@@ -363,10 +429,19 @@ impl Scene {
         vertex_colors: Option<Vec<[f32; 3]>>,
         vertex_ao: Option<Vec<f32>>,
         edge_wear: Option<Vec<f32>>,
+        face_materials: Option<Vec<u16>>,
     ) -> PyResult<()> {
         let idx = self.find_exact(name)?;
-        let data = mesh::validate_raw_mesh(positions, faces, uvs, vertex_colors, vertex_ao, edge_wear)
-            .map_err(err)?;
+        let data = mesh::validate_raw_mesh(
+            positions,
+            faces,
+            uvs,
+            vertex_colors,
+            vertex_ao,
+            edge_wear,
+            face_materials,
+        )
+        .map_err(err)?;
         let p = &mut self.parts[idx];
         p.mesh = Arc::new(data);
         p.instance_of = None;
@@ -385,7 +460,7 @@ impl Scene {
         if old_name == new_name {
             return Ok(());
         }
-        legal_name(new_name)?;
+        legal_group_member_name(new_name)?;
         if self.parts.iter().any(|p| p.name == new_name) {
             return Err(err(format!("name '{new_name}' is already used")));
         }
@@ -1578,6 +1653,425 @@ impl Scene {
         py.detach(|| io::export_blueprint_svg(parts, path, units_str, scale, views.as_deref()))
             .map_err(err)
     }
+    // --- Phase 7: CAD Profiles, Repair/Shading, Importers, Normal Bake, Slots, Visibility, EXR, OBJ ---
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (outlines, height, slices=1, twist_deg=0.0, scale_top=(1.0, 1.0), name=None))]
+    fn extrude_profile(
+        &mut self,
+        py: Python<'_>,
+        outlines: Vec<Vec<(f64, f64)>>,
+        height: f64,
+        slices: i32,
+        twist_deg: f64,
+        scale_top: (f64, f64),
+        name: Option<String>,
+    ) -> PyResult<String> {
+        let rings: Vec<Vec<[f64; 2]>> = outlines
+            .iter()
+            .map(|o| o.iter().map(|&(x, y)| [x, y]).collect())
+            .collect();
+        let final_name = self.new_name(name, "extrude")?;
+        let fname_c = final_name.clone();
+        let part = py
+            .detach(|| csg::extrude_profile(fname_c, &rings, height, slices, twist_deg, scale_top))
+            .map_err(err)?;
+        self.parts.push(part);
+        Ok(final_name)
+    }
+
+    #[pyo3(signature = (profile, angle_deg=360.0, segments=32, name=None))]
+    fn revolve_profile(
+        &mut self,
+        py: Python<'_>,
+        profile: Vec<(f64, f64)>,
+        angle_deg: f64,
+        segments: u32,
+        name: Option<String>,
+    ) -> PyResult<String> {
+        let pts: Vec<[f64; 2]> = profile.into_iter().map(|(x, y)| [x, y]).collect();
+        let final_name = self.new_name(name, "lathe")?;
+        let fname_c = final_name.clone();
+        let part = py
+            .detach(|| csg::revolve_profile(fname_c, &pts, angle_deg, segments))
+            .map_err(err)?;
+        self.parts.push(part);
+        Ok(final_name)
+    }
+
+    #[pyo3(signature = (outlines, delta, join_type="round", miter_limit=2.0, segments=16))]
+    fn offset_profile_json(
+        &self,
+        py: Python<'_>,
+        outlines: Vec<Vec<(f64, f64)>>,
+        delta: f64,
+        join_type: &str,
+        miter_limit: f64,
+        segments: u32,
+    ) -> PyResult<String> {
+        let rings: Vec<Vec<[f64; 2]>> = outlines
+            .iter()
+            .map(|o| o.iter().map(|&(x, y)| [x, y]).collect())
+            .collect();
+        let jt = join_type.to_string();
+        let polys = py
+            .detach(|| csg::offset_profile(&rings, delta, &jt, miter_limit, segments))
+            .map_err(err)?;
+        serde_json::to_string(&serde_json::json!({
+            "outlines": polys,
+            "count": polys.len(),
+            "delta": delta,
+            "join_type": join_type,
+        }))
+        .map_err(|e| err(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, normal, offset, cap=true, clear_inner=false, clear_outer=false, name_pos=None, name_neg=None))]
+    fn bisect_mesh(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        normal: [f64; 3],
+        offset: f64,
+        cap: bool,
+        clear_inner: bool,
+        clear_outer: bool,
+        name_pos: Option<String>,
+        name_neg: Option<String>,
+    ) -> PyResult<String> {
+        let idx = self.find_exact(target)?;
+        let part = self.parts[idx].clone();
+        let np = name_pos.unwrap_or_else(|| format!("{}_pos", part.name));
+        let nn = name_neg.unwrap_or_else(|| format!("{}_neg", part.name));
+        if !clear_outer {
+            legal_name(&np)?;
+        }
+        if !clear_inner {
+            legal_name(&nn)?;
+        }
+        let halves = py
+            .detach(|| {
+                csg::bisect_mesh(
+                    &part,
+                    DVec3::from_array(normal),
+                    offset,
+                    cap,
+                    clear_inner,
+                    clear_outer,
+                    np,
+                    nn,
+                )
+            })
+            .map_err(err)?;
+        let names: Vec<String> = halves.iter().map(|h| h.name.clone()).collect();
+        self.parts.remove(idx);
+        self.parts.extend(halves);
+        serde_json::to_string(&serde_json::json!({
+            "target": target,
+            "parts": names,
+            "cap": cap,
+            "clear_inner": clear_inner,
+            "clear_outer": clear_outer,
+        }))
+        .map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all"))]
+    fn recalculate_normals(&mut self, py: Python<'_>, target: &str) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let p = &mut self.parts[i];
+            let stats = py.detach(|| mesh::recalculate_normals(p)).map_err(err)?;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all", distance=1e-5))]
+    fn merge_by_distance(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        distance: f64,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let p = &mut self.parts[i];
+            let stats = py
+                .detach(|| mesh::merge_by_distance(p, distance))
+                .map_err(err)?;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all", max_hole_edges=256))]
+    fn fill_holes(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        max_hole_edges: usize,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let p = &mut self.parts[i];
+            let stats = py
+                .detach(|| mesh::fill_holes(p, max_hole_edges))
+                .map_err(err)?;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target, mode="auto", angle_deg=35.0))]
+    fn set_shading(&mut self, target: &str, mode: &str, angle_deg: f32) -> PyResult<()> {
+        let m_low = mode.to_ascii_lowercase();
+        if !matches!(m_low.as_str(), "flat" | "smooth" | "auto" | "weighted") {
+            return Err(err(format!(
+                "shading mode must be 'flat', 'smooth', 'auto', or 'weighted', got '{mode}'"
+            )));
+        }
+        if !(angle_deg.is_finite() && (0.0..=180.0).contains(&angle_deg)) {
+            return Err(err(format!(
+                "angle_deg must be in 0..=180, got {angle_deg:?}"
+            )));
+        }
+        for i in self.targets(target)? {
+            self.parts[i].shading_mode = m_low.clone();
+            self.parts[i].auto_smooth_angle_deg = angle_deg;
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (path, scale=1.0, name=None))]
+    fn import_mesh(
+        &mut self,
+        py: Python<'_>,
+        path: &str,
+        scale: f64,
+        name: Option<String>,
+    ) -> PyResult<String> {
+        let path_s = path.to_string();
+        let (mut imported, stats_str) = py
+            .detach(|| import_io::import_mesh(&path_s, scale, name.as_deref()))
+            .map_err(err)?;
+        let mut rename_map: HashMap<String, String> = HashMap::new();
+        let mut final_names = Vec::with_capacity(imported.len());
+        for p in &mut imported {
+            let orig = p.name.clone();
+            let unique = if self.parts.iter().any(|x| matches(&x.name, &orig))
+                || final_names.iter().any(|n| n == &orig)
+            {
+                let mut cand = orig.clone();
+                let mut k = 1usize;
+                while self.parts.iter().any(|x| matches(&x.name, &cand))
+                    || final_names.iter().any(|n| n == &cand)
+                {
+                    cand = format!("{orig}_{k}");
+                    k += 1;
+                }
+                cand
+            } else {
+                orig.clone()
+            };
+            rename_map.insert(orig, unique.clone());
+            p.name = unique.clone();
+            final_names.push(unique);
+        }
+        for p in &mut imported {
+            if let Some(ref par) = p.parent {
+                if let Some(mapped) = rename_map.get(par) {
+                    p.parent = Some(mapped.clone());
+                }
+            }
+        }
+        self.parts.extend(imported);
+        let mut stats: serde_json::Value =
+            serde_json::from_str(&stats_str).map_err(|e| err(e.to_string()))?;
+        stats["parts"] = serde_json::json!(final_names);
+        serde_json::to_string(&stats).map_err(|e| err(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (low_target, high_target, out_path, width=512, height=512, max_ray_dist=None, cage_dist=None, space="tangent"))]
+    fn bake_normal_map(
+        &self,
+        py: Python<'_>,
+        low_target: &str,
+        high_target: &str,
+        out_path: &str,
+        width: u32,
+        height: u32,
+        max_ray_dist: Option<f64>,
+        cage_dist: Option<f64>,
+        space: &str,
+    ) -> PyResult<String> {
+        let low_idx = self.targets(low_target)?;
+        let high_idx = self.targets(high_target)?;
+        let parts = &self.parts;
+        py.detach(|| {
+            analysis::bake_normal_map(
+                parts,
+                &low_idx,
+                &high_idx,
+                low_target,
+                high_target,
+                out_path,
+                width,
+                height,
+                max_ray_dist,
+                cage_dist,
+                space,
+            )
+        })
+        .map_err(err)
+    }
+
+    fn assign_material_slot(
+        &mut self,
+        target: &str,
+        face_indices: Vec<usize>,
+        mat_json: &str,
+    ) -> PyResult<String> {
+        let mat = parse_material_arg(mat_json)?;
+        let idx = self.find_exact(target)?;
+        let slot = self.parts[idx]
+            .assign_material_slot(&face_indices, mat)
+            .map_err(err)?;
+        let slot_count = self.parts[idx].material_slots.len() + 1;
+        serde_json::to_string(&serde_json::json!({
+            "target": target,
+            "slot": slot,
+            "faces": face_indices.len(),
+            "slot_count": slot_count,
+        }))
+        .map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (origin, direction, target="all", max_distance=None, include_hidden=false))]
+    fn raycast_json(
+        &self,
+        py: Python<'_>,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        target: &str,
+        max_distance: Option<f64>,
+        include_hidden: bool,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let parts = &self.parts;
+        py.detach(|| {
+            analysis::raycast_scene_json(parts, &idxs, origin, direction, max_distance, include_hidden)
+        })
+        .map_err(err)
+    }
+
+    #[pyo3(signature = (target, camera_pos=None, samples=9, ignore_fx=true))]
+    fn check_occlusion_json(
+        &self,
+        py: Python<'_>,
+        target: &str,
+        camera_pos: Option<[f64; 3]>,
+        samples: usize,
+        ignore_fx: bool,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| {
+            analysis::check_occlusion_json(parts, lookdev, &idxs, target, camera_pos, samples, ignore_fx)
+        })
+        .map_err(err)
+    }
+
+    #[pyo3(signature = (target="all", width=None, height=None, method="bbox"))]
+    fn get_camera_coverage_json(
+        &self,
+        py: Python<'_>,
+        target: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        method: &str,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| {
+            analysis::get_camera_coverage_json(parts, lookdev, &idxs, target, width, height, method)
+        })
+        .map_err(err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, viewport=None, render=None, shadow=None, ray=None, shadow_catcher=None, holdout=None))]
+    fn set_visibility(
+        &mut self,
+        target: &str,
+        viewport: Option<bool>,
+        render: Option<bool>,
+        shadow: Option<bool>,
+        ray: Option<bool>,
+        shadow_catcher: Option<bool>,
+        holdout: Option<bool>,
+    ) -> PyResult<()> {
+        for i in self.targets(target)? {
+            let p = &mut self.parts[i];
+            if let Some(v) = viewport { p.visibility.viewport = v; }
+            if let Some(v) = render { p.visibility.render = v; }
+            if let Some(v) = shadow { p.visibility.shadow = v; }
+            if let Some(v) = ray { p.visibility.ray = v; }
+            if let Some(v) = shadow_catcher { p.shadow_catcher = v; }
+            if let Some(v) = holdout { p.holdout = v; }
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (out_path, width, height, passes, opts_json="{}"))]
+    fn render_passes_exr(
+        &self,
+        py: Python<'_>,
+        out_path: &str,
+        width: u32,
+        height: u32,
+        passes: Vec<String>,
+        opts_json: &str,
+    ) -> PyResult<String> {
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| {
+            wgpu_render::render_passes_exr(parts, lookdev, out_path, width, height, &passes, opts_json)
+        })
+        .map_err(err)
+    }
+
+    #[pyo3(signature = (path, factor=1.0, write_mtl=true))]
+    fn write_obj(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        factor: f64,
+        write_mtl: bool,
+    ) -> PyResult<String> {
+        self.require_parts()?;
+        let parts = &self.parts;
+        py.detach(|| io::write_obj(parts, path, factor, write_mtl)).map_err(err)
+    }
 }
 
 #[pyfunction]
@@ -1604,10 +2098,17 @@ fn compare_render(
     py.detach(|| io::compare_render(path_a, path_b, diff_out)).map_err(err)
 }
 
+#[pyfunction]
+fn blend_rgb24_frames(py: Python<'_>, frames: Vec<Vec<u8>>) -> PyResult<Py<PyBytes>> {
+    let out = py.detach(|| io::blend_rgb24_frames(&frames)).map_err(err)?;
+    Ok(PyBytes::new(py, &out).unbind())
+}
+
 #[pymodule]
 fn _nullmesh(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Scene>()?;
     m.add_function(wrap_pyfunction!(linear_rgba_to_srgb_rgb24, m)?)?;
     m.add_function(wrap_pyfunction!(compare_render, m)?)?;
+    m.add_function(wrap_pyfunction!(blend_rgb24_frames, m)?)?;
     Ok(())
 }

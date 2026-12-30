@@ -1,7 +1,7 @@
 struct VisionUniform {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
-    params: vec4<f32>, // x = near, y = far, z = invert (1/0), w = mode (0=depth8, 1=cam_nrm, 2=world_nrm, 3=id_mask, 4=tangent_nrm, 5=depth16_packed)
+    params: vec4<f32>, // x = near, y = far, z = invert (1/0), w = mode (0=depth8, 1=cam_nrm, 2=world_nrm, 3=id_mask, 4=tangent_nrm, 5=depth16_packed, 6=cryptomatte_idx24)
 };
 
 @group(0) @binding(0)
@@ -26,7 +26,7 @@ struct VertOut {
     @location(3) is_fg: f32,
     @location(4) uv: vec2<f32>,
     @location(5) ao_wear: vec2<f32>,
-    @location(6) mat_idx_f: f32,
+    @location(6) @interpolate(flat) mat_idx: u32,
 };
 
 @vertex
@@ -41,13 +41,20 @@ fn vs_main(v: VertIn) -> VertOut {
     out.is_fg = v.is_fg;
     out.uv = v.uv;
     out.ao_wear = v.ao_wear;
-    out.mat_idx_f = f32(v.mat_idx);
+    out.mat_idx = v.mat_idx;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let mode = i32(vu.params.w + 0.5);
+    if (mode == 6) {
+        let idx = in.mat_idx;
+        let r = f32(idx & 255u) / 255.0;
+        let g = f32((idx >> 8u) & 255u) / 255.0;
+        let b = f32((idx >> 16u) & 255u) / 255.0;
+        return vec4<f32>(r, g, b, in.is_fg);
+    }
     if (mode == 0 || mode == 5) {
         let near_d = vu.params.x;
         let far_d = max(vu.params.y, near_d + 1e-5);

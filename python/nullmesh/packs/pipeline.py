@@ -206,6 +206,8 @@ def swap_asset(
         raise ValueError("swap_asset expects a shape expression or part name")
 
     r_pos = [list(p) for p in rep_mesh["positions"]]
+    if not r_pos:
+        raise ValueError("swap_asset replacement mesh has no vertices")
     r_lo = [min(p[k] for p in r_pos) for k in range(3)]
     r_hi = [max(p[k] for p in r_pos) for k in range(3)]
     r_center = [(r_lo[k] + r_hi[k]) * 0.5 for k in range(3)]
@@ -274,7 +276,28 @@ def randomize_seed(
         mesh = ctx.scene.get_mesh(pname)
         is_proc = (
             target != "all"
-            or bool(tags & {"organic", "terrain", "rubble", "moss", "rock", "noise", "procedural", "scatter", "vines", "crystals", "mushrooms", "coral"})
+            or bool(
+                tags
+                & {
+                    "organic",
+                    "terrain",
+                    "rubble",
+                    "moss",
+                    "rock",
+                    "noise",
+                    "procedural",
+                    "scatter",
+                    "vines",
+                    "crystals",
+                    "mushrooms",
+                    "coral",
+                    "foliage",
+                    "tree",
+                    "greebles",
+                    "voronoi",
+                    "fracture",
+                }
+            )
         )
         if not is_proc:
             continue
@@ -524,4 +547,47 @@ def diff_scenes(state, a, b=None):
         "modified_parts": modified,
         "lookdev_changes": lookdev_diff,
         "extra_changes": extra_diff,
+    }
+
+
+def _resolve_snapshot_path(ref: str) -> Path:
+    if not isinstance(ref, str) or not ref.strip():
+        raise ValueError(f"checkpoint or scene path must be a non-empty string, got {ref!r}")
+    candidate = Path(ref)
+    if not candidate.is_file() and _NAME_RE.fullmatch(ref):
+        candidate = _checkpoint_dir() / f"{ref}.json"
+    if not candidate.is_file():
+        raise ValueError(f"checkpoint or scene JSON not found: {ref!r}")
+    return candidate
+
+
+@command("state")
+def load_checkpoint(state, name="checkpoint"):
+    """Restore the active scene graph, units, motion state, and step history from a saved checkpoint."""
+    path = _resolve_snapshot_path(name)
+    snap = _load_scene_snapshot(str(path))
+    scene_obj = snap["scene"]
+    restored_scene = Scene.from_json(json.dumps(scene_obj))
+    units_val = snap.get("units", "m")
+    if units_val not in METERS:
+        raise ValueError(f"checkpoint '{name}' has unsupported units {units_val!r}")
+    raw_motion = snap.get("motion")
+    if isinstance(raw_motion, dict):
+        restored_motion = copy.deepcopy(raw_motion)
+    else:
+        restored_motion = {"easing": "ease_in_out", "camera_track": None, "part_tracks": []}
+    raw_steps = snap.get("steps")
+    restored_steps = [str(s) for s in raw_steps] if isinstance(raw_steps, list) else []
+
+    state.scene = restored_scene
+    state.units = units_val
+    state.motion = restored_motion
+    state.steps = restored_steps
+    return {
+        "type": "load_checkpoint",
+        "name": str(snap.get("name", path.stem)),
+        "path": str(path),
+        "units": state.units,
+        "parts": len(state.scene),
+        "steps": len(state.steps),
     }

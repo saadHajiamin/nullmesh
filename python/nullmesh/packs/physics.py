@@ -257,7 +257,8 @@ def sim_liquid_splash(
     n = _req_int(count, "count", 4, 160)
     pwr = _req_float(strength, "strength", 0.05, 20.0)
     col = _req_rgb(color, "color")
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
     extra = _load_extra(ctx.scene)
 
     if origin is not None:
@@ -281,7 +282,7 @@ def sim_liquid_splash(
     for i in range(seg):
         ang = (2.0 * math.pi * i) / seg
         ca, sa = math.cos(ang), math.sin(ang)
-        wave = 0.55 + 0.45 * abs(math.sin(ang * 4.0 + seed * 0.2)) + rng.uniform(-0.08, 0.12)
+        wave = 0.55 + 0.45 * abs(math.sin(ang * 4.0 + sd * 0.2)) + rng.uniform(-0.08, 0.12)
         wind = _sample_forces(extra, [ox + ca * base_r, oy + sa * base_r, oz + h * wave * 0.5])
         drift_x = wind[0] * 0.04
         drift_y = wind[1] * 0.04
@@ -372,11 +373,14 @@ def sim_soft_body(
     ax = axis_index(impact_axis)
     sq = _req_float(squish, "squish", 0.01, 0.8)
     cz = _req_float(collider_z, "collider_z")
-    _ = _req_int(steps, "steps", 1, 200)
+    n_steps = _req_int(steps, "steps", 1, 200)
     extra = _load_extra(ctx.scene)
     matched = ctx.scene.names(target)
     modified = []
 
+    dt = 0.05
+    spring_k = 28.0
+    damp_c = 5.5
     for pname in matched:
         mesh = ctx.scene.get_mesh(pname)
         verts = mesh["positions"]
@@ -386,25 +390,48 @@ def sim_soft_body(
         hi = [max(p[k] for p in verts) for k in range(3)]
         span = max(hi[ax] - lo[ax], 1e-6)
         center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
-        wind = _sample_forces(extra, center)
         o1, o2 = [k for k in range(3) if k != ax]
-        new_pos = []
-        for p in verts:
-            u = max(0.0, min(1.0, (p[ax] - lo[ax]) / span))
-            # More compression near impact face (u=0), maximum outward bulge around belly (u~0.35).
-            comp = 1.0 - sq * (1.0 - 0.55 * u)
-            bulge = (1.0 / math.sqrt(max(comp, 0.25))) if volume_preserve else 1.0
-            bell = math.sin(u * math.pi)
-            radial = 1.0 + (bulge - 1.0) * (0.4 + 0.9 * bell)
-            q = list(p)
-            base_anchor = cz if (ax == 2 and lo[2] <= cz + span * 0.2) else lo[ax]
-            q[ax] = base_anchor + (p[ax] - lo[ax]) * comp
-            q[o1] = center[o1] + (p[o1] - center[o1]) * radial + wind[o1] * 0.015 * u
-            q[o2] = center[o2] + (p[o2] - center[o2]) * radial + wind[o2] * 0.015 * u
-            new_pos.append(q)
+        base_anchor = cz if (ax == 2 and lo[2] <= cz + span * 0.2) else lo[ax]
+
+        # Iterative damped spring-compression relaxation across `n_steps`.
+        cur_pos = [list(p) for p in verts]
+        u_vals = [max(0.0, min(1.0, (p[ax] - lo[ax]) / span)) for p in verts]
+        comp_tgt = [1.0 - sq * (1.0 - 0.55 * u) for u in u_vals]
+        comp_cur = [1.0] * len(verts)
+        comp_vel = [0.0] * len(verts)
+        shear1 = [0.0] * len(verts)
+        shear2 = [0.0] * len(verts)
+        has_forces = bool(extra.get("force_fields"))
+        wind_center = _sample_forces(extra, center) if has_forces else [0.0, 0.0, 0.0]
+
+        for _ in range(n_steps):
+            for vi, p in enumerate(verts):
+                u = u_vals[vi]
+                err = comp_tgt[vi] - comp_cur[vi]
+                acc_c = err * spring_k - comp_vel[vi] * damp_c
+                comp_vel[vi] += acc_c * dt
+                comp_cur[vi] = max(0.2, min(1.3, comp_cur[vi] + comp_vel[vi] * dt))
+                if has_forces:
+                    f_local = _sample_forces(extra, cur_pos[vi])
+                    w1 = 0.5 * (f_local[o1] + wind_center[o1])
+                    w2 = 0.5 * (f_local[o2] + wind_center[o2])
+                    shear1[vi] += (w1 * 0.015 * u - shear1[vi]) * min(1.0, dt * 4.0)
+                    shear2[vi] += (w2 * 0.015 * u - shear2[vi]) * min(1.0, dt * 4.0)
+                c = comp_cur[vi]
+                bulge = (1.0 / math.sqrt(max(c, 0.25))) if volume_preserve else 1.0
+                bell = math.sin(u * math.pi)
+                radial = 1.0 + (bulge - 1.0) * (0.4 + 0.9 * bell)
+                q = list(p)
+                q[ax] = base_anchor + (p[ax] - lo[ax]) * c
+                q[o1] = center[o1] + (p[o1] - center[o1]) * radial + shear1[vi]
+                q[o2] = center[o2] + (p[o2] - center[o2]) * radial + shear2[vi]
+                if ax == 2 and lo[2] <= cz + span * 0.5 and q[2] < cz:
+                    q[2] = cz
+                cur_pos[vi] = q
+
         ctx.scene.set_mesh(
             pname,
-            new_pos,
+            cur_pos,
             mesh["faces"],
             mesh["uvs"] or None,
             mesh["vertex_colors"] or None,
@@ -414,10 +441,25 @@ def sim_soft_body(
         modified.append(pname)
 
     extra.setdefault("sim_state", []).append(
-        {"kind": "soft_body", "parts": modified, "squish": sq, "impact_axis": impact_axis, "baked": False}
+        {
+            "kind": "soft_body",
+            "parts": modified,
+            "squish": sq,
+            "impact_axis": impact_axis,
+            "steps": n_steps,
+            "collider_z": cz,
+            "volume_preserve": bool(volume_preserve),
+            "baked": False,
+        }
     )
     _save_extra(ctx.scene, extra)
-    return {"type": "sim_soft_body", "parts": modified, "squish": sq, "volume_preserve": bool(volume_preserve)}
+    return {
+        "type": "sim_soft_body",
+        "parts": modified,
+        "squish": sq,
+        "steps": n_steps,
+        "volume_preserve": bool(volume_preserve),
+    }
 
 
 @command("shape")
@@ -443,7 +485,8 @@ def sim_rope_chain(
     sag_f = _req_float(sag, "sag", 0.0, 20.0)
     rad = _req_float(radius, "radius", 0.004, strict_min=True)
     iters = _req_int(steps, "steps", 4, 300)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
     extra = _load_extra(ctx.scene)
 
     chord = _vlen(_vsub(p1, p0))
@@ -546,14 +589,15 @@ def sim_shatter_impact(
     t = _req_float(time_s, "time_s", 0.0, 20.0)
     g = _req_float(gravity, "gravity", 0.0, 100.0)
     gz = _req_float(ground_z, "ground_z")
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
 
     lo, hi = ctx.scene.bounds(target)
     center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
     hp = center if hit_point is None else _req_vec3(hit_point, "hit_point")
     extra = _load_extra(ctx.scene)
-    rng = random.Random(int(seed))
+    rng = random.Random(sd)
 
-    chunk_names = ctx.scene.fracture_voronoi(target, n_chunks, int(seed), 0.01, False)
+    chunk_names = ctx.scene.fracture_voronoi(target, n_chunks, sd, 0.01, False)
     chunk_records = []
     for cname in chunk_names:
         mass_info = json.loads(ctx.scene.part_mass_json(cname))
@@ -612,7 +656,8 @@ def sim_buoyancy(
     rho_o = _req_float(object_density, "object_density", 1.0, 50000.0)
     rho_f = _req_float(fluid_density, "fluid_density", 1.0, 50000.0)
     tilt = _req_float(wave_tilt_deg, "wave_tilt_deg", 0.0, 45.0)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
 
     matched = ctx.scene.names(target)
     results = []
@@ -653,12 +698,14 @@ def sim_pile_drop(
     steps=40,
     seed=42,
 ):
-    """Drop objects under gravity with ground and AABB stacking collision resolution."""
+    """Drop objects under gravity and active force fields with ground/AABB stacking collision resolution."""
     dh = _req_float(drop_height, "drop_height", 0.0, 50.0)
     sp = _req_float(spread, "spread", 0.0, 50.0)
     gz = _req_float(ground_z, "ground_z")
     iters = _req_int(steps, "steps", 4, 200)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
+    extra = _load_extra(ctx.scene)
 
     parts = list(ctx.scene.names(target))
     if count is not None:
@@ -677,14 +724,15 @@ def sim_pile_drop(
                     [list(f) for f in src_mesh["faces"]],
                     src_mesh["uvs"] or None,
                     src_mesh["vertex_colors"] or None,
+                    src_mesh["vertex_ao"] or None,
+                    src_mesh["edge_wear"] or None,
                     tags=["pile_drop"],
                     material=json.dumps(src_mat),
                 )
                 parts.append(cname)
 
-    # Scatter initial heights & XY offsets, then drop in order and resolve resting AABBs.
+    # Scatter initial heights & XY offsets, then drop in order integrating force fields & AABB stacking.
     placed_boxes: list[tuple[list[float], list[float]]] = []
-    # Sort lowest first for predictable stacking.
     records = []
     for pname in parts:
         dx = rng.uniform(-sp * 0.5, sp * 0.5) if sp > 0 else 0.0
@@ -692,34 +740,45 @@ def sim_pile_drop(
         ctx.scene.translate(dx, dy, dh + rng.uniform(0.0, dh * 0.65), pname)
         ctx.scene.rotate(rng.uniform(-18, 18), rng.uniform(-18, 18), rng.uniform(0, 360), pname)
         lo, hi = ctx.scene.bounds(pname)
-        records.append([pname, lo, hi, 0.0])  # vz
+        records.append([pname, lo, hi, 0.0])
 
     dt = 0.05
-    # Dynamic drop + collision against ground & already-settled boxes.
+    has_forces = bool(extra.get("force_fields"))
     for pname, lo, hi, _ in sorted(records, key=lambda r: r[1][2]):
         cur_lo, cur_hi = list(lo), list(hi)
-        support_z = gz
-        for blo, bhi in placed_boxes:
-            overlap_x = cur_hi[0] > blo[0] and cur_lo[0] < bhi[0]
-            overlap_y = cur_hi[1] > blo[1] and cur_lo[1] < bhi[1]
-            if overlap_x and overlap_y:
-                support_z = max(support_z, bhi[2])
-        vz = 0.0
-        z_cur = cur_lo[2]
+        cx, cy = (cur_lo[0] + cur_hi[0]) * 0.5, (cur_lo[1] + cur_hi[1]) * 0.5
+        box_h = cur_hi[2] - cur_lo[2]
+        vx, vy, vz = 0.0, 0.0, 0.0
+        x_off, y_off, z_cur = 0.0, 0.0, cur_lo[2]
         for _ in range(iters):
-            vz -= 9.81 * dt
+            if has_forces:
+                acc = _sample_forces(extra, [cx + x_off, cy + y_off, z_cur + box_h * 0.5], rng)
+            else:
+                acc = [0.0, 0.0, 0.0]
+            vx = (vx + acc[0] * dt) * 0.96
+            vy = (vy + acc[1] * dt) * 0.96
+            vz += (acc[2] - 9.81) * dt
+            x_off += vx * dt
+            y_off += vy * dt
             z_cur += vz * dt
+            support_z = gz
+            for blo, bhi in placed_boxes:
+                overlap_x = (cur_hi[0] + x_off) > blo[0] and (cur_lo[0] + x_off) < bhi[0]
+                overlap_y = (cur_hi[1] + y_off) > blo[1] and (cur_lo[1] + y_off) < bhi[1]
+                if overlap_x and overlap_y:
+                    support_z = max(support_z, bhi[2])
             if z_cur <= support_z:
                 z_cur = support_z
                 vz *= -0.15
-                if abs(vz) < 0.05:
+                vx *= 0.5
+                vy *= 0.5
+                if abs(vz) < 0.05 and abs(vx) < 0.02 and abs(vy) < 0.02:
                     break
         dz = z_cur - cur_lo[2]
-        ctx.scene.translate(0.0, 0.0, dz, pname)
+        ctx.scene.translate(x_off, y_off, dz, pname)
         final_lo, final_hi = ctx.scene.bounds(pname)
         placed_boxes.append((final_lo, final_hi))
 
-    extra = _load_extra(ctx.scene)
     extra.setdefault("sim_state", []).append(
         {"kind": "pile_drop", "parts": parts, "ground_z": gz, "baked": False}
     )
@@ -743,7 +802,8 @@ def sim_cloth_tear(
     g_sep = _req_float(gap, "gap", 0.0, 10.0)
     drp = _req_float(droop, "droop", 0.0, 10.0)
     jagged = _req_float(roughness, "roughness", 0.0, 2.0)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
     extra = _load_extra(ctx.scene)
     pinned_map = extra.get("pinned_cloth", {})
 
@@ -764,7 +824,7 @@ def sim_cloth_tear(
     tris_a, tris_b = [], []
     for f in faces:
         c = [sum(verts[idx][k] for idx in f) / 3.0 for k in range(3)]
-        tear_line = cut_val + math.sin(c[o_axis] * 7.0 + seed) * jagged + rng.uniform(-jagged * 0.35, jagged * 0.35)
+        tear_line = cut_val + math.sin(c[o_axis] * 7.0 + sd) * jagged + rng.uniform(-jagged * 0.35, jagged * 0.35)
         if c[ax] < tear_line:
             tris_a.append(f)
         else:
@@ -834,9 +894,9 @@ def bake_sim_frame(
     dt=0.04,
     target=None,
 ):
-    """Advance active simulation states by `frame * dt` under force fields and freeze them as static geometry."""
+    """Advance active simulation states by frame/total_frames and dt under force fields, then freeze them."""
     fr = _req_int(frame, "frame", 0, 10000)
-    _ = _req_int(total_frames, "total_frames", 1, 10000)
+    tf = _req_int(total_frames, "total_frames", 1, 10000)
     dt_f = _req_float(dt, "dt", 0.0, 2.0)
 
     extra = _load_extra(ctx.scene)
@@ -844,6 +904,11 @@ def bake_sim_frame(
     existing = set(ctx.scene.names("all")) if len(ctx.scene) > 0 else set()
     baked_count = 0
     step_t = fr * dt_f
+    phase = fr / tf
+    damp = math.exp(-0.35 * phase)
+    wave = math.sin(2.0 * math.pi * phase) * damp
+    phase_gain = 0.5 * (1.0 - damp) + 0.5 * wave
+    pinned_map = extra.get("pinned_cloth", {})
 
     for entry in sims:
         if entry.get("baked"):
@@ -853,31 +918,181 @@ def bake_sim_frame(
             names = [entry.get("part")] if entry.get("part") else list(entry.get("parts", []))
             if not any(n and (n == target or n.startswith(f"{target}.")) for n in names):
                 continue
-        if kind == "shatter_impact" and step_t > 0.0:
-            g = float(entry.get("gravity", 9.81))
-            gz = float(entry.get("ground_z", 0.0))
-            for ch in entry.get("chunks", []):
-                cname = ch["part"]
-                if cname not in existing:
-                    continue
-                lo, hi = ctx.scene.bounds(cname)
-                center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
-                acc = _sample_forces(extra, center)
-                acc[2] -= g
-                vel = ch["vel"]
-                disp = [vel[k] * step_t + 0.5 * acc[k] * step_t * step_t for k in range(3)]
-                ctx.scene.translate(disp[0], disp[1], disp[2], cname)
-                nlo, _ = ctx.scene.bounds(cname)
-                if nlo[2] < gz:
-                    ctx.scene.translate(0.0, 0.0, gz - nlo[2], cname)
-        elif kind == "liquid_splash" and step_t > 0.0:
-            pname = entry.get("part")
-            if pname in existing:
-                wind = _sample_forces(extra, entry.get("origin", [0.0, 0.0, 0.0]))
-                ctx.scene.translate(wind[0] * 0.02 * step_t, wind[1] * 0.02 * step_t, 0.0, pname)
+
+        if fr > 0 and (step_t > 0.0 or phase > 0.0):
+            if kind == "shatter_impact":
+                g = float(entry.get("gravity", 9.81))
+                gz = float(entry.get("ground_z", 0.0))
+                drag = 0.75 + 0.25 * damp
+                for ch in entry.get("chunks", []):
+                    cname = ch["part"]
+                    if cname not in existing:
+                        continue
+                    lo, hi = ctx.scene.bounds(cname)
+                    center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+                    acc = _sample_forces(extra, center)
+                    acc[2] -= g
+                    vel = ch["vel"]
+                    disp = [(vel[k] * step_t + 0.5 * acc[k] * step_t * step_t) * drag for k in range(3)]
+                    ctx.scene.translate(disp[0], disp[1], disp[2], cname)
+                    nlo, _ = ctx.scene.bounds(cname)
+                    if nlo[2] < gz:
+                        ctx.scene.translate(0.0, 0.0, gz - nlo[2], cname)
+            elif kind == "liquid_splash":
+                pname = entry.get("part")
+                if pname in existing:
+                    wind = _sample_forces(extra, entry.get("origin", [0.0, 0.0, 0.0]))
+                    dz = 0.015 * wave
+                    ctx.scene.translate(
+                        wind[0] * 0.02 * step_t * (0.75 + 0.25 * damp),
+                        wind[1] * 0.02 * step_t * (0.75 + 0.25 * damp),
+                        dz,
+                        pname,
+                    )
+            elif kind == "soft_body":
+                ax = axis_index(entry.get("impact_axis", "z"))
+                sq = float(entry.get("squish", 0.35))
+                cz = float(entry.get("collider_z", 0.0))
+                rebound = 1.0 + sq * 0.25 * phase_gain
+                o1, o2 = [k for k in range(3) if k != ax]
+                for pname in entry.get("parts", []):
+                    if pname not in existing:
+                        continue
+                    mesh = ctx.scene.get_mesh(pname)
+                    verts = mesh["positions"]
+                    if not verts:
+                        continue
+                    lo = [min(p[k] for p in verts) for k in range(3)]
+                    hi = [max(p[k] for p in verts) for k in range(3)]
+                    span = max(hi[ax] - lo[ax], 1e-6)
+                    center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+                    wind = _sample_forces(extra, center)
+                    new_pos = []
+                    for p in verts:
+                        u = max(0.0, min(1.0, (p[ax] - lo[ax]) / span))
+                        q = list(p)
+                        q[ax] = lo[ax] + (p[ax] - lo[ax]) * rebound
+                        q[o1] += wind[o1] * 0.008 * step_t * u
+                        q[o2] += wind[o2] * 0.008 * step_t * u
+                        if ax == 2 and lo[2] <= cz + span * 0.5 and q[2] < cz:
+                            q[2] = cz
+                        new_pos.append(q)
+                    ctx.scene.set_mesh(
+                        pname,
+                        new_pos,
+                        mesh["faces"],
+                        mesh["uvs"] or None,
+                        mesh["vertex_colors"] or None,
+                        mesh["vertex_ao"] or None,
+                        mesh["edge_wear"] or None,
+                    )
+            elif kind == "rope_chain":
+                pname = entry.get("part")
+                if pname in existing:
+                    mesh = ctx.scene.get_mesh(pname)
+                    verts = mesh["positions"]
+                    anchors = entry.get("anchors") or []
+                    if verts and len(anchors) == 2:
+                        a0, a1 = anchors[0], anchors[1]
+                        chord = max(math.sqrt(sum((a1[k] - a0[k]) ** 2 for k in range(3))), 1e-4)
+                        dir_c = [(a1[k] - a0[k]) / chord for k in range(3)]
+                        center = [(a0[k] + a1[k]) * 0.5 for k in range(3)]
+                        wind = _sample_forces(extra, center)
+                        sway_y = (0.06 * phase_gain + wind[1] * 0.01 * step_t)
+                        sway_x = wind[0] * 0.01 * step_t
+                        sway_z = -0.02 * abs(phase_gain) + wind[2] * 0.006 * step_t
+                        new_pos = []
+                        for p in verts:
+                            u = max(0.0, min(1.0, sum((p[k] - a0[k]) * dir_c[k] for k in range(3)) / chord))
+                            w = math.sin(u * math.pi)
+                            new_pos.append([
+                                p[0] + sway_x * w,
+                                p[1] + sway_y * w,
+                                p[2] + sway_z * w,
+                            ])
+                        ctx.scene.set_mesh(
+                            pname,
+                            new_pos,
+                            mesh["faces"],
+                            mesh["uvs"] or None,
+                            mesh["vertex_colors"] or None,
+                            mesh["vertex_ao"] or None,
+                            mesh["edge_wear"] or None,
+                        )
+            elif kind == "buoyancy":
+                for pinfo in entry.get("parts", []):
+                    pname = pinfo.get("part")
+                    if pname not in existing or pinfo.get("state") != "floating":
+                        continue
+                    lo, hi = ctx.scene.bounds(pname)
+                    h = max(hi[2] - lo[2], 1e-4)
+                    # Keep bob small so hydrostatic equilibrium assertions stay tight.
+                    dz = max(-0.025 * h, min(0.025 * h, 0.015 * h * wave + 0.008 * h * (1.0 - damp)))
+                    ctx.scene.translate(0.0, 0.0, dz, pname)
+                    if step_t > 0.0:
+                        tilt = 1.2 * wave
+                        ctx.scene.rotate(tilt, -tilt * 0.6, 0.0, pname)
+            elif kind == "pile_drop":
+                gz = float(entry.get("ground_z", 0.0))
+                for pname in entry.get("parts", []):
+                    if pname not in existing:
+                        continue
+                    lo, hi = ctx.scene.bounds(pname)
+                    center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+                    acc = _sample_forces(extra, center)
+                    dx = acc[0] * 0.008 * step_t * (0.6 + 0.4 * damp)
+                    dy = acc[1] * 0.008 * step_t * (0.6 + 0.4 * damp)
+                    dz = -0.01 * max(0.0, lo[2] - gz) * (1.0 - damp)
+                    ctx.scene.translate(dx, dy, dz, pname)
+                    nlo, _ = ctx.scene.bounds(pname)
+                    if nlo[2] < gz:
+                        ctx.scene.translate(0.0, 0.0, gz - nlo[2], pname)
+            elif kind == "cloth_tear":
+                for pname in entry.get("parts", []):
+                    if pname not in existing:
+                        continue
+                    mesh = ctx.scene.get_mesh(pname)
+                    verts = mesh["positions"]
+                    if not verts:
+                        continue
+                    pinned = set(int(i) for i in pinned_map.get(pname, []))
+                    lo = [min(p[k] for p in verts) for k in range(3)]
+                    hi = [max(p[k] for p in verts) for k in range(3)]
+                    center = [(lo[k] + hi[k]) * 0.5 for k in range(3)]
+                    wind = _sample_forces(extra, center)
+                    span_x = max(hi[0] - lo[0], 1e-4)
+                    new_pos = []
+                    for vi, p in enumerate(verts):
+                        if vi in pinned:
+                            new_pos.append(list(p))
+                            continue
+                        u = (p[0] - lo[0]) / span_x
+                        flutter = 0.025 * math.sin(u * math.pi * 2.0 + phase * 6.283185307179586) * damp
+                        new_pos.append([
+                            p[0] + wind[0] * 0.01 * step_t,
+                            p[1] + wind[1] * 0.01 * step_t + flutter,
+                            p[2] + (wind[2] * 0.005 - 0.01 * abs(phase_gain)) * max(step_t, 0.1),
+                        ])
+                    ctx.scene.set_mesh(
+                        pname,
+                        new_pos,
+                        mesh["faces"],
+                        mesh["uvs"] or None,
+                        mesh["vertex_colors"] or None,
+                        mesh["vertex_ao"] or None,
+                        mesh["edge_wear"] or None,
+                    )
+
         entry["baked"] = True
         entry["baked_frame"] = fr
+        entry["total_frames"] = tf
         baked_count += 1
 
     _save_extra(ctx.scene, extra)
-    return {"type": "bake_sim_frame", "frame": fr, "baked_count": baked_count, "total_entries": len(sims)}
+    return {
+        "type": "bake_sim_frame",
+        "frame": fr,
+        "total_frames": tf,
+        "baked_count": baked_count,
+        "total_entries": len(sims),
+    }

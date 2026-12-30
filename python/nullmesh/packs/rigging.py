@@ -210,7 +210,7 @@ def add_mannequin(
     pose="standing",
     pos=(0, 0, 0),
     color=(0.76, 0.72, 0.68),
-    name="mannequin",
+    name=None,
 ):
     """Add an articulated parented human scale-reference mannequin anchored at `pos`."""
     h = _req_float(height, "height", 0.3, 10.0)
@@ -218,9 +218,12 @@ def add_mannequin(
     col = _req_rgb(color, "color")
     if not isinstance(pose, str) or pose not in _POSE_PRESETS:
         raise ValueError(f"unknown pose {pose!r}; use one of: {', '.join(_POSE_PRESETS)}")
-    existing = set(ctx.scene.names("all")) if len(ctx.scene) > 0 else set()
-    if any(n == name or n.startswith(f"{name}.") for n in existing):
-        raise ValueError(f"name '{name}' is already used")
+    if name is None:
+        name = _unique_name(ctx.scene, "mannequin")
+    else:
+        existing = set(ctx.scene.names("all")) if len(ctx.scene) > 0 else set()
+        if any(n == name or n.startswith(f"{name}.") for n in existing):
+            raise ValueError(f"name '{name}' is already used")
 
     s = h / 1.75
     tmp = Scene()
@@ -615,7 +618,8 @@ def add_fur_shell(
     lo, hi = ctx.scene.bounds(target)
     diag = math.sqrt(sum((hi[k] - lo[k]) ** 2 for k in range(3)))
     fur_len = max(diag * 0.035, 0.02) if length is None else _req_float(length, "length", 0.002, strict_min=True)
-    rng = random.Random(int(seed))
+    sd = _req_int(seed, "seed", -2**31, 2**31 - 1)
+    rng = random.Random(sd)
 
     created = []
     for pname in matched:
@@ -730,8 +734,8 @@ def pin_cloth(
 
 @command("modifier")
 def mirror_pose(ctx, target="mannequin", axis="x"):
-    """Mirror an articulated figure's left/right limb pose across `axis`."""
-    _ = axis_index(axis)
+    """Mirror an articulated figure's limb pose across the plane perpendicular to `axis`."""
+    ax = axis_index(axis)
     extra = _load_extra(ctx.scene)
     cur_pose = extra.get("poses", {}).get(target)
     if not isinstance(cur_pose, dict):
@@ -739,18 +743,26 @@ def mirror_pose(ctx, target="mannequin", axis="x"):
         cur_pose = {k: list(v) for k, v in _POSE_PRESETS["standing"].items()}
 
     def flip_ang(a: list[float]) -> list[float]:
-        # Mirror across YZ plane (axis X): preserve pitch X, negate roll Y and yaw Z.
-        return [a[0], -a[1], -a[2]]
+        # Preserve rotation around `axis` and negate rotations around the other two axes.
+        if ax == 0:  # Mirror across YZ plane (axis X)
+            return [a[0], -a[1], -a[2]]
+        if ax == 1:  # Mirror across XZ plane (axis Y)
+            return [-a[0], a[1], -a[2]]
+        return [-a[0], -a[1], a[2]]  # Mirror across XY plane (axis Z)
 
     mirrored: dict[str, list[float]] = {}
-    for k, v in cur_pose.items():
-        if k.startswith("left_"):
-            rk = "right_" + k[5:]
-            mirrored[k] = flip_ang(cur_pose.get(rk, v))
-        elif k.startswith("right_"):
-            lk = "left_" + k[6:]
-            mirrored[k] = flip_ang(cur_pose.get(lk, v))
-        else:
+    if ax == 0:
+        for k, v in cur_pose.items():
+            if k.startswith("left_"):
+                rk = "right_" + k[5:]
+                mirrored[k] = flip_ang(cur_pose.get(rk, v))
+            elif k.startswith("right_"):
+                lk = "left_" + k[6:]
+                mirrored[k] = flip_ang(cur_pose.get(lk, v))
+            else:
+                mirrored[k] = flip_ang(v)
+    else:
+        for k, v in cur_pose.items():
             mirrored[k] = flip_ang(v)
 
     updated = _apply_pose_dict(ctx.scene, target, mirrored)

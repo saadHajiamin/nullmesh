@@ -44,6 +44,19 @@ pub const GOBO_PATTERNS: &[&str] = &["none", "blinds", "leaves", "grid", "dots"]
 pub const AREA_SHAPES: &[&str] = &["rect", "disc"];
 pub const LUT_PRESETS: &[&str] = &["none", "noir", "matte", "teal_orange", "warm", "cool", "vintage"];
 pub const BACKDROP_MODES: &[&str] = &["cyclorama", "gradient", "solid", "transparent", "starfield"];
+pub const BLEND_MODES: &[&str] = &["none", "height", "slope", "noise", "ao"];
+pub const VIEW_TRANSFORMS: &[&str] = &["Filmic", "ACES", "AgX", "Standard", "Raw"];
+pub const COLOR_LOOKS: &[&str] = &[
+    "None",
+    "Very High Contrast",
+    "High Contrast",
+    "Medium High Contrast",
+    "Base Contrast",
+    "Medium Low Contrast",
+    "Low Contrast",
+    "Very Low Contrast",
+    "Punchy",
+];
 
 pub fn shader_mode_id(mode: &str) -> u32 {
     SHADER_MODES
@@ -73,6 +86,35 @@ pub fn backdrop_mode_id(mode: &str) -> f32 {
         .unwrap_or(0) as f32
 }
 
+pub fn blend_mode_id(mode: &str) -> f32 {
+    BLEND_MODES
+        .iter()
+        .position(|&m| m == mode)
+        .unwrap_or(0) as f32
+}
+
+pub fn view_transform_id(name: &str) -> f32 {
+    match name.to_ascii_lowercase().as_str() {
+        "agx" => 1.0,
+        "standard" => 2.0,
+        "raw" => 3.0,
+        _ => 0.0, // Filmic / ACES
+    }
+}
+
+pub fn color_look_params(name: &str) -> (f32, f32) {
+    match name.to_ascii_lowercase().as_str() {
+        "very high contrast" => (1.55, 1.08),
+        "high contrast" => (1.32, 1.05),
+        "medium high contrast" => (1.18, 1.02),
+        "medium low contrast" => (0.88, 0.96),
+        "low contrast" => (0.76, 0.92),
+        "very low contrast" => (0.62, 0.85),
+        "punchy" => (1.24, 1.28),
+        _ => (1.0, 1.0), // None / Base Contrast
+    }
+}
+
 fn default_clearcoat_roughness() -> f32 {
     0.1
 }
@@ -84,6 +126,33 @@ fn default_subsurface_radius() -> f32 {
 }
 fn default_secondary_color() -> [f32; 3] {
     [0.25, 0.27, 0.30]
+}
+fn default_wear_color() -> [f32; 3] {
+    [0.76, 0.78, 0.80]
+}
+fn default_rust_color() -> [f32; 3] {
+    [0.43, 0.165, 0.045]
+}
+fn default_dust_color() -> [f32; 3] {
+    [0.52, 0.48, 0.42]
+}
+fn default_outline_color() -> [f32; 3] {
+    [0.02, 0.02, 0.03]
+}
+fn default_triplanar_blend() -> f32 {
+    4.0
+}
+fn default_blend_mode() -> String {
+    "none".to_string()
+}
+fn default_blend_params() -> [f32; 4] {
+    [0.5, 0.15, 2.0, 1.0]
+}
+fn default_view_transform() -> String {
+    "Filmic".to_string()
+}
+fn default_color_look() -> String {
+    "None".to_string()
 }
 fn default_shader_mode() -> String {
     "pbr".to_string()
@@ -216,21 +285,63 @@ pub struct Material {
     pub snow_amount: f32,
     #[serde(default)]
     pub wetness: f32,
+    // P6-V dedicated overlay/outline color slots (preserving secondary_color for procedural shaders)
+    #[serde(default = "default_wear_color")]
+    pub wear_color: [f32; 3],
+    #[serde(default = "default_rust_color")]
+    pub rust_color: [f32; 3],
+    #[serde(default = "default_dust_color")]
+    pub dust_color: [f32; 3],
+    #[serde(default = "default_outline_color")]
+    pub outline_color: [f32; 3],
+    // Phase 7 textures, decals, triplanar mapping, and single-level material blending
+    #[serde(default)]
+    pub albedo_tex_path: Option<String>,
+    #[serde(default)]
+    pub roughness_tex_path: Option<String>,
+    #[serde(default)]
+    pub metallic_tex_path: Option<String>,
+    #[serde(default)]
+    pub normal_tex_path: Option<String>,
+    #[serde(default = "default_one_f32")]
+    pub normal_strength: f32,
+    #[serde(default)]
+    pub tex_alpha_cutout: bool,
+    #[serde(default)]
+    pub triplanar_enabled: bool,
+    #[serde(default = "default_one_f32")]
+    pub triplanar_scale: f32,
+    #[serde(default = "default_triplanar_blend")]
+    pub triplanar_blend: f32,
+    #[serde(default = "default_blend_mode")]
+    pub blend_mode: String,
+    #[serde(default = "default_blend_params")]
+    pub blend_params: [f32; 4],
+    #[serde(default)]
+    pub blend_material: Option<Box<Material>>,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuMaterial {
-    pub base_color_metallic: [f32; 4],
-    pub emissive_roughness: [f32; 4],
-    pub opt_params: [f32; 4],
-    pub clear_sss: [f32; 4],
-    pub sss_color_aniso: [f32; 4],
-    pub secondary_aniso_rot: [f32; 4],
-    pub shader_info: [f32; 4],
-    pub shader_params: [f32; 4],
-    pub weather_a: [f32; 4],
-    pub weather_b: [f32; 4],
+    pub base_color_metallic: [f32; 4], // [0]
+    pub emissive_roughness: [f32; 4],  // [1]
+    pub opt_params: [f32; 4],          // [2]
+    pub clear_sss: [f32; 4],           // [3]
+    pub sss_color_aniso: [f32; 4],     // [4]
+    pub secondary_aniso_rot: [f32; 4], // [5]
+    pub shader_info: [f32; 4],         // [6]
+    pub shader_params: [f32; 4],       // [7]
+    pub weather_a: [f32; 4],           // [8]
+    pub weather_b: [f32; 4],           // [9]  snow, wetness, is_shadow_catcher, is_holdout
+    pub wear_color_pad: [f32; 4],      // [10]
+    pub rust_color_pad: [f32; 4],      // [11]
+    pub dust_color_pad: [f32; 4],      // [12]
+    pub outline_color_pad: [f32; 4],   // [13]
+    pub tex_indices: [f32; 4],         // [14] albedo, roughness, metallic, normal (-1 = none)
+    pub triplanar_params: [f32; 4],    // [15] enabled, scale, blend, normal_strength
+    pub blend_info: [f32; 4],          // [16] blend_mode_id, blend_mat_idx, threshold, softness
+    pub blend_extra: [f32; 4],         // [17] scale, strength, tex_alpha_cutout, 0.0
 }
 
 impl Default for Material {
@@ -265,6 +376,22 @@ impl Default for Material {
             dust_amount: 0.0,
             snow_amount: 0.0,
             wetness: 0.0,
+            wear_color: default_wear_color(),
+            rust_color: default_rust_color(),
+            dust_color: default_dust_color(),
+            outline_color: default_outline_color(),
+            albedo_tex_path: None,
+            roughness_tex_path: None,
+            metallic_tex_path: None,
+            normal_tex_path: None,
+            normal_strength: 1.0,
+            tex_alpha_cutout: false,
+            triplanar_enabled: false,
+            triplanar_scale: 1.0,
+            triplanar_blend: default_triplanar_blend(),
+            blend_mode: default_blend_mode(),
+            blend_params: default_blend_params(),
+            blend_material: None,
         }
     }
 }
@@ -312,6 +439,34 @@ impl Material {
             shader_params: self.shader_params,
             weather_a: [self.edge_wear, self.grime, self.rust, self.dust_amount],
             weather_b: [self.snow_amount, self.wetness, 0.0, 0.0],
+            wear_color_pad: [self.wear_color[0], self.wear_color[1], self.wear_color[2], 0.0],
+            rust_color_pad: [self.rust_color[0], self.rust_color[1], self.rust_color[2], 0.0],
+            dust_color_pad: [self.dust_color[0], self.dust_color[1], self.dust_color[2], 0.0],
+            outline_color_pad: [
+                self.outline_color[0],
+                self.outline_color[1],
+                self.outline_color[2],
+                0.0,
+            ],
+            tex_indices: [-1.0, -1.0, -1.0, -1.0],
+            triplanar_params: [
+                if self.triplanar_enabled { 1.0 } else { 0.0 },
+                self.triplanar_scale,
+                self.triplanar_blend,
+                self.normal_strength,
+            ],
+            blend_info: [
+                blend_mode_id(&self.blend_mode),
+                -1.0,
+                self.blend_params[0],
+                self.blend_params[1],
+            ],
+            blend_extra: [
+                self.blend_params[2],
+                self.blend_params[3],
+                if self.tex_alpha_cutout { 1.0 } else { 0.0 },
+                0.0,
+            ],
         }
     }
 
@@ -586,6 +741,104 @@ impl Material {
                 let x = parse_f32(v, key)?;
                 validate_unit(x, key)?;
                 *dst = x;
+            }
+        }
+        for (key, dst) in [
+            ("wear_color", &mut self.wear_color),
+            ("rust_color", &mut self.rust_color),
+            ("dust_color", &mut self.dust_color),
+            ("outline_color", &mut self.outline_color),
+        ] {
+            if let Some(v) = obj.get(key) {
+                let c = parse_vec3_f32(v, key)?;
+                validate_color(c, key)?;
+                *dst = c;
+            }
+        }
+        for (key, dst) in [
+            ("albedo_tex_path", &mut self.albedo_tex_path),
+            ("roughness_tex_path", &mut self.roughness_tex_path),
+            ("metallic_tex_path", &mut self.metallic_tex_path),
+            ("normal_tex_path", &mut self.normal_tex_path),
+        ] {
+            if let Some(v) = obj.get(key) {
+                if v.is_null() {
+                    *dst = None;
+                } else {
+                    let p = v.as_str().ok_or_else(|| format!("{key} must be a string or null"))?;
+                    if p.is_empty() {
+                        *dst = None;
+                    } else {
+                        crate::wgpu_render::validate_material_texture(p)?;
+                        *dst = Some(p.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(v) = obj.get("normal_strength") {
+            let x = parse_f32(v, "normal_strength")?;
+            if !(x.is_finite() && (0.0..=10.0).contains(&x)) {
+                return Err(format!("normal_strength must be in 0..=10, got {x:?}"));
+            }
+            self.normal_strength = x;
+        }
+        if let Some(v) = obj.get("tex_alpha_cutout") {
+            self.tex_alpha_cutout = v.as_bool().ok_or("tex_alpha_cutout must be a bool")?;
+        }
+        if let Some(v) = obj.get("triplanar_enabled") {
+            self.triplanar_enabled = v.as_bool().ok_or("triplanar_enabled must be a bool")?;
+        }
+        if let Some(v) = obj.get("triplanar_scale") {
+            let x = parse_f32(v, "triplanar_scale")?;
+            if !(x.is_finite() && x > 0.0 && x <= 1000.0) {
+                return Err(format!("triplanar_scale must be in (0, 1000], got {x:?}"));
+            }
+            self.triplanar_scale = x;
+        }
+        if let Some(v) = obj.get("triplanar_blend") {
+            let x = parse_f32(v, "triplanar_blend")?;
+            if !(x.is_finite() && (0.1..=64.0).contains(&x)) {
+                return Err(format!("triplanar_blend must be in 0.1..=64, got {x:?}"));
+            }
+            self.triplanar_blend = x;
+        }
+        if let Some(v) = obj.get("blend_mode") {
+            let s = v.as_str().ok_or("blend_mode must be a string")?.to_ascii_lowercase();
+            if !BLEND_MODES.contains(&s.as_str()) {
+                return Err(format!(
+                    "unknown blend_mode '{s}'; available: {}",
+                    BLEND_MODES.join(", ")
+                ));
+            }
+            self.blend_mode = s;
+        }
+        if let Some(v) = obj.get("blend_params") {
+            let arr = v.as_array().ok_or("blend_params must be a 4-number array")?;
+            if arr.len() != 4 {
+                return Err(format!("blend_params must have 4 elements, got {}", arr.len()));
+            }
+            let mut out = [0.0f32; 4];
+            for (i, item) in arr.iter().enumerate() {
+                let f = parse_f32(item, "blend_params")?;
+                out[i] = f;
+            }
+            self.blend_params = out;
+        }
+        if let Some(v) = obj.get("blend_material") {
+            if v.is_null() {
+                self.blend_material = None;
+            } else if let Some(preset) = v.as_str() {
+                let mut child = Self::from_preset(preset)?;
+                child.blend_material = None;
+                self.blend_material = Some(Box::new(child));
+            } else if let Some(mobj) = v.as_object() {
+                let mut child = Self::default();
+                child.apply_ext_json(mobj)?;
+                // Single-level blending only: drop nested blend_material.
+                child.blend_material = None;
+                self.blend_material = Some(Box::new(child));
+            } else {
+                return Err("blend_material must be a preset string, material object, or null".to_string());
             }
         }
         Ok(())
@@ -980,6 +1233,15 @@ pub struct Lookdev {
     pub backdrop_color_b: [f32; 3],
     #[serde(default = "default_backdrop_seed")]
     pub backdrop_seed: u64,
+    // Phase 7 world sky strength & color management
+    #[serde(default = "default_one_f32")]
+    pub sky_strength: f32,
+    #[serde(default = "default_view_transform")]
+    pub view_transform: String,
+    #[serde(default = "default_color_look")]
+    pub color_look: String,
+    #[serde(default = "default_one_f32")]
+    pub gamma: f32,
 }
 
 impl Default for Lookdev {
@@ -1017,6 +1279,10 @@ impl Default for Lookdev {
             backdrop_color_a: default_backdrop_color_a(),
             backdrop_color_b: default_backdrop_color_b(),
             backdrop_seed: default_backdrop_seed(),
+            sky_strength: 1.0,
+            view_transform: default_view_transform(),
+            color_look: default_color_look(),
+            gamma: 1.0,
         };
         l.apply_light_preset("three_point", None, None).expect("default preset");
         l
@@ -1514,6 +1780,46 @@ impl Lookdev {
         if let Some(v) = obj.get("fog_enabled") {
             self.fog.enabled = v.as_bool().ok_or("fog_enabled must be a bool")?;
         }
+        if let Some(v) = obj.get("sky_strength") {
+            let s = parse_f32(v, "sky_strength")?;
+            if !(s.is_finite() && (0.0..=100.0).contains(&s)) {
+                return Err(format!("sky_strength must be in 0..=100, got {s:?}"));
+            }
+            self.sky_strength = s;
+        }
+        if let Some(v) = obj.get("view_transform") {
+            let raw = v.as_str().ok_or("view_transform must be a string")?;
+            let matched = VIEW_TRANSFORMS
+                .iter()
+                .find(|&&t| t.eq_ignore_ascii_case(raw))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown view_transform '{raw}'; available: {}",
+                        VIEW_TRANSFORMS.join(", ")
+                    )
+                })?;
+            self.view_transform = (*matched).to_string();
+        }
+        if let Some(v) = obj.get("color_look") {
+            let raw = v.as_str().ok_or("color_look must be a string")?;
+            let matched = COLOR_LOOKS
+                .iter()
+                .find(|&&t| t.eq_ignore_ascii_case(raw))
+                .ok_or_else(|| {
+                    format!(
+                        "unknown color_look '{raw}'; available: {}",
+                        COLOR_LOOKS.join(", ")
+                    )
+                })?;
+            self.color_look = (*matched).to_string();
+        }
+        if let Some(v) = obj.get("gamma") {
+            let g = parse_f32(v, "gamma")?;
+            if !(g.is_finite() && (0.1..=5.0).contains(&g)) {
+                return Err(format!("gamma must be in 0.1..=5.0, got {g:?}"));
+            }
+            self.gamma = g;
+        }
         Ok(())
     }
 }
@@ -1803,6 +2109,12 @@ struct PartPayload<'a> {
     face_count: usize,
     bounds: Option<([f64; 3], [f64; 3])>,
     material: &'a Material,
+    visibility: crate::mesh::PartVisibility,
+    shadow_catcher: bool,
+    holdout: bool,
+    shading_mode: &'a str,
+    auto_smooth_angle_deg: f32,
+    material_slots: &'a [Material],
 }
 
 #[derive(Serialize)]
@@ -1842,6 +2154,10 @@ struct RenderPayload<'a> {
     backdrop_color_a: [f32; 3],
     backdrop_color_b: [f32; 3],
     backdrop_seed: u64,
+    sky_strength: f32,
+    view_transform: &'a str,
+    color_look: &'a str,
+    gamma: f32,
 }
 
 pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<String, String> {
@@ -1858,6 +2174,12 @@ pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<S
                     (a.to_array(), b.to_array())
                 }),
                 material: &p.material,
+                visibility: p.visibility,
+                shadow_catcher: p.shadow_catcher,
+                holdout: p.holdout,
+                shading_mode: &p.shading_mode,
+                auto_smooth_angle_deg: p.auto_smooth_angle_deg,
+                material_slots: &p.material_slots,
             })
             .collect(),
         scene_center: center.to_array(),
@@ -1894,6 +2216,10 @@ pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<S
         backdrop_color_a: lookdev.backdrop_color_a,
         backdrop_color_b: lookdev.backdrop_color_b,
         backdrop_seed: lookdev.backdrop_seed,
+        sky_strength: lookdev.sky_strength,
+        view_transform: &lookdev.view_transform,
+        color_look: &lookdev.color_look,
+        gamma: lookdev.gamma,
     };
     serde_json::to_string(&payload).map_err(|e| e.to_string())
 }

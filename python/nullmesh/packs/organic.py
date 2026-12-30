@@ -44,6 +44,31 @@ def _req_rgb(val, label: str = "color") -> list[float]:
     return [_req_float(v, f"{label}[{i}]", 0.0, 100.0) for i, v in enumerate(c)]
 
 
+def _req_seed(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not (-2147483648 <= val <= 2147483647):
+        raise ValueError(f"seed must be an integer between -2147483648 and 2147483647, got {val!r}")
+    return val
+
+
+def _unique_name(scene: Scene, base: str) -> str:
+    existing = set(scene.names("all")) if len(scene) > 0 else set()
+    if base not in existing and not any(n.startswith(f"{base}.") for n in existing):
+        return base
+    i = 2
+    while f"{base}_{i}" in existing or any(n.startswith(f"{base}_{i}.") for n in existing):
+        i += 1
+    return f"{base}_{i}"
+
+
+def _resolve_name(scene: Scene, name, default_base: str) -> str:
+    if name is None:
+        return _unique_name(scene, default_base)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"name must be a non-empty string, got {name!r}")
+    _check_name_free(scene, name)
+    return name
+
+
 def _check_name_free(scene: Scene, name: str) -> None:
     if len(scene) > 0:
         existing = set(scene.names("all"))
@@ -222,7 +247,7 @@ def add_tree(
     levels=3,
     seed=42,
     pos=(0, 0, 0),
-    name="tree",
+    name=None,
 ):
     """Add a procedural branching tree (`pine`, `oak`, or `dead`) anchored at `pos`."""
     if not isinstance(style, str) or style not in ("pine", "oak", "dead"):
@@ -231,8 +256,9 @@ def add_tree(
     lv = _req_int(levels, "levels", 1, 4)
     ox, oy, oz = _req_vec3(pos, "pos")
     trunk_r = h * 0.055 if radius is None else _req_float(radius, "radius", 0.01, strict_min=True)
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "tree")
+    rng = random.Random(sd)
 
     wood_pos: list = []
     wood_faces: list = []
@@ -315,7 +341,7 @@ def add_tree(
         c_part.apply_material("canopy", "matte_clay", fol_col, 0.84, 0.0)
         parts.append(c_part)
         labels.append("canopy")
-    tmp.add_group(parts, name, labels, "tree")
+    tmp.add_group(parts, actual_name, labels, "tree")
     ctx.scene.absorb(tmp)
 
 
@@ -329,7 +355,7 @@ def add_rock(
     seed=42,
     pos=(0, 0, 0),
     color=(0.44, 0.42, 0.39),
-    name="rock",
+    name=None,
 ):
     """Add a faceted boulder or horizontally layered cliff stone seated at `pos`."""
     sz = _req_float(size, "size", 0.05, strict_min=True)
@@ -337,19 +363,20 @@ def add_rock(
     flat = _req_float(flatten, "flatten", 0.2, 2.0)
     ox, oy, oz = _req_vec3(pos, "pos")
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "rock")
 
     segs = {0: 8, 1: 12, 2: 20, 3: 32}[det]
     tmp = Scene()
-    tmp.add_sphere(sz * 0.5, segs, name)
-    mesh = tmp.get_mesh(name)
+    tmp.add_sphere(sz * 0.5, segs, actual_name)
+    mesh = tmp.get_mesh(actual_name)
     new_pos = []
     min_z = float("inf")
     for p in mesh["positions"]:
         ln = math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
         nx, ny, nz = (p[0] / ln, p[1] / ln, p[2] / ln) if ln > 1e-9 else (0.0, 0.0, 1.0)
-        n1 = _noise3(nx * 2.1 + 3.1, ny * 2.1 - 1.7, nz * 2.1 + 0.5, int(seed))
-        n2 = _noise3(nx * 4.7, ny * 4.7, nz * 4.7, int(seed) + 71)
+        n1 = _noise3(nx * 2.1 + 3.1, ny * 2.1 - 1.7, nz * 2.1 + 0.5, sd)
+        n2 = _noise3(nx * 4.7, ny * 4.7, nz * 4.7, sd + 71)
         disp = 0.72 + 0.42 * n1 + 0.16 * n2
         if layered:
             strata = math.sin(nz * 11.0 + n1 * 2.0)
@@ -364,8 +391,9 @@ def add_rock(
         p[0] += ox
         p[1] += oy
         p[2] += oz - min_z
-    tmp.set_mesh(name, new_pos, mesh["faces"])
-    tmp.apply_material(name, "matte_clay", col, 0.89, 0.02)
+    tmp.set_mesh(actual_name, new_pos, mesh["faces"])
+    tmp.set_part_meta(actual_name, tags=["rock", "organic"])
+    tmp.apply_material(actual_name, "matte_clay", col, 0.89, 0.02)
     ctx.scene.absorb(tmp)
 
 
@@ -380,7 +408,7 @@ def add_water_plane(
     resolution=32,
     color=(0.08, 0.28, 0.38),
     seed=42,
-    name="water",
+    name=None,
 ):
     """Add a rippled refractive watertight water surface slab centered at elevation `z`."""
     w = _req_float(size, "size", 0.2, strict_min=True)
@@ -390,7 +418,8 @@ def add_water_plane(
     freq = _req_float(ripple_freq, "ripple_freq", 0.05, 50.0)
     res = _req_int(resolution, "resolution", 4, 128)
     col = _req_rgb(color, "color")
-    _check_name_free(ctx.scene, name)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "water")
 
     slab_t = max(0.12, amp * 3.0)
     base_z = z0 - slab_t
@@ -401,15 +430,15 @@ def add_water_plane(
         for i in range(cols):
             x = (i / res - 0.5) * w
             rip = (
-                0.55 * math.sin(x * freq + y * freq * 0.45 + seed * 0.13)
-                + 0.30 * math.cos(y * freq * 1.35 - x * freq * 0.3 + seed * 0.29)
-                + 0.15 * (_noise2(x * freq * 0.8, y * freq * 0.8, int(seed)) * 2.0 - 1.0)
+                0.55 * math.sin(x * freq + y * freq * 0.45 + sd * 0.13)
+                + 0.30 * math.cos(y * freq * 1.35 - x * freq * 0.3 + sd * 0.29)
+                + 0.15 * (_noise2(x * freq * 0.8, y * freq * 0.8, sd) * 2.0 - 1.0)
             )
             heights.append(z0 + amp * rip)
     tmp = Scene()
-    tmp.add_terrain_mesh(w, d, res, res, heights, base_z, name)
+    tmp.add_terrain_mesh(w, d, res, res, heights, base_z, actual_name)
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps(
             {
                 "preset": "glass",
@@ -437,7 +466,7 @@ def add_river_path(
     resolution=32,
     seed=42,
     water=True,
-    name="river",
+    name=None,
 ):
     """Carve a meandering riverbed through a terrain slab, optionally adding a water surface."""
     w = _req_float(width, "width", 1.0, strict_min=False)
@@ -446,12 +475,13 @@ def add_river_path(
     meand = _req_float(meander, "meander", 0.0, w * 0.6)
     cd = _req_float(carve_depth, "carve_depth", 0.05, 10.0)
     res = _req_int(resolution, "resolution", 6, 128)
-    _check_name_free(ctx.scene, name)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "river")
 
     base_h = cd + 0.55
     cols = res + 1
     heights = []
-    phase = (int(seed) % 97) * 0.17
+    phase = (sd % 97) * 0.17
     for j in range(cols):
         v = j / res
         y = (v - 0.5) * d
@@ -462,7 +492,7 @@ def add_river_path(
             dist = abs(x - center_x)
             bank_t = max(0.0, min(1.0, dist / max(rw * 0.65, 1e-4)))
             carve = (1.0 - _smoothstep(bank_t)) * cd
-            hill = _fbm2(u * 2.8, v * 2.8, int(seed)) * 0.45 * _smoothstep(bank_t)
+            hill = _fbm2(u * 2.8, v * 2.8, sd) * 0.45 * _smoothstep(bank_t)
             heights.append(base_h - carve + hill)
 
     tmp = Scene()
@@ -488,10 +518,10 @@ def add_river_path(
                 }
             ),
         )
-        tmp.add_group([bed_s, wat_s], name, ["bed", "water"], "river")
+        tmp.add_group([bed_s, wat_s], actual_name, ["bed", "water"], "river")
     else:
-        tmp.add_terrain_mesh(w, d, res, res, heights, 0.0, name)
-        tmp.apply_material(name, "matte_clay", [0.32, 0.30, 0.24], 0.9, 0.0)
+        tmp.add_terrain_mesh(w, d, res, res, heights, 0.0, actual_name)
+        tmp.apply_material(actual_name, "matte_clay", [0.32, 0.30, 0.24], 0.9, 0.0)
     ctx.scene.absorb(tmp)
 
 
@@ -505,7 +535,7 @@ def add_sand_dunes(
     wind_deg=25.0,
     ridge_sharpness=1.6,
     seed=42,
-    name="dunes",
+    name=None,
 ):
     """Add wind-sculpted desert sand dunes with sharp sinuous ridges."""
     w = _req_float(size, "size", 0.5, strict_min=False)
@@ -514,7 +544,8 @@ def add_sand_dunes(
     res = _req_int(resolution, "resolution", 6, 128)
     ang = math.radians(_req_float(wind_deg, "wind_deg", -360.0, 360.0))
     sharp = _req_float(ridge_sharpness, "ridge_sharpness", 0.5, 4.0)
-    _check_name_free(ctx.scene, name)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "dunes")
 
     ca, sa = math.cos(ang), math.sin(ang)
     cols = res + 1
@@ -525,15 +556,15 @@ def add_sand_dunes(
             u = i / res - 0.5
             rx = u * ca - v * sa
             ry = u * sa + v * ca
-            warp = (_fbm2(rx * 2.2 + 1.3, ry * 2.2 - 0.8, int(seed)) - 0.5) * 0.65
+            warp = (_fbm2(rx * 2.2 + 1.3, ry * 2.2 - 0.8, sd) - 0.5) * 0.65
             ridge = 1.0 - abs(math.sin((rx * 2.8 + warp) * math.pi))
             ridge = ridge ** sharp
             ripple = 0.08 * math.sin((rx * 22.0 + warp * 4.0) * math.pi)
             heights.append(0.45 + max(0.0, ridge + ripple * 0.4) * h)
 
     tmp = Scene()
-    tmp.add_terrain_mesh(w, d, res, res, heights, 0.0, name)
-    tmp.apply_material(name, "matte_clay", [0.80, 0.67, 0.46], 0.90, 0.0)
+    tmp.add_terrain_mesh(w, d, res, res, heights, 0.0, actual_name)
+    tmp.apply_material(actual_name, "matte_clay", [0.80, 0.67, 0.46], 0.90, 0.0)
     ctx.scene.absorb(tmp)
 
 
@@ -547,7 +578,7 @@ def add_crystals(
     color=(0.45, 0.78, 1.0),
     seed=42,
     pos=(0, 0, 0),
-    name="crystals",
+    name=None,
 ):
     """Add a cluster of tilted hexagonal mineral crystals with pointed terminations."""
     n = _req_int(count, "count", 1, 40)
@@ -556,8 +587,9 @@ def add_crystals(
     sp = _req_float(spread, "spread", 0.0, 20.0)
     col = _req_rgb(color, "color")
     ox, oy, oz = _req_vec3(pos, "pos")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "crystals")
+    rng = random.Random(sd)
 
     c_pos: list = []
     c_faces: list = []
@@ -579,9 +611,9 @@ def add_crystals(
         _append_lathed_solid(c_pos, c_faces, (cx, cy, oz - r_i * 0.15), axis, profile, sides=6)
 
     tmp = Scene()
-    tmp.add_mesh(name, c_pos, c_faces, tags=["crystals", "organic"])
+    tmp.add_mesh(actual_name, c_pos, c_faces, tags=["crystals", "organic"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps(
             {
                 "preset": "glass",
@@ -608,7 +640,7 @@ def add_mushrooms(
     color=(0.76, 0.22, 0.16),
     seed=42,
     pos=(0, 0, 0),
-    name="mushrooms",
+    name=None,
 ):
     """Add a procedural cluster of organic mushrooms with curved stems and domed caps."""
     n = _req_int(count, "count", 1, 40)
@@ -617,8 +649,9 @@ def add_mushrooms(
     sp = _req_float(spread, "spread", 0.0, 20.0)
     col = _req_rgb(color, "color")
     ox, oy, oz = _req_vec3(pos, "pos")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "mushrooms")
+    rng = random.Random(sd)
 
     stem_pos: list = []
     stem_faces: list = []
@@ -671,7 +704,7 @@ def add_mushrooms(
             }
         ),
     )
-    tmp.add_group([st_s, cp_s], name, ["stems", "caps"], "mushrooms")
+    tmp.add_group([st_s, cp_s], actual_name, ["stems", "caps"], "mushrooms")
     ctx.scene.absorb(tmp)
 
 
@@ -685,7 +718,7 @@ def add_coral(
     color=(0.92, 0.38, 0.32),
     seed=42,
     pos=(0, 0, 0),
-    name="coral",
+    name=None,
 ):
     """Add organic branching reef coral or cellular brain-coral dome formations."""
     if not isinstance(style, str) or style not in ("branching", "lattice"):
@@ -695,8 +728,9 @@ def add_coral(
     r = _req_float(radius, "radius", 0.01, strict_min=True)
     col = _req_rgb(color, "color")
     ox, oy, oz = _req_vec3(pos, "pos")
-    _check_name_free(ctx.scene, name)
-    rng = random.Random(int(seed))
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "coral")
+    rng = random.Random(sd)
 
     c_pos: list = []
     c_faces: list = []
@@ -727,7 +761,7 @@ def add_coral(
         for p in dm["positions"]:
             x, y, z = p[0], p[1], p[2] * 0.72
             ridge = 0.88 + 0.16 * math.sin(x * 18.0 + math.sin(y * 14.0) * 1.8) * math.cos(z * 16.0)
-            ridge += 0.08 * _noise3(x * 9.0, y * 9.0, z * 9.0, int(seed))
+            ridge += 0.08 * _noise3(x * 9.0, y * 9.0, z * 9.0, sd)
             np = [x * ridge, y * ridge, z * ridge]
             min_z = min(min_z, np[2])
             new_pos.append(np)
@@ -738,9 +772,9 @@ def add_coral(
         c_pos, c_faces = new_pos, dm["faces"]
 
     tmp = Scene()
-    tmp.add_mesh(name, c_pos, c_faces, tags=["coral", "organic"])
+    tmp.add_mesh(actual_name, c_pos, c_faces, tags=["coral", "organic"])
     tmp.set_material_ext(
-        name,
+        actual_name,
         json.dumps({"preset": "matte_clay", "base_color": col, "roughness": 0.76, "subsurface": 0.22, "subsurface_color": col}),
     )
     ctx.scene.absorb(tmp)
@@ -756,7 +790,7 @@ def add_ice_sheet(
     z=0.0,
     resolution=24,
     seed=42,
-    name="ice_sheet",
+    name=None,
 ):
     """Add a cracked translucent frozen ice sheet slab at elevation `z`."""
     w = _req_float(size, "size", 0.2, strict_min=True)
@@ -765,7 +799,8 @@ def add_ice_sheet(
     n_cracks = _req_int(cracks, "cracks", 0, 32)
     z0 = _req_float(z, "z")
     res = _req_int(resolution, "resolution", 6, 128)
-    _check_name_free(ctx.scene, name)
+    sd = _req_seed(seed)
+    actual_name = _resolve_name(ctx.scene, name, "ice_sheet")
 
     cols = res + 1
     heights = []
@@ -773,11 +808,11 @@ def add_ice_sheet(
         v = j / res
         for i in range(cols):
             u = i / res
-            bump = (_fbm2(u * 4.5, v * 4.5, int(seed)) - 0.5) * th * 0.25
+            bump = (_fbm2(u * 4.5, v * 4.5, sd) - 0.5) * th * 0.25
             heights.append(z0 + bump)
     tmp = Scene()
     slab_s = Scene()
-    slab_name = "slab" if n_cracks > 0 else name
+    slab_name = "slab" if n_cracks > 0 else actual_name
     slab_s.add_terrain_mesh(w, d, res, res, heights, z0 - th, slab_name)
     slab_s.set_material_ext(
         slab_name,
@@ -796,7 +831,7 @@ def add_ice_sheet(
     )
 
     if n_cracks > 0:
-        rng = random.Random(int(seed) + 19)
+        rng = random.Random(sd + 19)
         cp: list = []
         cf: list = []
         for _ in range(n_cracks):
@@ -818,7 +853,7 @@ def add_ice_sheet(
             "cracks",
             json.dumps({"preset": "ceramic_white", "base_color": [0.92, 0.97, 1.0], "roughness": 0.25, "role": "fx"}),
         )
-        tmp.add_group([slab_s, cr_s], name, ["slab", "cracks"], "ice_sheet")
+        tmp.add_group([slab_s, cr_s], actual_name, ["slab", "cracks"], "ice_sheet")
         ctx.scene.absorb(tmp)
     else:
         ctx.scene.absorb(slab_s)
@@ -839,13 +874,14 @@ def add_starfield(
     rad = _req_float(radius, "radius", 2.0, 5000.0)
     ca = _req_rgb(color_a, "color_a")
     cb = _req_rgb(color_b, "color_b")
+    sd = _req_seed(seed)
     ctx.scene.set_lookdev_ext(
         json.dumps(
             {
                 "backdrop_mode": "starfield",
                 "backdrop_color_a": ca,
                 "backdrop_color_b": cb,
-                "backdrop_seed": int(seed) if not isinstance(seed, bool) else 42,
+                "backdrop_seed": sd,
             }
         )
     )
@@ -853,7 +889,7 @@ def add_starfield(
         existing = set(ctx.scene.names("all")) if len(ctx.scene) > 0 else set()
         if name in existing:
             ctx.scene.remove_part(name)
-        rng = random.Random(int(seed))
+        rng = random.Random(sd)
         golden = math.pi * (3.0 - math.sqrt(5.0))
         pos: list = []
         faces: list = []

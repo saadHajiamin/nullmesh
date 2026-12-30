@@ -85,12 +85,12 @@ def _validate_name(name, expected_stem: str | None = None) -> str:
         raise NullMeshError(
             f"macro name '{name}' does not match filename '{expected_stem}.yaml'"
         )
-    if name in COMMANDS:
-        raise NullMeshError(f"macro name '{name}' cannot shadow core command '{name}'")
     if name in PACKS:
         raise NullMeshError(
             f"macro name '{name}' cannot shadow pack command '{name}' (pack '{PACKS[name]}')"
         )
+    if name in COMMANDS:
+        raise NullMeshError(f"macro name '{name}' cannot shadow core command '{name}'")
     return name
 
 

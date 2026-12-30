@@ -46,6 +46,7 @@ PACK_EXPECTATIONS = {
     "pipeline": [
         "batch_variants", "swap_asset", "randomize_seed", "bake_lighting", "compress_glb",
         "export_usd", "export_fbx", "render_alpha_sticker", "save_checkpoint", "diff_scenes",
+        "load_checkpoint",
     ],
 }
 
@@ -54,7 +55,7 @@ ALL_66 = [(pack, cmd) for pack, cmds in PACK_EXPECTATIONS.items() for cmd in cmd
 
 @pytest.fixture
 def sim_registry(monkeypatch):
-    """Register all 66 P6-M3 pack commands into registry.PACKS without editing registry.py."""
+    """Register all P6-M3 + pipeline Phase 7 pack commands into registry.PACKS."""
     for pack, cmd in ALL_66:
         monkeypatch.setitem(registry.PACKS, cmd, pack)
         importlib.import_module(f"nullmesh.packs.{pack}")
@@ -82,7 +83,7 @@ def _read_png_ihdr(path: Path) -> tuple[int, int, int, int]:
 # ---------------------------------------------------------------------------
 
 def test_all_66_commands_module_ownership_and_count(sim_registry):
-    assert len(ALL_66) == 66
+    assert len(ALL_66) == 67  # 66 Phase 6 + load_checkpoint (Phase 7)
     for pack, expected in PACK_EXPECTATIONS.items():
         importlib.import_module(f"nullmesh.packs.{pack}")
         actual = {

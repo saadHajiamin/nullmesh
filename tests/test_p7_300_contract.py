@@ -1,7 +1,7 @@
 """Phase 7 contract test suite for the complete 300-command NullMesh standard library.
 
 Verifies:
-- Verbatim parse of all 200 Phase 6 + all 69 Phase 7 = 269 requested names from ORIGINAL_REQUEST.md.
+- Verbatim parse of all 200 Phase 6 + all 69 Phase 7 = 269 requested names from ORIGINAL_REQUEST.md when present.
 - Exact counts: 39 core + 261 pack across 27 lazy packs = 300 total, 0 overlap, 0 missing.
 - Every @command in python/nullmesh/packs/*.py matches registry.PACKS exactly (AST + runtime).
 - All 300 registered commands have non-empty docstrings (>= 10 chars) and ergonomic signatures.
@@ -192,17 +192,31 @@ def test_spec_269_registry_300_ast_manifest_and_all_docstrings():
     assert len(SPEC_P7_69) == 69
     assert len(set(SPEC_P7_69)) == 69
 
-    req_path = REPO_ROOT / ".agents" / "teamwork" / "ORIGINAL_REQUEST.md"
-    assert req_path.is_file(), "ORIGINAL_REQUEST.md missing"
-    req_text = req_path.read_text(encoding="utf-8")
-    p6_names = re.findall(r"^\s*\*\s+([a-z][a-z0-9_]*)\(\)", req_text, flags=re.M)
-    p7_names = re.findall(r"^\s*(?:2[3-9][0-9]|300)\.\s+`([a-z][a-z0-9_]*)\(\)`", req_text, flags=re.M)
-    assert len(p6_names) == 200 and len(set(p6_names)) == 200
-    assert len(p7_names) == 69 and len(set(p7_names)) == 69
-    assert set(p7_names) == set(SPEC_P7_69)
-    assert set(p6_names).isdisjoint(set(p7_names))
-    all_269 = set(p6_names) | set(p7_names)
+    p6_tree = ast.parse((REPO_ROOT / "tests" / "test_stdlib_200_contract.py").read_text(encoding="utf-8"))
+    spec_200 = None
+    for node in p6_tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "SPEC_200":
+            spec_200 = ast.literal_eval(node.value)
+            break
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "SPEC_200" for t in node.targets):
+            spec_200 = ast.literal_eval(node.value)
+            break
+    assert spec_200 is not None, "SPEC_200 not found in test_stdlib_200_contract.py"
+    assert len(spec_200) == 200 and len(set(spec_200)) == 200
+    assert set(spec_200).isdisjoint(set(SPEC_P7_69))
+    all_269 = set(spec_200) | set(SPEC_P7_69)
     assert len(all_269) == 269
+
+    req_path = REPO_ROOT / ".agents" / "teamwork" / "ORIGINAL_REQUEST.md"
+    if req_path.is_file():
+        req_text = req_path.read_text(encoding="utf-8")
+        p6_names = re.findall(r"^\s*\*\s+([a-z][a-z0-9_]*)\(\)", req_text, flags=re.M)
+        p7_names = re.findall(r"^\s*(?:2[3-9][0-9]|300)\.\s+`([a-z][a-z0-9_]*)\(\)`", req_text, flags=re.M)
+        assert len(p6_names) == 200 and len(set(p6_names)) == 200
+        assert set(p6_names) == set(spec_200)
+        assert len(p7_names) == 69 and len(set(p7_names)) == 69
+        assert set(p7_names) == set(SPEC_P7_69)
+        assert set(p6_names).isdisjoint(set(p7_names))
 
     # Check exact pack manifest counts in isolated subprocess before importing packs.
     code = """

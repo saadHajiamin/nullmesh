@@ -21,6 +21,7 @@ EASING_CURVES = (
     "ease_in_out",
     "cubic_in_out",
     "bounce",
+    "spring",
 )
 
 
@@ -98,6 +99,12 @@ def ease(t: float, curve: str = "ease_in_out") -> float:
             return n1 * x * x + 0.9375
         x -= 2.625 / d1
         return n1 * x * x + 0.984375
+    if curve == "spring":
+        if x <= 0.0:
+            return 0.0
+        if x >= 1.0:
+            return 1.0
+        return 1.0 - math.exp(-6.5 * x) * math.cos(x * math.pi * 4.0)
     raise NullMeshError(f"unknown easing curve {curve!r}; available: {', '.join(EASING_CURVES)}")
 
 
@@ -229,6 +236,58 @@ def animate_spin(
     )
 
 
+def _rotate_vec_rodrigues(v: list[float], axis_u: tuple[float, float, float], angle_rad: float) -> list[float]:
+    c = math.cos(angle_rad)
+    s = math.sin(angle_rad)
+    kx, ky, kz = axis_u
+    vx, vy, vz = v
+    dot = kx * vx + ky * vy + kz * vz
+    cx = ky * vz - kz * vy
+    cy = kz * vx - kx * vz
+    cz = kx * vy - ky * vx
+    return [
+        vx * c + cx * s + kx * dot * (1.0 - c),
+        vy * c + cy * s + ky * dot * (1.0 - c),
+        vz * c + cz * s + kz * dot * (1.0 - c),
+    ]
+
+
+def _rotate_part_about_pivot(
+    scene, part_name: str, pivot: list[float], axis_vec: tuple[float, float, float], angle_deg: float
+) -> None:
+    if abs(angle_deg) <= 1e-9:
+        return
+    ln = math.sqrt(axis_vec[0] ** 2 + axis_vec[1] ** 2 + axis_vec[2] ** 2)
+    if ln <= 1e-12:
+        return
+    axis_u = (axis_vec[0] / ln, axis_vec[1] / ln, axis_vec[2] / ln)
+    rad = math.radians(angle_deg)
+    mesh = scene.get_mesh(part_name)
+    px, py, pz = pivot
+    new_pos = []
+    for p in mesh["positions"]:
+        rel = [p[0] - px, p[1] - py, p[2] - pz]
+        rot = _rotate_vec_rodrigues(rel, axis_u, rad)
+        new_pos.append([rot[0] + px, rot[1] + py, rot[2] + pz])
+    scene.set_mesh(
+        part_name,
+        new_pos,
+        mesh["faces"],
+        mesh["uvs"] or None,
+        mesh["vertex_colors"] or None,
+        mesh["vertex_ao"] or None,
+        mesh["edge_wear"] or None,
+    )
+
+
+def _norm3(v: list[float], fallback: tuple[float, float, float] = (0.5, -0.7, 0.4)) -> list[float]:
+    ln = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if ln <= 1e-12:
+        fl = math.sqrt(fallback[0] ** 2 + fallback[1] ** 2 + fallback[2] ** 2)
+        return [fallback[0] / fl, fallback[1] / fl, fallback[2] / fl]
+    return [v[0] / ln, v[1] / ln, v[2] / ln]
+
+
 def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
     """Build a pure cloned Scene for normalized time `t` in `[0, 1]` without mutating `state`."""
     base_payload = json.loads(state.scene.export_render_payload_json())
@@ -273,8 +332,107 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
             rot[ax] = angle
             frame_scene.rotate(rot[0], rot[1], rot[2], track["target"])
 
+    # Float / hover sinusoidal tracks.
+    for track in motion.get("float_tracks", []):
+        s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
+        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        amp = float(track.get("amplitude", 0.15))
+        cycles = float(track.get("cycles", 1.0))
+        phase_rad = math.radians(float(track.get("phase_deg", 0.0)))
+        ax = axis_index(track.get("axis", "z"))
+        offset = amp * math.sin(local * cycles * 2.0 * math.pi + phase_rad)
+        if abs(offset) > 1e-12:
+            delta = [0.0, 0.0, 0.0]
+            delta[ax] = offset
+            frame_scene.translate(delta[0], delta[1], delta[2], track.get("target", "all"))
+
+    # Bipedal walk cycle tracks (root forward motion + limb swing about pivots + subtle bob).
+    for track in motion.get("walk_tracks", []):
+        s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
+        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        target = track.get("target", "all")
+        dist = float(track.get("distance", 0.0))
+        ax = axis_index(track.get("axis", "y"))
+        steps = float(track.get("steps", 2.0))
+        swing_deg = float(track.get("swing_deg", 28.0))
+        bob_amp = float(track.get("bob_amp", 0.03))
+        phase = local * steps * math.pi
+        swing = math.sin(phase) * swing_deg
+        # Axis perpendicular to forward walk direction (in XY plane) for limb pitch swing.
+        perp_axis = (1.0, 0.0, 0.0) if ax == 1 else (0.0, -1.0, 0.0) if ax == 0 else (1.0, 0.0, 0.0)
+
+        matched = frame_scene.names(target)
+        for part_name in matched:
+            low = part_name.lower()
+            sgn = 0.0
+            if any(tok in low for tok in ("left_leg", "leg_l", "thigh_l", "shin_l", "left_thigh")):
+                sgn = 1.0
+            elif any(tok in low for tok in ("right_leg", "leg_r", "thigh_r", "shin_r", "right_thigh")):
+                sgn = -1.0
+            elif any(tok in low for tok in ("left_arm", "arm_l", "upper_arm_l", "forearm_l")):
+                sgn = -0.8
+            elif any(tok in low for tok in ("right_arm", "arm_r", "upper_arm_r", "forearm_r")):
+                sgn = 0.8
+            if sgn != 0.0 and abs(swing) > 1e-9:
+                meta = frame_scene.get_part_meta(part_name)
+                pivot = meta.get("pivot")
+                if pivot is None:
+                    lo, hi = frame_scene.bounds(part_name)
+                    pivot = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, hi[2]]
+                _rotate_part_about_pivot(frame_scene, part_name, pivot, perp_axis, sgn * swing)
+
+        root_delta = [0.0, 0.0, 0.0]
+        root_delta[ax] = dist * local
+        root_delta[2] += abs(math.sin(phase)) * bob_amp
+        if any(abs(v) > 1e-12 for v in root_delta):
+            frame_scene.translate(root_delta[0], root_delta[1], root_delta[2], target)
+
+    # Idle breathing tracks (chest/torso scale pulse).
+    for track in motion.get("breathe_tracks", []):
+        s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
+        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        amp = float(track.get("amplitude", 0.04))
+        cycles = float(track.get("cycles", 1.0))
+        pulse = math.sin(local * cycles * 2.0 * math.pi)
+        s_xy = max(0.5, 1.0 + amp * pulse)
+        s_z = max(0.5, 1.0 + amp * 0.45 * pulse)
+        target = track.get("target", "all")
+        matched = frame_scene.names(target)
+        chest_parts = [n for n in matched if any(tok in n.lower() for tok in ("torso", "chest", "body"))]
+        to_scale = chest_parts if chest_parts else matched
+        for p_name in to_scale:
+            frame_scene.scale(s_xy, s_xy, s_z, p_name)
+
+    # Kinetic wave tile grid tracks.
+    for track in motion.get("kinetic_wave_tracks", []):
+        s, e = float(track.get("start_t", 0.0)), float(track.get("end_t", 1.0))
+        local = max(0.0, min(1.0, (t - s) / max(e - s, 1e-9)))
+        amp = float(track.get("amplitude", 0.25))
+        wavelength = max(float(track.get("wavelength", 2.0)), 1e-4)
+        cycles = float(track.get("cycles", 1.0))
+        direction = track.get("direction", [1.0, 0.0])
+        dx_d, dy_d = float(direction[0]), float(direction[1])
+        d_len = math.sqrt(dx_d * dx_d + dy_d * dy_d)
+        if d_len > 1e-9:
+            dx_d /= d_len
+            dy_d /= d_len
+        else:
+            dx_d, dy_d = 1.0, 0.0
+        tiles = track.get("tiles") or frame_scene.names(track.get("target", "all"))
+        phase_t = local * cycles * 2.0 * math.pi
+        for tile_name in tiles:
+            lo, hi = frame_scene.bounds(tile_name)
+            cx = (lo[0] + hi[0]) * 0.5
+            cy = (lo[1] + hi[1]) * 0.5
+            proj = cx * dx_d + cy * dy_d
+            dz = amp * math.sin((proj / wavelength) * 2.0 * math.pi - phase_t)
+            if abs(dz) > 1e-12:
+                frame_scene.translate(0.0, 0.0, dz, tile_name)
+
     # Camera track evaluation (uses rest scene bounds to avoid jitter during assemble_parts).
     cam_track = motion.get("camera_track")
+    if cam_track is None and motion.get("dolly_zoom") is not None:
+        cam_track = {"type": "dolly_zoom", **motion["dolly_zoom"]}
     if cam_track is None:
         cam_track = {
             "type": "orbit",
@@ -306,6 +464,49 @@ def evaluate_frame_scene(state, t: float, elevation_deg: float = 25.0):
         eye = catmull_rom(cam_track["points"], u)
         tgt = cam_track["look_at"] if cam_track["look_at"] is not None else base_center
         frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
+    elif cam_track["type"] == "dolly_zoom":
+        dz = motion.get("dolly_zoom") or cam_track
+        s, e = float(dz.get("start_t", 0.0)), float(dz.get("end_t", 1.0))
+        u_dz = ease(max(0.0, min(1.0, (t - s) / max(e - s, 1e-9))), curve)
+        f0 = float(dz.get("start_focal_mm", base_cam.get("focal_length_mm", 50.0)))
+        f1 = float(dz.get("end_focal_mm", 85.0))
+        focal = max(8.0, min(400.0, f0 + (f1 - f0) * u_dz))
+        tgt = dz.get("anchor_target") or base_target
+        d0 = float(dz.get("start_dist") or max(base_dist, base_radius * 2.8))
+        # Maintain constant vertical subject framing: dist / focal_length_mm == const.
+        dist = max(base_radius * 1.05, d0 * (focal / max(f0, 1e-6)))
+        dir_vec = dz.get("direction") or _norm3([base_eye[k] - base_target[k] for k in range(3)])
+        eye = [tgt[k] + dir_vec[k] * dist for k in range(3)]
+        frame_scene.frame_camera("3/4_hero", "all", eye, tgt, 0.68)
+        frame_scene.set_focal_length(focal)
+
+    # Optional handheld camera shake (from motion["camera_shake"] or lookdev camera shake_amp).
+    shake = motion.get("camera_shake")
+    if shake is None:
+        ld_cam = json.loads(frame_scene.get_lookdev_json()).get("camera", {})
+        if float(ld_cam.get("shake_amp", 0.0)) > 0.0:
+            shake = {
+                "amp": ld_cam["shake_amp"],
+                "freq": ld_cam.get("shake_freq", 1.0),
+                "seed": ld_cam.get("shake_seed", 0),
+            }
+    if isinstance(shake, dict) and float(shake.get("amp", 0.0)) > 0.0:
+        amp = max(0.0, min(10.0, float(shake["amp"])))
+        freq = max(0.0, min(100.0, float(shake.get("freq", 1.0))))
+        seed = int(shake.get("seed", 0))
+        phases = [(seed * 1.6180339887 + k * 2.3999632297) % (2.0 * math.pi) for k in range(6)]
+        w = 2.0 * math.pi * max(freq, 0.1) * float(t)
+        off = [
+            amp * (0.65 * math.sin(w * 1.0 + phases[0]) + 0.35 * math.sin(w * 2.31 + phases[1])),
+            amp * (0.65 * math.cos(w * 1.17 + phases[2]) + 0.35 * math.sin(w * 2.07 + phases[3])),
+            amp * 0.55 * (0.65 * math.sin(w * 0.89 + phases[4]) + 0.35 * math.cos(w * 2.53 + phases[5])),
+        ]
+        rot = [
+            amp * 1.8 * math.sin(w * 1.33 + phases[1]),
+            amp * 1.8 * math.cos(w * 1.11 + phases[3]),
+            amp * 1.2 * math.sin(w * 0.97 + phases[5]),
+        ]
+        frame_scene.set_camera_ext(json.dumps({"shake_offset": off, "shake_rot_deg": rot}))
 
     frame_state = copy.copy(state)
     frame_state.scene = frame_scene

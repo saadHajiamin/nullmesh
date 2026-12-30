@@ -1,13 +1,13 @@
 # NullMesh Agent Guide
 
-Headless Z-up CAD + PBR engine. Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back state.
+Headless Z-up CAD + PBR engine (200-fn stdlib, 20 lazy packs, 231 cmds). Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back state.
 
 ## Rules
-- **Pipes**: `cmd(args) | cmd(args)`. Literal args only (nested shapes inside `group`, `cut`, `union`, `intersect`).
+- **Pipes**: `cmd(args) | cmd(args)`. Literal args only (nested shapes inside `group`, `cut`, `union`, `intersect`, `boolean_*`, `swap_asset`, `scatter_on_surface`).
 - **Targets**: set `name="part"`; target `"part"`, group prefix `"grp"`, or `"all"`. Drop target inside nested shapes.
 - **Units**: `m` default; `units("mm")`/`"cm"` before geometry. `.glb` = m Y-up; `.stl` = always mm Z-up.
 - **Lookdev**: `apply_material`, `add_emission`, `add_studio_light` (`dramatic_rim`, `soft_studio`, `three_point`, `top_spot`), `add_volumetric_fog`, `add_ground`, `frame_camera` (`3/4_hero`, `front`, `side`, `top`, `iso`), `set_focal_length`. `snapshot()` = 4-view CPU check; `render(out, mode="realtime", res=1080)` = headless `wgpu`.
-- **Assertions**: CLI `--assert k=v` (repeatable/comma) or MCP `assertions`: `watertight=true`, `max_size_m=0.5`, `min_wall_mm=1.2`, `no_collisions=true`. Run before `export()`; failure skips writing and exits 1.
+- **Assertions**: CLI `--assert k=v` (repeatable/comma) or MCP `assertions`: `watertight=true`, `max_size_m=0.5`, `min_wall_mm=1.2`, `no_collisions=true`. Run before `export`/`compress_glb`/`export_usd`/`export_fbx`; failure skips writing and exits 1.
 - **Macros**: `save_macro(name, pipeline, params, description)` saves `$NULLMESH_HOME/macros/<name>.yaml` (`str|int|float|bool|vec3`, literal `{param}` substitution). `list_macros()` lists them. Macros expand flatly into saved scenes.
 - **CLI**: `nullmesh --scene bot --assert watertight=true "pipeline"`
 

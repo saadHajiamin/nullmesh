@@ -163,11 +163,11 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 ### Phase 6 Milestones & Disjoint Write Ownership
 | # | Name | Exclusive Files Owned | Dependencies | Status |
 |---|---|---|---|---|
-| P6-M0 | Rust Core, Shaders, PyO3 Primitives & Caveats #1/#3 | `src/*.rs`, `src/shaders/*.wgsl` (`Cargo.toml` unchanged unless needed, zero GUI/gles) | none | IN_PROGRESS |
-| P6-M1 | W1: Geometry, Modeling, Deform, CAD, Arch & Layout | `python/nullmesh/packs/{primitives,modeling,deform,cad,arch,layout}.py`, `tests/test_stdlib_geom.py` | P6-M0 | PLANNED |
-| P6-M2 | W2: Shaders, Materials, Lighting, FX, Camera/Post, Diagnostics & Vision | `python/nullmesh/packs/{shaders,materials,lighting,fx,camera_post,diagnostics,vision}.py`, `tests/test_stdlib_lookdev.py` | P6-M0 | PLANNED |
-| P6-M3 | W3: Nature, Organic, Physics, Animation, Rigging, MoGraph, Pipeline, `jobs.py` (Caveat #2) & `motion.py` | `python/nullmesh/packs/{nature,organic,physics,animation,rigging,mograph,pipeline}.py`, `python/nullmesh/jobs.py`, `python/nullmesh/motion.py`, `tests/test_stdlib_sim.py` | P6-M0 | PLANNED |
-| P6-M4 | Integration, Registry, DSL, Docs & Full 200-Fn Contract Tests | `python/nullmesh/registry.py`, `python/nullmesh/dsl.py`, `tests/test_m5.py`, `tests/test_stdlib_200_contract.py`, `README.md`, `AGENTS.md` | P6-M1, P6-M2, P6-M3 | PLANNED |
+| P6-M0 | Rust Core, Shaders, PyO3 Primitives & Caveats #1/#3 | `src/*.rs`, `src/shaders/*.wgsl` (`Cargo.toml` unchanged unless needed, zero GUI/gles) | none | DONE (`5c72948`, 38 Rust + 109 pytest, 0 clippy warnings, zero GUI/gles) |
+| P6-M1 | W1: Geometry, Modeling, Deform, CAD, Arch & Layout | `python/nullmesh/packs/{primitives,modeling,deform,cad,arch,layout}.py`, `tests/test_stdlib_geom.py` | P6-M0 | DONE (67 cmds, Caveat #1 Py fixed, 54/55 pytest; only expected pre-integration manifest test) |
+| P6-M2 | W2: Shaders, Materials, Lighting, FX, Camera/Post, Diagnostics & Vision | `python/nullmesh/packs/{shaders,materials,lighting,fx,camera_post,diagnostics,vision}.py`, `tests/test_stdlib_lookdev.py` | P6-M0 | DONE (59 cmds, 95/95 pytest w/ real wgpu pixel diffs) |
+| P6-M3 | W3: Nature, Organic, Physics, Animation, Rigging, MoGraph, Pipeline, `jobs.py` (Caveat #2) & `motion.py` | `python/nullmesh/packs/{nature,organic,physics,animation,rigging,mograph,pipeline}.py`, `python/nullmesh/jobs.py`, `python/nullmesh/motion.py`, `tests/test_stdlib_sim.py` | P6-M0 | DONE (66 cmds, Caveat #2 fixed, motion tracks, 35/35 pytest) |
+| P6-M4 | Integration, Registry, DSL, Docs & Full 200-Fn Contract Tests | `python/nullmesh/registry.py`, `python/nullmesh/dsl.py`, `tests/test_m5.py`, `tests/test_stdlib_200_contract.py`, `README.md`, `AGENTS.md` | P6-M1, P6-M2, P6-M3 | IN_PROGRESS |
 | P6-V | Verification Wave (2 Reviewers, 2 Challengers, 1 Forensic Auditor) + Sentinel Victory Audit | read-only verification | P6-M4 | PLANNED |
 
 ### Phase 6 Interface Contracts (P6-M0 Rust → Python Packs)

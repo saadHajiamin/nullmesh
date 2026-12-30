@@ -81,9 +81,10 @@ def check(call, stage, position=None):
     if any(k.arg is None for k in call.keywords):
         fail("** is not allowed")
 
-    implicit = [None] if kind == "modifier" and position is not None else []
     signature = inspect.signature(fn)
     params = list(signature.parameters.values())
+    has_pos_target = len(params) > 1 and params[1].name in ("target", "targets")
+    implicit = [None] if kind == "modifier" and position is not None and has_pos_target else []
     drop_target = "inside a shape, modifiers apply to the shape itself: drop the target"
     # A leading string is a misplaced target, unless the first real argument is text.
     if (implicit and call.args and isinstance(getattr(call.args[0], "value", None), str)
@@ -134,8 +135,13 @@ def _literal(node, fail):
     try:
         return ast.literal_eval(node)
     except (ValueError, TypeError, SyntaxError):
-        fail('arguments must be literals (numbers or "quoted strings"); '
-             "only group(), cut(), union() and intersect() take shapes")
+        fail(
+            'arguments must be literals (numbers, "quoted strings", booleans '
+            "True/False, None, lists, tuples, or dicts); only shape-taking commands "
+            "(such as group(), cut(), union(), intersect(), boolean_cut(), "
+            "boolean_union(), boolean_intersect(), scatter_on_surface(), and "
+            "swap_asset()) take shapes"
+        )
 
 
 def _arguments(ctx, call):
@@ -151,7 +157,10 @@ def _build(ctx, node):
     for call in split(node):
         entry = COMMANDS[call.func.id]
         args, kwargs = _arguments(ctx, call)
-        entry.fn(shape, *(["all"] if entry.kind == "modifier" else []), *args, **kwargs)
+        params = list(inspect.signature(entry.fn).parameters.values())
+        has_pos_target = len(params) > 1 and params[1].name in ("target", "targets")
+        prefix = ["all"] if entry.kind == "modifier" and has_pos_target else []
+        entry.fn(shape, *prefix, *args, **kwargs)
     return shape.scene
 
 
@@ -339,21 +348,30 @@ class Session:
             assertions_dirty = bool(parsed_assertions)
             for call, stage in expanded:
                 cmd = call.func.id
-                if cmd == "export" and parsed_assertions:
+                if cmd in ("export", "export_usd", "export_fbx", "compress_glb") and parsed_assertions:
                     assert_results = _assertions.run_assertions(work, parsed_assertions)
                     if not all(r["passed"] for r in assert_results):
                         return {
                             "ok": False,
                             "error": _assertions.format_failure(assert_results),
                             "stage": "assert",
-                            "command": "export",
+                            "command": cmd,
                             "files_written": [o["path"] for o in outputs if "path" in o],
                             "assertions": assert_results,
                         }
                     assertions_dirty = False
                 try:
                     result = run(work, call)
-                except (PipelineError, NullMeshError, ValueError, TypeError, OverflowError, OSError) as e:
+                except (
+                    PipelineError,
+                    NullMeshError,
+                    ValueError,
+                    TypeError,
+                    KeyError,
+                    ZeroDivisionError,
+                    OverflowError,
+                    OSError,
+                ) as e:
                     raise PipelineError(str(e), stage, cmd) from None
                 if result:
                     outputs.append(result)

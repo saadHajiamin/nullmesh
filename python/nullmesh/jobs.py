@@ -23,10 +23,23 @@ from .registry import NullMeshError
 
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 LOG_TAIL_BYTES = 4096
+QUEUED_STARTUP_GRACE_S = 5.0
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _jobs_root() -> Path:
@@ -54,6 +67,27 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         json.dump(payload, tmp, indent=1)
         tmp_path = tmp.name
     os.replace(tmp_path, path)
+
+
+def _atomic_write_pid(path: Path, pid: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write(f"{int(pid)}\n")
+        tmp_path = tmp.name
+    os.replace(tmp_path, path)
+
+
+def _read_pid_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None
+        pid = int(raw)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
 
 
 def _read_log_tail(log_path: Path, max_bytes: int = LOG_TAIL_BYTES) -> str:
@@ -107,6 +141,7 @@ def submit_job(
     request_path = jdir / "request.json"
     status_path = jdir / "status.json"
     log_path = jdir / "worker.log"
+    pid_path = jdir / "worker.pid"
     created_at = _now_iso()
     cwd = os.getcwd()
 
@@ -142,7 +177,7 @@ def submit_job(
 
     env = os.environ.copy()
     with log_path.open("ab") as log_fh:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, "-m", "nullmesh.jobs", "--run", job_id],
             start_new_session=True,
             stdin=subprocess.DEVNULL,
@@ -152,6 +187,8 @@ def submit_job(
             cwd=cwd,
             env=env,
         )
+    # Write worker PID to a separate file so parent never clobbers a fast child's status.json.
+    _atomic_write_pid(pid_path, proc.pid)
 
     return {
         "ok": True,
@@ -162,10 +199,21 @@ def submit_job(
     }
 
 
+def _mark_job_failed(status_path: Path, log_path: Path, data: dict, message: str) -> None:
+    tail = _read_log_tail(log_path)
+    detail = f"{message}\n{tail}" if tail else message
+    data["status"] = "failed"
+    data["finished_at"] = _now_iso()
+    data["error"] = detail
+    data["log_tail"] = tail
+    _atomic_write_json(status_path, data)
+
+
 def job_status(job_id: str) -> dict:
     jdir = job_dir(job_id)
     status_path = jdir / "status.json"
     log_path = jdir / "worker.log"
+    pid_path = jdir / "worker.pid"
     if not status_path.is_file():
         raise NullMeshError(f"unknown job '{job_id}'")
     try:
@@ -173,18 +221,32 @@ def job_status(job_id: str) -> dict:
     except (OSError, ValueError) as e:
         raise NullMeshError(f"cannot read status for job '{job_id}': {e}") from None
 
-    if data.get("status") == "running":
+    st = data.get("status")
+    if st in ("running", "queued"):
         pid = data.get("pid")
-        if not isinstance(pid, int) or not _pid_alive(pid):
-            tail = _read_log_tail(log_path)
-            detail = f"worker process {pid} is no longer running"
-            if tail:
-                detail = f"{detail}\n{tail}"
-            data["status"] = "failed"
-            data["finished_at"] = _now_iso()
-            data["error"] = detail
-            data["log_tail"] = tail
-            _atomic_write_json(status_path, data)
+        if pid is None and st == "queued":
+            pid = _read_pid_file(pid_path)
+        if isinstance(pid, bool):
+            _mark_job_failed(status_path, log_path, data, f"worker process {pid!r} is no longer running")
+        elif isinstance(pid, int):
+            if not _pid_alive(pid):
+                _mark_job_failed(status_path, log_path, data, f"worker process {pid} is no longer running")
+        elif st == "running":
+            _mark_job_failed(status_path, log_path, data, f"worker process {pid} is no longer running")
+        elif st == "queued":
+            created_dt = _parse_iso_utc(data.get("created_at"))
+            age_s = (
+                (datetime.now(timezone.utc) - created_dt).total_seconds()
+                if created_dt is not None
+                else QUEUED_STARTUP_GRACE_S
+            )
+            if age_s >= QUEUED_STARTUP_GRACE_S:
+                _mark_job_failed(
+                    status_path,
+                    log_path,
+                    data,
+                    "queued worker process has no recorded pid past startup grace period",
+                )
 
     data.setdefault("ok", True)
     data.setdefault("log_path", str(log_path))

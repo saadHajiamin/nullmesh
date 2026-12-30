@@ -80,19 +80,70 @@ _BLENDER_RENDER_PY = '''"""Standalone headless Blender handoff script generated 
 
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
 import bpy
+from mathutils import Vector
+
+_UNIT_TO_METERS = {"m": 1.0, "cm": 0.01, "mm": 0.001}
 
 
-def _load_manifest():
+def _parse_args():
     argv = sys.argv
-    if "--" in argv:
-        manifest_path = Path(argv[argv.index("--") + 1])
-    else:
+    extra = argv[argv.index("--") + 1 :] if "--" in argv else []
+    manifest_path = None
+    out_override = None
+    samples_override = None
+    engine_override = None
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        if tok == "--out" and i + 1 < len(extra):
+            out_override = extra[i + 1]
+            i += 2
+        elif tok == "--samples" and i + 1 < len(extra):
+            samples_override = int(extra[i + 1])
+            i += 2
+        elif tok == "--engine" and i + 1 < len(extra):
+            engine_override = extra[i + 1].strip().lower()
+            i += 2
+        elif not tok.startswith("--") and manifest_path is None:
+            manifest_path = Path(tok)
+            i += 1
+        else:
+            i += 1
+    if manifest_path is None:
         manifest_path = Path(__file__).resolve().parent / "scene.json"
-    return manifest_path, json.loads(manifest_path.read_text(encoding="utf-8"))
+    return (
+        manifest_path,
+        json.loads(manifest_path.read_text(encoding="utf-8")),
+        out_override,
+        samples_override,
+        engine_override,
+    )
+
+
+def _enable_nodes(datablock):
+    if datablock is not None and hasattr(datablock, "use_nodes"):
+        try:
+            datablock.use_nodes = True
+        except Exception:
+            pass
+
+
+def _set_socket(node, names, value):
+    for nm in names:
+        sock = node.inputs.get(nm)
+        if sock is not None:
+            sock.default_value = value
+            return sock
+    return None
+
+
+def _unit_scale(manifest):
+    return _UNIT_TO_METERS.get(str(manifest.get("units", "m")).lower(), 1.0)
 
 
 def _reset_scene():
@@ -109,15 +160,62 @@ def _import_geometry(bundle_dir, manifest):
         bpy.ops.wm.usd_import(filepath=str(bundle_dir / usd))
 
 
-def _apply_render_settings(scene, manifest):
+def _scene_bounds():
+    xs, ys, zs = [], [], []
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or not obj.bound_box:
+            continue
+        for corner in obj.bound_box:
+            wc = obj.matrix_world @ Vector(corner)
+            xs.append(wc.x)
+            ys.append(wc.y)
+            zs.append(wc.z)
+    if not xs:
+        return Vector((0.0, 0.0, 0.0)), 2.0
+    lo = Vector((min(xs), min(ys), min(zs)))
+    hi = Vector((max(xs), max(ys), max(zs)))
+    center = (lo + hi) * 0.5
+    radius = max((hi - lo).length * 0.5, 0.5)
+    return center, radius
+
+
+def _aim_object(obj, pos, target):
+    p = Vector((float(pos[0]), float(pos[1]), float(pos[2])))
+    t = Vector((float(target[0]), float(target[1]), float(target[2])))
+    obj.location = p
+    direction = t - p
+    if direction.length > 1e-6:
+        obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+def _make_color_mix(nodes, links, fac_socket, col_a, col_b):
+    try:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.inputs[6].default_value = (float(col_a[0]), float(col_a[1]), float(col_a[2]), 1.0)
+        mix.inputs[7].default_value = (float(col_b[0]), float(col_b[1]), float(col_b[2]), 1.0)
+        links.new(fac_socket, mix.inputs[0])
+        return mix.outputs[2]
+    except Exception:
+        mix = nodes.new("ShaderNodeMixRGB")
+        mix.inputs[1].default_value = (float(col_a[0]), float(col_a[1]), float(col_a[2]), 1.0)
+        mix.inputs[2].default_value = (float(col_b[0]), float(col_b[1]), float(col_b[2]), 1.0)
+        links.new(fac_socket, mix.inputs[0])
+        return mix.outputs[0]
+
+
+def _apply_render_settings(scene, manifest, engine_override=None, samples_override=None):
     rc = manifest.get("render_config") or {}
-    eng = str(rc.get("engine", "cycles")).lower()
+    eng = str(engine_override or rc.get("engine", "cycles")).lower()
     if eng == "eevee":
-        scene.render.engine = "BLENDER_EEVEE_NEXT"
+        items = set(scene.render.bl_rna.properties["engine"].enum_items.keys())
+        scene.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in items else "BLENDER_EEVEE_NEXT"
     else:
         scene.render.engine = "CYCLES"
-        scene.cycles.samples = int(rc.get("samples", 32))
+        scene.cycles.samples = int(samples_override if samples_override is not None else rc.get("samples", 32))
         scene.cycles.use_denoising = bool(rc.get("denoiser", True))
+        if hasattr(scene.cycles, "max_bounces"):
+            scene.cycles.max_bounces = 8
     scene.render.resolution_x = int(rc.get("width", 1920))
     scene.render.resolution_y = int(rc.get("height", 1080))
     scene.render.resolution_percentage = 100
@@ -128,29 +226,80 @@ def _apply_render_settings(scene, manifest):
 
 def _apply_world_and_cm(scene, manifest):
     world_cfg = manifest.get("world") or {}
+    lookdev = manifest.get("lookdev") or {}
     if scene.world is None:
         scene.world = bpy.data.worlds.new("NullMeshWorld")
-    scene.world.use_nodes = True
+    _enable_nodes(scene.world)
     nt = scene.world.node_tree
-    bg = nt.nodes.get("Background")
-    if bg is not None:
-        col = world_cfg.get("color") or [0.04, 0.04, 0.05]
+    nodes = nt.nodes
+    links = nt.links
+    bg = nodes.get("Background")
+    if bg is None:
+        bg = nodes.new("ShaderNodeBackground")
+    out = nodes.get("World Output")
+    if out is None:
+        out = nodes.new("ShaderNodeOutputWorld")
+    links.new(bg.outputs[0], out.inputs[0])
+
+    col = world_cfg.get("color") or lookdev.get("background_color") or [0.04, 0.04, 0.05]
+    col_top = world_cfg.get("color_top")
+    if col_top is None and lookdev.get("backdrop_mode") == "gradient":
+        col_top = lookdev.get("backdrop_color_b")
+    strength = float(world_cfg.get("strength", lookdev.get("sky_strength", 1.0)))
+
+    hdri_path = world_cfg.get("hdri_path") or lookdev.get("hdri_path")
+    if hdri_path and Path(str(hdri_path)).is_file():
+        env = nodes.new("ShaderNodeTexEnvironment")
+        env.image = bpy.data.images.load(str(hdri_path), check_existing=True)
+        rot_deg = float(world_cfg.get("hdri_rotation_deg", lookdev.get("hdri_rotation_deg", 0.0)))
+        if abs(rot_deg) > 1e-6:
+            tc = nodes.new("ShaderNodeTexCoord")
+            mp = nodes.new("ShaderNodeMapping")
+            mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(rot_deg))
+            links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+            links.new(mp.outputs["Vector"], env.inputs["Vector"])
+        links.new(env.outputs["Color"], bg.inputs[0])
+        h_str = world_cfg.get("hdri_strength")
+        bg.inputs[1].default_value = float(h_str if h_str is not None else lookdev.get("hdri_strength", strength))
+    elif col_top is not None:
+        tc = nodes.new("ShaderNodeTexCoord")
+        sep = nodes.new("ShaderNodeSeparateXYZ")
+        mr = nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = 0.0
+        mr.inputs["From Max"].default_value = 0.65
+        mr.inputs["To Min"].default_value = 0.0
+        mr.inputs["To Max"].default_value = 1.0
+        links.new(tc.outputs["Generated"], sep.inputs["Vector"])
+        links.new(sep.outputs["Z"], mr.inputs["Value"])
+        grad_out = _make_color_mix(nodes, links, mr.outputs["Result"], col, col_top)
+        links.new(grad_out, bg.inputs[0])
+        bg.inputs[1].default_value = strength
+    else:
         bg.inputs[0].default_value = (float(col[0]), float(col[1]), float(col[2]), 1.0)
-        bg.inputs[1].default_value = float(world_cfg.get("strength", 1.0))
+        bg.inputs[1].default_value = strength
+
     if world_cfg.get("transparent"):
         scene.render.film_transparent = True
 
     cm = manifest.get("color_management") or {}
-    if cm.get("view_transform"):
+    vt = cm.get("view_transform") or lookdev.get("view_transform")
+    if vt:
         try:
-            scene.view_settings.view_transform = str(cm["view_transform"])
+            scene.view_settings.view_transform = str(vt)
         except Exception:
             pass
-    if cm.get("look"):
-        try:
-            scene.view_settings.look = str(cm["look"])
-        except Exception:
-            pass
+    look = cm.get("look") or lookdev.get("color_look")
+    if look:
+        candidates = [str(look)]
+        if vt:
+            candidates.append(f"{vt} - {look}")
+        for cand in candidates:
+            try:
+                scene.view_settings.look = cand
+                break
+            except Exception:
+                continue
     if cm.get("exposure") is not None:
         scene.view_settings.exposure = float(cm["exposure"])
     if cm.get("gamma") is not None:
@@ -159,7 +308,8 @@ def _apply_world_and_cm(scene, manifest):
 
 def _apply_part_flags(manifest):
     for pinfo in manifest.get("parts") or []:
-        obj = bpy.data.objects.get(pinfo.get("name", ""))
+        pname = pinfo.get("name", "")
+        obj = bpy.data.objects.get(pname) or bpy.data.objects.get(pname.replace(".", "_"))
         if obj is None:
             continue
         vis = pinfo.get("visibility") or {}
@@ -175,6 +325,176 @@ def _apply_part_flags(manifest):
             obj.is_shadow_catcher = True
         if pinfo.get("holdout") and hasattr(obj, "is_holdout"):
             obj.is_holdout = True
+
+
+def _apply_materials(manifest):
+    mat_map = {}
+    for pinfo in manifest.get("parts") or []:
+        pname = pinfo.get("name", "")
+        mat_cfg = pinfo.get("material")
+        if not isinstance(mat_cfg, dict):
+            continue
+        mat_map[pname] = mat_cfg
+        mat_map[pname.replace(".", "_")] = mat_cfg
+
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        mat_cfg = mat_map.get(obj.name) or mat_map.get(obj.name.replace(".", "_"))
+        if mat_cfg is None:
+            stripped = re.sub(r"\\.\\d{3}$", "", obj.name)
+            mat_cfg = mat_map.get(stripped) or mat_map.get(stripped.replace(".", "_"))
+        if mat_cfg is None:
+            continue
+
+        if obj.data.materials and obj.data.materials[0] is not None:
+            mat = obj.data.materials[0].copy()
+            obj.data.materials[0] = mat
+        else:
+            mat = bpy.data.materials.new(name=f"NM_{obj.name}")
+            obj.data.materials.append(mat)
+
+        _enable_nodes(mat)
+        nt = mat.node_tree
+        nodes = nt.nodes
+        links = nt.links
+        bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        out = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if out is None:
+            out = nodes.new("ShaderNodeOutputMaterial")
+        if not out.inputs["Surface"].is_linked:
+            links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+        bc = mat_cfg.get("base_color") or [0.7, 0.7, 0.7]
+        sc = mat_cfg.get("secondary_color") or [0.25, 0.27, 0.3]
+        rough = float(mat_cfg.get("roughness", 0.5))
+        _set_socket(bsdf, ["Base Color"], (float(bc[0]), float(bc[1]), float(bc[2]), 1.0))
+        _set_socket(bsdf, ["Metallic"], float(mat_cfg.get("metallic", 0.0)))
+        _set_socket(bsdf, ["Roughness"], rough)
+        _set_socket(bsdf, ["IOR"], float(mat_cfg.get("ior", 1.5)))
+        _set_socket(bsdf, ["Alpha"], float(mat_cfg.get("opacity", 1.0)))
+
+        em_str = float(mat_cfg.get("emissive_strength", 0.0))
+        if em_str > 0.0:
+            ec = mat_cfg.get("emissive_color") or bc
+            _set_socket(bsdf, ["Emission Color", "Emission"], (float(ec[0]), float(ec[1]), float(ec[2]), 1.0))
+            _set_socket(bsdf, ["Emission Strength"], em_str)
+        _set_socket(bsdf, ["Transmission Weight", "Transmission"], float(mat_cfg.get("transmission", 0.0)))
+        _set_socket(bsdf, ["Coat Weight", "Clearcoat"], float(mat_cfg.get("clearcoat", 0.0)))
+        _set_socket(bsdf, ["Coat Roughness", "Clearcoat Roughness"], float(mat_cfg.get("clearcoat_roughness", 0.1)))
+        _set_socket(bsdf, ["Subsurface Weight", "Subsurface"], float(mat_cfg.get("subsurface", 0.0)))
+
+        shader_mode = str(mat_cfg.get("shader_mode") or "pbr").lower()
+        s_scale = float(mat_cfg.get("shader_scale", 1.0) or 1.0)
+        if shader_mode == "brick_wall":
+            tc = nodes.new("ShaderNodeTexCoord")
+            brick = nodes.new("ShaderNodeTexBrick")
+            brick.inputs["Scale"].default_value = 5.0 * s_scale
+            brick.inputs["Color1"].default_value = (float(bc[0]), float(bc[1]), float(bc[2]), 1.0)
+            brick.inputs["Color2"].default_value = (float(bc[0]) * 0.72, float(bc[1]) * 0.72, float(bc[2]) * 0.72, 1.0)
+            brick.inputs["Mortar"].default_value = (float(sc[0]), float(sc[1]), float(sc[2]), 1.0)
+            bump = nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.25
+            links.new(tc.outputs["Object"], brick.inputs["Vector"])
+            links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
+            links.new(brick.outputs["Fac"], bump.inputs["Height"])
+            if bsdf.inputs.get("Normal") is not None:
+                links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        elif shader_mode == "wet_asphalt":
+            tc = nodes.new("ShaderNodeTexCoord")
+            noise = nodes.new("ShaderNodeTexNoise")
+            noise.inputs["Scale"].default_value = 4.0 * s_scale
+            if "Detail" in noise.inputs:
+                noise.inputs["Detail"].default_value = 8.0
+            mr = nodes.new("ShaderNodeMapRange")
+            mr.clamp = True
+            mr.inputs["From Min"].default_value = 0.3
+            mr.inputs["From Max"].default_value = 0.7
+            mr.inputs["To Min"].default_value = 0.06
+            mr.inputs["To Max"].default_value = max(rough, 0.12)
+            bump = nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.12
+            links.new(tc.outputs["Object"], noise.inputs["Vector"])
+            links.new(noise.outputs["Fac"], mr.inputs["Value"])
+            links.new(mr.outputs["Result"], bsdf.inputs["Roughness"])
+            links.new(noise.outputs["Fac"], bump.inputs["Height"])
+            if bsdf.inputs.get("Normal") is not None:
+                links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        elif shader_mode == "concrete":
+            tc = nodes.new("ShaderNodeTexCoord")
+            noise = nodes.new("ShaderNodeTexNoise")
+            noise.inputs["Scale"].default_value = 6.0 * s_scale
+            if "Detail" in noise.inputs:
+                noise.inputs["Detail"].default_value = 6.0
+            col_dark = [float(bc[0]) * 0.85, float(bc[1]) * 0.85, float(bc[2]) * 0.85]
+            col_hi = [min(1.0, float(bc[0]) * 1.08), min(1.0, float(bc[1]) * 1.08), min(1.0, float(bc[2]) * 1.08)]
+            mix_out = _make_color_mix(nodes, links, noise.outputs["Fac"], col_dark, col_hi)
+            bump = nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.10
+            links.new(tc.outputs["Object"], noise.inputs["Vector"])
+            links.new(mix_out, bsdf.inputs["Base Color"])
+            links.new(noise.outputs["Fac"], bump.inputs["Height"])
+            if bsdf.inputs.get("Normal") is not None:
+                links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def _apply_lights(scene, manifest, unit_scale):
+    lights_cfg = (manifest.get("lookdev") or {}).get("lights") or []
+    center, radius = _scene_bounds()
+    kind_map = {
+        "Directional": "SUN",
+        "Spot": "SPOT",
+        "Area": "AREA",
+        "Point": "POINT",
+    }
+    for idx, linfo in enumerate(lights_cfg):
+        if not isinstance(linfo, dict):
+            continue
+        bkind = kind_map.get(str(linfo.get("kind", "Point")), "POINT")
+        ldata = bpy.data.lights.new(name=f"NullMeshLight_{idx}_{bkind}", type=bkind)
+        col = linfo.get("color") or [1.0, 1.0, 1.0]
+        ldata.color = (float(col[0]), float(col[1]), float(col[2]))
+        if hasattr(ldata, "use_shadow"):
+            ldata.use_shadow = bool(linfo.get("cast_shadows", True))
+
+        raw_pos = linfo.get("position") or [2.0, -2.0, 3.0]
+        if linfo.get("position_is_relative"):
+            pos = center + Vector((float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2]))) * max(radius, 1.0)
+        else:
+            pos = Vector((float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2]))) * unit_scale
+
+        raw_tgt = linfo.get("target")
+        tgt = (
+            Vector((float(raw_tgt[0]), float(raw_tgt[1]), float(raw_tgt[2]))) * unit_scale
+            if raw_tgt is not None
+            else center
+        )
+        dist = max((tgt - pos).length, 1.0)
+        intensity = float(linfo.get("intensity", 1.0))
+
+        if bkind == "SUN":
+            ldata.energy = intensity * 1.5
+        elif bkind == "SPOT":
+            ldata.energy = intensity * max(dist * dist * 8.0, 40.0)
+            ldata.spot_size = math.radians(float(linfo.get("cone_angle_deg", 45.0)))
+            ldata.spot_blend = float(linfo.get("spot_softness", 0.25))
+        elif bkind == "AREA":
+            ldata.energy = intensity * max(dist * dist * 6.0, 25.0)
+            ldata.shape = "DISK" if str(linfo.get("area_shape", "rect")).lower() == "disk" else "RECTANGLE"
+            ldata.size = float(linfo.get("area_width", 1.0)) * unit_scale
+            if ldata.shape == "RECTANGLE" and hasattr(ldata, "size_y"):
+                ldata.size_y = float(linfo.get("area_height", 1.0)) * unit_scale
+        else:
+            ldata.energy = intensity * max(dist * dist * 6.0, 25.0)
+
+        lobj = bpy.data.objects.new(name=ldata.name, object_data=ldata)
+        scene.collection.objects.link(lobj)
+        if bkind in ("SUN", "SPOT", "AREA"):
+            _aim_object(lobj, pos, tgt)
+        else:
+            lobj.location = pos
 
 
 def _apply_passes(scene, manifest):
@@ -199,7 +519,20 @@ def _apply_passes(scene, manifest):
             setattr(vl, attr, True)
 
 
-def _apply_timeline_and_cameras(scene, manifest):
+def _configure_camera_data(cam_data, cdata, unit_scale):
+    cam_data.lens = float(cdata.get("focal_length_mm", 50.0))
+    cam_data.type = "ORTHO" if cdata.get("ortho") else "PERSP"
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = 1000.0
+    if cdata.get("dof_enabled"):
+        cam_data.dof.use_dof = True
+        if cdata.get("focus_distance") is not None:
+            cam_data.dof.focus_distance = float(cdata["focus_distance"]) * unit_scale
+        if cdata.get("aperture_fstop") is not None:
+            cam_data.dof.aperture_fstop = float(cdata["aperture_fstop"])
+
+
+def _apply_timeline_and_cameras(scene, manifest, unit_scale):
     tl = manifest.get("timeline") or {}
     scene.render.fps = int(round(float(tl.get("fps", 24))))
     scene.frame_start = int(tl.get("start_frame", 1))
@@ -211,43 +544,80 @@ def _apply_timeline_and_cameras(scene, manifest):
         scene.render.use_motion_blur = True
         scene.render.motion_blur_shutter = float(mb.get("shutter_angle_deg", 180.0)) / 360.0
 
+    center, radius = _scene_bounds()
     cams = manifest.get("cameras") or {}
     created_cams = {}
     for cname, cdata in cams.items():
         cam_data = bpy.data.cameras.new(cname)
-        cam_data.lens = float(cdata.get("focal_length_mm", 50.0))
-        cam_data.type = "ORTHO" if cdata.get("ortho") else "PERSP"
+        _configure_camera_data(cam_data, cdata, unit_scale)
         cam_obj = bpy.data.objects.new(cname, cam_data)
         scene.collection.objects.link(cam_obj)
-        pos = cdata.get("position")
-        if pos is not None:
-            cam_obj.location = (float(pos[0]), float(pos[1]), float(pos[2]))
+        pos_raw = cdata.get("position")
+        tgt_raw = cdata.get("target")
+        pos = (
+            Vector((float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2]))) * unit_scale
+            if pos_raw is not None
+            else center + Vector((-radius * 2.2, -radius * 2.6, radius * 1.1))
+        )
+        tgt = (
+            Vector((float(tgt_raw[0]), float(tgt_raw[1]), float(tgt_raw[2]))) * unit_scale
+            if tgt_raw is not None
+            else center
+        )
+        _aim_object(cam_obj, pos, tgt)
         created_cams[cname] = cam_obj
+
     if created_cams:
         first_cam = manifest.get("active_camera") or next(iter(created_cams))
         if first_cam in created_cams:
             scene.camera = created_cams[first_cam]
 
+    if scene.camera is None:
+        lcam = (manifest.get("lookdev") or {}).get("camera") or {}
+        cam_data = bpy.data.cameras.new("NullMeshCamera")
+        _configure_camera_data(cam_data, lcam, unit_scale)
+        cam_obj = bpy.data.objects.new("NullMeshCamera", cam_data)
+        scene.collection.objects.link(cam_obj)
+        pos_raw = lcam.get("position")
+        tgt_raw = lcam.get("target")
+        pos = (
+            Vector((float(pos_raw[0]), float(pos_raw[1]), float(pos_raw[2]))) * unit_scale
+            if pos_raw is not None
+            else center + Vector((-radius * 2.2, -radius * 2.6, radius * 1.1))
+        )
+        tgt = (
+            Vector((float(tgt_raw[0]), float(tgt_raw[1]), float(tgt_raw[2]))) * unit_scale
+            if tgt_raw is not None
+            else center
+        )
+        _aim_object(cam_obj, pos, tgt)
+        scene.camera = cam_obj
+
 
 def main():
-    manifest_path, manifest = _load_manifest()
+    manifest_path, manifest, out_override, samples_override, engine_override = _parse_args()
     bundle_dir = manifest_path.parent
+    unit_scale = _unit_scale(manifest)
     _reset_scene()
     scene = bpy.context.scene
     _import_geometry(bundle_dir, manifest)
-    _apply_render_settings(scene, manifest)
+    _apply_render_settings(scene, manifest, engine_override=engine_override, samples_override=samples_override)
     _apply_world_and_cm(scene, manifest)
     _apply_part_flags(manifest)
+    _apply_materials(manifest)
+    _apply_lights(scene, manifest, unit_scale)
     _apply_passes(scene, manifest)
-    _apply_timeline_and_cameras(scene, manifest)
+    _apply_timeline_and_cameras(scene, manifest, unit_scale)
 
-    render_out = manifest.get("render_out")
-    if render_out:
-        scene.render.filepath = str(render_out)
-        if manifest.get("animation"):
-            bpy.ops.render.render(animation=True)
-        else:
-            bpy.ops.render.render(write_still=True)
+    blend_path = bundle_dir / "scene.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
+
+    render_out = out_override or manifest.get("render_out") or str(bundle_dir / "render.png")
+    scene.render.filepath = str(render_out)
+    if manifest.get("animation"):
+        bpy.ops.render.render(animation=True)
+    else:
+        bpy.ops.render.render(write_still=True)
 
 
 if __name__ == "__main__":

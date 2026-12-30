@@ -659,3 +659,42 @@ def test_p7_minor_audit_followups(tmp_path: Path):
     fs_m = motion.evaluate_frame_scene(s_m.state, 0.5)
     assert fs_m.scene.names("all") == ["b"]
 
+
+def test_blender_render_py_blender5_upgrade(tmp_path: Path):
+    import ast
+    import sys
+
+    rc_src = (Path(__file__).resolve().parent.parent / "python" / "nullmesh" / "packs" / "render_config.py").read_text(
+        encoding="utf-8"
+    )
+    rc_tree = ast.parse(rc_src)
+    for node in ast.walk(rc_tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "bpy" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "bpy"
+    assert "bpy" not in sys.modules
+
+    s = Session()
+    _eval_ok(s, 'add_box(1, 1, 1, name="hero") | mat_brick_wall("hero") | frame_camera("3/4_hero")')
+    bdir = tmp_path / "bl5"
+    res = _eval_ok(s, f'export_to_blender(out_dir="{bdir.as_posix()}", format="glb", run=False)')["outputs"][-1]
+    script = Path(res["render_py"]).read_text(encoding="utf-8")
+    ast.parse(script)
+    for marker in (
+        "_apply_lights",
+        "_apply_materials",
+        "NullMeshCamera",
+        "scene.blend",
+        "render.png",
+        "BLENDER_EEVEE",
+        "bl_rna.properties[\"engine\"].enum_items",
+        "--out",
+        "--samples",
+        "--engine",
+        "ShaderNodeTexBrick",
+        "ShaderNodeTexNoise",
+    ):
+        assert marker in script, f"missing {marker!r} in generated render.py"
+
+

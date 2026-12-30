@@ -21,6 +21,143 @@ pub const LIGHT_PRESETS: &[&str] = &["dramatic_rim", "soft_studio", "three_point
 
 pub const CAMERA_PRESETS: &[&str] = &["3/4_hero", "front", "side", "right", "left", "back", "top", "iso"];
 
+pub const SHADER_MODES: &[&str] = &[
+    "pbr",
+    "glass",
+    "subsurface",
+    "anisotropic",
+    "hologram",
+    "toon",
+    "carbon_fiber",
+    "wood_grain",
+    "concrete",
+    "marble",
+    "brick_wall",
+    "iridescent",
+    "chrome",
+    "fabric_weave",
+    "wet_asphalt",
+    "circuit_board",
+];
+
+pub const GOBO_PATTERNS: &[&str] = &["none", "blinds", "leaves", "grid", "dots"];
+pub const AREA_SHAPES: &[&str] = &["rect", "disc"];
+pub const LUT_PRESETS: &[&str] = &["none", "noir", "matte", "teal_orange", "warm", "cool", "vintage"];
+pub const BACKDROP_MODES: &[&str] = &["cyclorama", "gradient", "solid", "transparent", "starfield"];
+
+pub fn shader_mode_id(mode: &str) -> u32 {
+    SHADER_MODES
+        .iter()
+        .position(|&m| m == mode)
+        .unwrap_or(0) as u32
+}
+
+pub fn gobo_pattern_id(pattern: &str) -> f32 {
+    GOBO_PATTERNS
+        .iter()
+        .position(|&p| p == pattern)
+        .unwrap_or(0) as f32
+}
+
+pub fn lut_preset_id(lut: &str) -> f32 {
+    LUT_PRESETS
+        .iter()
+        .position(|&p| p == lut)
+        .unwrap_or(0) as f32
+}
+
+pub fn backdrop_mode_id(mode: &str) -> f32 {
+    BACKDROP_MODES
+        .iter()
+        .position(|&m| m == mode)
+        .unwrap_or(0) as f32
+}
+
+fn default_clearcoat_roughness() -> f32 {
+    0.1
+}
+fn default_subsurface_color() -> [f32; 3] {
+    [1.0, 0.35, 0.25]
+}
+fn default_subsurface_radius() -> f32 {
+    0.2
+}
+fn default_secondary_color() -> [f32; 3] {
+    [0.25, 0.27, 0.30]
+}
+fn default_shader_mode() -> String {
+    "pbr".to_string()
+}
+fn default_shader_scale() -> f32 {
+    1.0
+}
+fn default_cone_angle_deg() -> f32 {
+    45.0
+}
+fn default_spot_softness() -> f32 {
+    0.25
+}
+fn default_area_shape() -> String {
+    "rect".to_string()
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn default_gobo_pattern() -> String {
+    "none".to_string()
+}
+fn default_gobo_scale() -> f32 {
+    2.0
+}
+fn default_aperture_fstop() -> f32 {
+    2.8
+}
+fn default_white_balance_k() -> f32 {
+    6500.0
+}
+fn default_sun_elevation() -> f32 {
+    35.0
+}
+fn default_sun_azimuth() -> f32 {
+    45.0
+}
+fn default_sun_turbidity() -> f32 {
+    2.5
+}
+fn default_caustics_scale() -> f32 {
+    3.0
+}
+fn default_caustics_color() -> [f32; 3] {
+    [0.75, 0.92, 1.0]
+}
+fn default_true() -> bool {
+    true
+}
+fn default_bloom_strength() -> f32 {
+    0.35
+}
+fn default_vignette_radius() -> f32 {
+    0.75
+}
+fn default_lut_preset() -> String {
+    "none".to_string()
+}
+fn default_color_grade() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_backdrop_mode() -> String {
+    "cyclorama".to_string()
+}
+fn default_backdrop_color_a() -> [f32; 3] {
+    [0.02, 0.025, 0.035]
+}
+fn default_backdrop_color_b() -> [f32; 3] {
+    [0.08, 0.11, 0.16]
+}
+fn default_backdrop_seed() -> u64 {
+    42
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartRole {
     #[default]
@@ -42,6 +179,58 @@ pub struct Material {
     #[serde(default)]
     pub additive: bool,
     pub role: PartRole,
+    // Phase 6 extended PBR, procedural shader & weathering parameters
+    #[serde(default)]
+    pub clearcoat: f32,
+    #[serde(default = "default_clearcoat_roughness")]
+    pub clearcoat_roughness: f32,
+    #[serde(default)]
+    pub subsurface: f32,
+    #[serde(default = "default_subsurface_color")]
+    pub subsurface_color: [f32; 3],
+    #[serde(default = "default_subsurface_radius")]
+    pub subsurface_radius: f32,
+    #[serde(default)]
+    pub anisotropy: f32,
+    #[serde(default)]
+    pub anisotropy_rotation: f32,
+    #[serde(default)]
+    pub sheen: f32,
+    #[serde(default = "default_secondary_color")]
+    pub secondary_color: [f32; 3],
+    #[serde(default = "default_shader_mode")]
+    pub shader_mode: String,
+    #[serde(default = "default_shader_scale")]
+    pub shader_scale: f32,
+    #[serde(default)]
+    pub shader_params: [f32; 4],
+    #[serde(default)]
+    pub edge_wear: f32,
+    #[serde(default)]
+    pub grime: f32,
+    #[serde(default)]
+    pub rust: f32,
+    #[serde(default)]
+    pub dust_amount: f32,
+    #[serde(default)]
+    pub snow_amount: f32,
+    #[serde(default)]
+    pub wetness: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuMaterial {
+    pub base_color_metallic: [f32; 4],
+    pub emissive_roughness: [f32; 4],
+    pub opt_params: [f32; 4],
+    pub clear_sss: [f32; 4],
+    pub sss_color_aniso: [f32; 4],
+    pub secondary_aniso_rot: [f32; 4],
+    pub shader_info: [f32; 4],
+    pub shader_params: [f32; 4],
+    pub weather_a: [f32; 4],
+    pub weather_b: [f32; 4],
 }
 
 impl Default for Material {
@@ -58,11 +247,74 @@ impl Default for Material {
             opacity: 1.0,
             additive: false,
             role: PartRole::Solid,
+            clearcoat: 0.0,
+            clearcoat_roughness: default_clearcoat_roughness(),
+            subsurface: 0.0,
+            subsurface_color: default_subsurface_color(),
+            subsurface_radius: default_subsurface_radius(),
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            sheen: 0.0,
+            secondary_color: default_secondary_color(),
+            shader_mode: default_shader_mode(),
+            shader_scale: default_shader_scale(),
+            shader_params: [0.0; 4],
+            edge_wear: 0.0,
+            grime: 0.0,
+            rust: 0.0,
+            dust_amount: 0.0,
+            snow_amount: 0.0,
+            wetness: 0.0,
         }
     }
 }
 
 impl Material {
+    pub fn to_gpu(&self) -> GpuMaterial {
+        GpuMaterial {
+            base_color_metallic: [
+                self.base_color[0],
+                self.base_color[1],
+                self.base_color[2],
+                self.metallic,
+            ],
+            emissive_roughness: [
+                self.emissive_color[0] * self.emissive_strength,
+                self.emissive_color[1] * self.emissive_strength,
+                self.emissive_color[2] * self.emissive_strength,
+                self.roughness,
+            ],
+            opt_params: [self.ior, self.transmission, self.opacity, self.clearcoat],
+            clear_sss: [
+                self.clearcoat_roughness,
+                self.subsurface,
+                self.subsurface_radius,
+                self.sheen,
+            ],
+            sss_color_aniso: [
+                self.subsurface_color[0],
+                self.subsurface_color[1],
+                self.subsurface_color[2],
+                self.anisotropy,
+            ],
+            secondary_aniso_rot: [
+                self.secondary_color[0],
+                self.secondary_color[1],
+                self.secondary_color[2],
+                self.anisotropy_rotation.to_radians(),
+            ],
+            shader_info: [
+                shader_mode_id(&self.shader_mode) as f32,
+                self.shader_scale,
+                if self.role == PartRole::Fx { 1.0 } else { 0.0 },
+                if self.additive { 1.0 } else { 0.0 },
+            ],
+            shader_params: self.shader_params,
+            weather_a: [self.edge_wear, self.grime, self.rust, self.dust_amount],
+            weather_b: [self.snow_amount, self.wetness, 0.0, 0.0],
+        }
+    }
+
     pub fn from_preset(name: &str) -> Result<Self, String> {
         let m = match name {
             "matte_obsidian" => Self {
@@ -174,6 +426,218 @@ impl Material {
         }
         Ok(self)
     }
+
+    pub fn apply_ext_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        if let Some(v) = obj.get("preset") {
+            let p = v.as_str().ok_or("preset must be a string")?;
+            let role = self.role;
+            let add = self.additive;
+            *self = Self::from_preset(p)?;
+            self.role = role;
+            self.additive = add;
+        }
+        if let Some(v) = obj.get("base_color").or_else(|| obj.get("color")) {
+            let c = parse_vec3_f32(v, "base_color")?;
+            validate_color(c, "base_color")?;
+            self.base_color = c;
+        }
+        if let Some(v) = obj.get("secondary_color") {
+            let c = parse_vec3_f32(v, "secondary_color")?;
+            validate_color(c, "secondary_color")?;
+            self.secondary_color = c;
+        }
+        if let Some(v) = obj.get("emissive_color") {
+            let c = parse_vec3_f32(v, "emissive_color")?;
+            validate_color(c, "emissive_color")?;
+            self.emissive_color = c;
+        }
+        if let Some(v) = obj.get("emissive_strength") {
+            let s = parse_f32(v, "emissive_strength")?;
+            if !(s.is_finite() && (0.0..=1000.0).contains(&s)) {
+                return Err(format!("emissive_strength must be in 0..=1000, got {s:?}"));
+            }
+            self.emissive_strength = s;
+        }
+        if let Some(v) = obj.get("metallic") {
+            let m = parse_f32(v, "metallic")?;
+            validate_unit(m, "metallic")?;
+            self.metallic = m;
+        }
+        if let Some(v) = obj.get("roughness") {
+            let r = parse_f32(v, "roughness")?;
+            validate_unit(r, "roughness")?;
+            self.roughness = r.max(0.02);
+        }
+        if let Some(v) = obj.get("ior") {
+            let i = parse_f32(v, "ior")?;
+            if !(i.is_finite() && (1.0..=3.0).contains(&i)) {
+                return Err(format!("ior must be in 1.0..=3.0, got {i:?}"));
+            }
+            self.ior = i;
+        }
+        if let Some(v) = obj.get("transmission") {
+            let t = parse_f32(v, "transmission")?;
+            validate_unit(t, "transmission")?;
+            self.transmission = t;
+        }
+        if let Some(v) = obj.get("opacity") {
+            let o = parse_f32(v, "opacity")?;
+            validate_unit(o, "opacity")?;
+            self.opacity = o;
+        }
+        if let Some(v) = obj.get("additive") {
+            self.additive = v.as_bool().ok_or("additive must be a bool")?;
+        }
+        if let Some(v) = obj.get("role") {
+            let s = v.as_str().ok_or("role must be a string")?;
+            self.role = match s.to_ascii_lowercase().as_str() {
+                "solid" => PartRole::Solid,
+                "fx" => PartRole::Fx,
+                other => return Err(format!("role must be 'solid' or 'fx', got '{other}'")),
+            };
+        }
+        if let Some(v) = obj.get("clearcoat") {
+            let x = parse_f32(v, "clearcoat")?;
+            validate_unit(x, "clearcoat")?;
+            self.clearcoat = x;
+        }
+        if let Some(v) = obj.get("clearcoat_roughness") {
+            let x = parse_f32(v, "clearcoat_roughness")?;
+            validate_unit(x, "clearcoat_roughness")?;
+            self.clearcoat_roughness = x.max(0.02);
+        }
+        if let Some(v) = obj.get("subsurface") {
+            let x = parse_f32(v, "subsurface")?;
+            validate_unit(x, "subsurface")?;
+            self.subsurface = x;
+        }
+        if let Some(v) = obj.get("subsurface_color") {
+            let c = parse_vec3_f32(v, "subsurface_color")?;
+            validate_color(c, "subsurface_color")?;
+            self.subsurface_color = c;
+        }
+        if let Some(v) = obj.get("subsurface_radius") {
+            let x = parse_f32(v, "subsurface_radius")?;
+            if !(x.is_finite() && (0.0..=10.0).contains(&x)) {
+                return Err(format!("subsurface_radius must be in 0..=10, got {x:?}"));
+            }
+            self.subsurface_radius = x;
+        }
+        if let Some(v) = obj.get("anisotropy") {
+            let x = parse_f32(v, "anisotropy")?;
+            if !(x.is_finite() && (-1.0..=1.0).contains(&x)) {
+                return Err(format!("anisotropy must be in -1..=1, got {x:?}"));
+            }
+            self.anisotropy = x;
+        }
+        if let Some(v) = obj.get("anisotropy_rotation") {
+            let x = parse_f32(v, "anisotropy_rotation")?;
+            if !x.is_finite() {
+                return Err("anisotropy_rotation must be finite".to_string());
+            }
+            self.anisotropy_rotation = x;
+        }
+        if let Some(v) = obj.get("sheen") {
+            let x = parse_f32(v, "sheen")?;
+            validate_unit(x, "sheen")?;
+            self.sheen = x;
+        }
+        if let Some(v) = obj.get("shader_mode") {
+            let s = v.as_str().ok_or("shader_mode must be a string")?.to_ascii_lowercase();
+            if !SHADER_MODES.contains(&s.as_str()) {
+                return Err(format!(
+                    "unknown shader_mode '{s}'; available: {}",
+                    SHADER_MODES.join(", ")
+                ));
+            }
+            self.shader_mode = s;
+        }
+        if let Some(v) = obj.get("shader_scale") {
+            let x = parse_f32(v, "shader_scale")?;
+            if !(x.is_finite() && x > 0.0 && x <= 1000.0) {
+                return Err(format!("shader_scale must be in (0, 1000], got {x:?}"));
+            }
+            self.shader_scale = x;
+        }
+        if let Some(v) = obj.get("shader_params") {
+            let arr = v.as_array().ok_or("shader_params must be a 4-number array")?;
+            if arr.len() != 4 {
+                return Err(format!("shader_params must have 4 elements, got {}", arr.len()));
+            }
+            let mut out = [0.0f32; 4];
+            for (i, item) in arr.iter().enumerate() {
+                let f = parse_f32(item, "shader_params")?;
+                if !f.is_finite() {
+                    return Err("shader_params values must be finite".to_string());
+                }
+                out[i] = f;
+            }
+            self.shader_params = out;
+        }
+        for (key, dst) in [
+            ("edge_wear", &mut self.edge_wear),
+            ("grime", &mut self.grime),
+            ("rust", &mut self.rust),
+            ("dust_amount", &mut self.dust_amount),
+            ("snow_amount", &mut self.snow_amount),
+            ("wetness", &mut self.wetness),
+        ] {
+            if let Some(v) = obj.get(key) {
+                let x = parse_f32(v, key)?;
+                validate_unit(x, key)?;
+                *dst = x;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_f32(v: &serde_json::Value, label: &str) -> Result<f32, String> {
+    let f = v
+        .as_f64()
+        .ok_or_else(|| format!("{label} must be a number"))? as f32;
+    if !f.is_finite() {
+        return Err(format!("{label} must be finite"));
+    }
+    Ok(f)
+}
+
+pub fn parse_f64(v: &serde_json::Value, label: &str) -> Result<f64, String> {
+    let f = v
+        .as_f64()
+        .ok_or_else(|| format!("{label} must be a number"))?;
+    if !f.is_finite() {
+        return Err(format!("{label} must be finite"));
+    }
+    Ok(f)
+}
+
+pub fn parse_vec3_f32(v: &serde_json::Value, label: &str) -> Result<[f32; 3], String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{label} must be a 3-number array"))?;
+    if arr.len() != 3 {
+        return Err(format!("{label} must have 3 elements, got {}", arr.len()));
+    }
+    Ok([
+        parse_f32(&arr[0], label)?,
+        parse_f32(&arr[1], label)?,
+        parse_f32(&arr[2], label)?,
+    ])
+}
+
+pub fn parse_vec3_f64(v: &serde_json::Value, label: &str) -> Result<[f64; 3], String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{label} must be a 3-number array"))?;
+    if arr.len() != 3 {
+        return Err(format!("{label} must have 3 elements, got {}", arr.len()));
+    }
+    Ok([
+        parse_f64(&arr[0], label)?,
+        parse_f64(&arr[1], label)?,
+        parse_f64(&arr[2], label)?,
+    ])
 }
 
 pub fn validate_color(c: [f32; 3], label: &str) -> Result<(), String> {
@@ -226,6 +690,20 @@ pub struct Light {
     pub intensity: f32,
     pub size: f32,
     pub cast_shadows: bool,
+    #[serde(default = "default_cone_angle_deg")]
+    pub cone_angle_deg: f32,
+    #[serde(default = "default_spot_softness")]
+    pub spot_softness: f32,
+    #[serde(default = "default_area_shape")]
+    pub area_shape: String,
+    #[serde(default = "default_one_f32")]
+    pub area_width: f32,
+    #[serde(default = "default_one_f32")]
+    pub area_height: f32,
+    #[serde(default = "default_gobo_pattern")]
+    pub gobo_pattern: String,
+    #[serde(default = "default_gobo_scale")]
+    pub gobo_scale: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -287,6 +765,24 @@ pub struct Camera {
     pub frame_focal_mm: f64,
     pub fill: f64,
     pub ortho: bool,
+    #[serde(default)]
+    pub dof_enabled: bool,
+    #[serde(default)]
+    pub focus_distance: Option<f64>,
+    #[serde(default)]
+    pub focus_target: Option<String>,
+    #[serde(default = "default_aperture_fstop")]
+    pub aperture_fstop: f32,
+    #[serde(default)]
+    pub shake_amp: f32,
+    #[serde(default = "default_one_f32")]
+    pub shake_freq: f32,
+    #[serde(default)]
+    pub shake_seed: u64,
+    #[serde(default)]
+    pub shake_offset: [f64; 3],
+    #[serde(default)]
+    pub shake_rot_deg: [f64; 3],
 }
 
 impl Default for Camera {
@@ -301,7 +797,126 @@ impl Default for Camera {
             frame_focal_mm: 50.0,
             fill: 0.68,
             ortho: false,
+            dof_enabled: false,
+            focus_distance: None,
+            focus_target: None,
+            aperture_fstop: default_aperture_fstop(),
+            shake_amp: 0.0,
+            shake_freq: 1.0,
+            shake_seed: 0,
+            shake_offset: [0.0; 3],
+            shake_rot_deg: [0.0; 3],
         }
+    }
+}
+
+impl Camera {
+    pub fn apply_ext_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        if let Some(v) = obj.get("preset") {
+            let p = v.as_str().ok_or("preset must be a string")?;
+            let _ = camera_view_direction(p)?;
+            self.preset = p.to_string();
+        }
+        if let Some(v) = obj.get("position") {
+            if v.is_null() {
+                self.position = None;
+            } else {
+                self.position = Some(parse_vec3_f64(v, "position")?);
+            }
+        }
+        if let Some(v) = obj.get("target") {
+            if v.is_null() {
+                self.target = None;
+            } else {
+                self.target = Some(parse_vec3_f64(v, "target")?);
+            }
+        }
+        if let Some(v) = obj.get("target_part") {
+            self.target_part = v.as_str().ok_or("target_part must be a string")?.to_string();
+        }
+        if let Some(v) = obj.get("up") {
+            let u = parse_vec3_f64(v, "up")?;
+            if DVec3::from_array(u).length_squared() < 1e-12 {
+                return Err("camera up vector cannot be zero".to_string());
+            }
+            self.up = u;
+        }
+        if let Some(v) = obj.get("focal_length_mm") {
+            let mm = parse_f64(v, "focal_length_mm")?;
+            if !(8.0..=400.0).contains(&mm) {
+                return Err(format!("focal_length_mm must be in 8..=400, got {mm:?}"));
+            }
+            self.focal_length_mm = mm;
+        }
+        if let Some(v) = obj.get("frame_focal_mm") {
+            let mm = parse_f64(v, "frame_focal_mm")?;
+            if !(8.0..=400.0).contains(&mm) {
+                return Err(format!("frame_focal_mm must be in 8..=400, got {mm:?}"));
+            }
+            self.frame_focal_mm = mm;
+        }
+        if let Some(v) = obj.get("fill") {
+            let f = parse_f64(v, "fill")?;
+            if !(0.1..=0.98).contains(&f) {
+                return Err(format!("fill must be in 0.1..=0.98, got {f:?}"));
+            }
+            self.fill = f;
+        }
+        if let Some(v) = obj.get("ortho") {
+            self.ortho = v.as_bool().ok_or("ortho must be a bool")?;
+        }
+        if let Some(v) = obj.get("dof_enabled") {
+            self.dof_enabled = v.as_bool().ok_or("dof_enabled must be a bool")?;
+        }
+        if let Some(v) = obj.get("focus_distance") {
+            if v.is_null() {
+                self.focus_distance = None;
+            } else {
+                let d = parse_f64(v, "focus_distance")?;
+                if d <= 0.0 {
+                    return Err(format!("focus_distance must be > 0, got {d:?}"));
+                }
+                self.focus_distance = Some(d);
+            }
+        }
+        if let Some(v) = obj.get("focus_target") {
+            if v.is_null() {
+                self.focus_target = None;
+            } else {
+                self.focus_target = Some(v.as_str().ok_or("focus_target must be a string")?.to_string());
+            }
+        }
+        if let Some(v) = obj.get("aperture_fstop") {
+            let f = parse_f32(v, "aperture_fstop")?;
+            if !(0.7..=32.0).contains(&f) {
+                return Err(format!("aperture_fstop must be in 0.7..=32.0, got {f:?}"));
+            }
+            self.aperture_fstop = f;
+        }
+        if let Some(v) = obj.get("shake_amp") {
+            let x = parse_f32(v, "shake_amp")?;
+            if !(0.0..=10.0).contains(&x) {
+                return Err(format!("shake_amp must be in 0..=10, got {x:?}"));
+            }
+            self.shake_amp = x;
+        }
+        if let Some(v) = obj.get("shake_freq") {
+            let x = parse_f32(v, "shake_freq")?;
+            if !(0.0..=100.0).contains(&x) {
+                return Err(format!("shake_freq must be in 0..=100, got {x:?}"));
+            }
+            self.shake_freq = x;
+        }
+        if let Some(v) = obj.get("shake_seed") {
+            self.shake_seed = v.as_u64().ok_or("shake_seed must be a non-negative integer")?;
+        }
+        if let Some(v) = obj.get("shake_offset") {
+            self.shake_offset = parse_vec3_f64(v, "shake_offset")?;
+        }
+        if let Some(v) = obj.get("shake_rot_deg") {
+            self.shake_rot_deg = parse_vec3_f64(v, "shake_rot_deg")?;
+        }
+        Ok(())
     }
 }
 
@@ -314,6 +929,57 @@ pub struct Lookdev {
     pub fog: Fog,
     pub ground: Ground,
     pub camera: Camera,
+    // Phase 6 extended lighting, atmosphere, post-FX & backdrop state
+    #[serde(default = "default_one_f32")]
+    pub exposure: f32,
+    #[serde(default = "default_white_balance_k")]
+    pub white_balance_k: f32,
+    #[serde(default)]
+    pub hdri_path: Option<String>,
+    #[serde(default = "default_one_f32")]
+    pub hdri_strength: f32,
+    #[serde(default)]
+    pub hdri_rotation_deg: f32,
+    #[serde(default)]
+    pub sun_enabled: bool,
+    #[serde(default = "default_sun_elevation")]
+    pub sun_elevation_deg: f32,
+    #[serde(default = "default_sun_azimuth")]
+    pub sun_azimuth_deg: f32,
+    #[serde(default = "default_sun_turbidity")]
+    pub sun_turbidity: f32,
+    #[serde(default)]
+    pub caustics_strength: f32,
+    #[serde(default = "default_caustics_scale")]
+    pub caustics_scale: f32,
+    #[serde(default = "default_caustics_color")]
+    pub caustics_color: [f32; 3],
+    #[serde(default = "default_true")]
+    pub bloom_enabled: bool,
+    #[serde(default = "default_one_f32")]
+    pub bloom_threshold: f32,
+    #[serde(default = "default_bloom_strength")]
+    pub bloom_strength: f32,
+    #[serde(default)]
+    pub vignette_strength: f32,
+    #[serde(default = "default_vignette_radius")]
+    pub vignette_radius: f32,
+    #[serde(default)]
+    pub chromatic_aberration: f32,
+    #[serde(default)]
+    pub film_grain: f32,
+    #[serde(default = "default_lut_preset")]
+    pub lut_preset: String,
+    #[serde(default = "default_color_grade")]
+    pub color_grade: [f32; 3],
+    #[serde(default = "default_backdrop_mode")]
+    pub backdrop_mode: String,
+    #[serde(default = "default_backdrop_color_a")]
+    pub backdrop_color_a: [f32; 3],
+    #[serde(default = "default_backdrop_color_b")]
+    pub backdrop_color_b: [f32; 3],
+    #[serde(default = "default_backdrop_seed")]
+    pub backdrop_seed: u64,
 }
 
 impl Default for Lookdev {
@@ -326,6 +992,31 @@ impl Default for Lookdev {
             fog: Fog::default(),
             ground: Ground::default(),
             camera: Camera::default(),
+            exposure: 1.0,
+            white_balance_k: default_white_balance_k(),
+            hdri_path: None,
+            hdri_strength: 1.0,
+            hdri_rotation_deg: 0.0,
+            sun_enabled: false,
+            sun_elevation_deg: default_sun_elevation(),
+            sun_azimuth_deg: default_sun_azimuth(),
+            sun_turbidity: default_sun_turbidity(),
+            caustics_strength: 0.0,
+            caustics_scale: default_caustics_scale(),
+            caustics_color: default_caustics_color(),
+            bloom_enabled: true,
+            bloom_threshold: 1.0,
+            bloom_strength: default_bloom_strength(),
+            vignette_strength: 0.0,
+            vignette_radius: default_vignette_radius(),
+            chromatic_aberration: 0.0,
+            film_grain: 0.0,
+            lut_preset: default_lut_preset(),
+            color_grade: default_color_grade(),
+            backdrop_mode: default_backdrop_mode(),
+            backdrop_color_a: default_backdrop_color_a(),
+            backdrop_color_b: default_backdrop_color_b(),
+            backdrop_seed: default_backdrop_seed(),
         };
         l.apply_light_preset("three_point", None, None).expect("default preset");
         l
@@ -349,6 +1040,13 @@ fn rel_light(
         intensity,
         size,
         cast_shadows,
+        cone_angle_deg: default_cone_angle_deg(),
+        spot_softness: default_spot_softness(),
+        area_shape: default_area_shape(),
+        area_width: 1.0,
+        area_height: 1.0,
+        gobo_pattern: default_gobo_pattern(),
+        gobo_scale: default_gobo_scale(),
     }
 }
 
@@ -479,7 +1177,343 @@ impl Lookdev {
             intensity: intens,
             size: 1.0,
             cast_shadows: self.lights.is_empty(),
+            cone_angle_deg: default_cone_angle_deg(),
+            spot_softness: default_spot_softness(),
+            area_shape: default_area_shape(),
+            area_width: 1.0,
+            area_height: 1.0,
+            gobo_pattern: default_gobo_pattern(),
+            gobo_scale: default_gobo_scale(),
         });
+        Ok(())
+    }
+
+    pub fn add_custom_light_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        let kind = match obj.get("kind") {
+            Some(v) => LightKind::parse(v.as_str().ok_or("light kind must be a string")?)?,
+            None => LightKind::Point,
+        };
+        let intensity = match obj.get("intensity") {
+            Some(v) => {
+                let f = parse_f32(v, "intensity")?;
+                if !(0.0..=1000.0).contains(&f) {
+                    return Err(format!("light intensity must be in 0..=1000, got {f:?}"));
+                }
+                f
+            }
+            None => 3.0,
+        };
+        let color = match obj.get("color") {
+            Some(v) => {
+                let c = parse_vec3_f32(v, "color")?;
+                validate_color(c, "light color")?;
+                c
+            }
+            None => [1.0, 0.97, 0.92],
+        };
+        let position = match obj.get("position") {
+            Some(v) if !v.is_null() => Some(parse_vec3_f64(v, "position")?),
+            _ => None,
+        };
+        let target = match obj.get("target") {
+            Some(v) if !v.is_null() => Some(parse_vec3_f64(v, "target")?),
+            _ => None,
+        };
+        let position_is_relative = match obj.get("position_is_relative") {
+            Some(v) => v.as_bool().ok_or("position_is_relative must be a bool")?,
+            None => position.is_none(),
+        };
+        let size = match obj.get("size") {
+            Some(v) => {
+                let s = parse_f32(v, "size")?;
+                if !(s > 0.0 && s <= 1000.0) {
+                    return Err(format!("light size must be in (0, 1000], got {s:?}"));
+                }
+                s
+            }
+            None => 1.0,
+        };
+        let cast_shadows = match obj.get("cast_shadows") {
+            Some(v) => v.as_bool().ok_or("cast_shadows must be a bool")?,
+            None => self.lights.is_empty(),
+        };
+        let cone_angle_deg = match obj.get("cone_angle_deg") {
+            Some(v) => {
+                let a = parse_f32(v, "cone_angle_deg")?;
+                if !(1.0..=179.0).contains(&a) {
+                    return Err(format!("cone_angle_deg must be in 1..=179, got {a:?}"));
+                }
+                a
+            }
+            None => default_cone_angle_deg(),
+        };
+        let spot_softness = match obj.get("spot_softness") {
+            Some(v) => {
+                let s = parse_f32(v, "spot_softness")?;
+                validate_unit(s, "spot_softness")?;
+                s
+            }
+            None => default_spot_softness(),
+        };
+        let area_shape = match obj.get("area_shape") {
+            Some(v) => {
+                let s = v.as_str().ok_or("area_shape must be a string")?.to_ascii_lowercase();
+                if !AREA_SHAPES.contains(&s.as_str()) {
+                    return Err(format!(
+                        "unknown area_shape '{s}'; available: {}",
+                        AREA_SHAPES.join(", ")
+                    ));
+                }
+                s
+            }
+            None => default_area_shape(),
+        };
+        let area_width = match obj.get("area_width") {
+            Some(v) => {
+                let w = parse_f32(v, "area_width")?;
+                if !(w > 0.0 && w <= 1000.0) {
+                    return Err(format!("area_width must be in (0, 1000], got {w:?}"));
+                }
+                w
+            }
+            None => 1.0,
+        };
+        let area_height = match obj.get("area_height") {
+            Some(v) => {
+                let h = parse_f32(v, "area_height")?;
+                if !(h > 0.0 && h <= 1000.0) {
+                    return Err(format!("area_height must be in (0, 1000], got {h:?}"));
+                }
+                h
+            }
+            None => 1.0,
+        };
+        let gobo_pattern = match obj.get("gobo_pattern") {
+            Some(v) => {
+                let s = v.as_str().ok_or("gobo_pattern must be a string")?.to_ascii_lowercase();
+                if !GOBO_PATTERNS.contains(&s.as_str()) {
+                    return Err(format!(
+                        "unknown gobo_pattern '{s}'; available: {}",
+                        GOBO_PATTERNS.join(", ")
+                    ));
+                }
+                s
+            }
+            None => default_gobo_pattern(),
+        };
+        let gobo_scale = match obj.get("gobo_scale") {
+            Some(v) => {
+                let s = parse_f32(v, "gobo_scale")?;
+                if !(s > 0.0 && s <= 1000.0) {
+                    return Err(format!("gobo_scale must be in (0, 1000], got {s:?}"));
+                }
+                s
+            }
+            None => default_gobo_scale(),
+        };
+        let final_pos = position.unwrap_or([-2.0, -1.8, 2.5]);
+        self.lights.push(Light {
+            kind,
+            position: Some(final_pos),
+            target,
+            position_is_relative,
+            color,
+            intensity,
+            size,
+            cast_shadows,
+            cone_angle_deg,
+            spot_softness,
+            area_shape,
+            area_width,
+            area_height,
+            gobo_pattern,
+            gobo_scale,
+        });
+        Ok(())
+    }
+
+    pub fn apply_ext_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        if let Some(v) = obj.get("clear_lights") {
+            if v.as_bool().unwrap_or(false) {
+                self.lights.clear();
+            }
+        }
+        if let Some(v) = obj.get("ambient_color") {
+            let c = parse_vec3_f32(v, "ambient_color")?;
+            validate_color(c, "ambient_color")?;
+            self.ambient_color = c;
+        }
+        if let Some(v) = obj.get("ambient_strength") {
+            let s = parse_f32(v, "ambient_strength")?;
+            if !(0.0..=100.0).contains(&s) {
+                return Err(format!("ambient_strength must be in 0..=100, got {s:?}"));
+            }
+            self.ambient_strength = s;
+        }
+        if let Some(v) = obj.get("background_color") {
+            let c = parse_vec3_f32(v, "background_color")?;
+            validate_color(c, "background_color")?;
+            self.background_color = c;
+        }
+        if let Some(v) = obj.get("exposure") {
+            let e = parse_f32(v, "exposure")?;
+            if !(0.01..=100.0).contains(&e) {
+                return Err(format!("exposure must be in 0.01..=100.0, got {e:?}"));
+            }
+            self.exposure = e;
+        }
+        if let Some(v) = obj.get("white_balance_k") {
+            let k = parse_f32(v, "white_balance_k")?;
+            if !(1500.0..=20000.0).contains(&k) {
+                return Err(format!("white_balance_k must be in 1500..=20000, got {k:?}"));
+            }
+            self.white_balance_k = k;
+        }
+        if let Some(v) = obj.get("hdri_path") {
+            if v.is_null() {
+                self.hdri_path = None;
+            } else {
+                let p = v.as_str().ok_or("hdri_path must be a string or null")?;
+                if p.is_empty() {
+                    self.hdri_path = None;
+                } else {
+                    // Validate existence & parseability immediately.
+                    crate::wgpu_render::validate_env_image(p)?;
+                    self.hdri_path = Some(p.to_string());
+                }
+            }
+        }
+        if let Some(v) = obj.get("hdri_strength") {
+            let s = parse_f32(v, "hdri_strength")?;
+            if !(0.0..=100.0).contains(&s) {
+                return Err(format!("hdri_strength must be in 0..=100, got {s:?}"));
+            }
+            self.hdri_strength = s;
+        }
+        if let Some(v) = obj.get("hdri_rotation_deg") {
+            self.hdri_rotation_deg = parse_f32(v, "hdri_rotation_deg")?;
+        }
+        if let Some(v) = obj.get("sun_enabled") {
+            self.sun_enabled = v.as_bool().ok_or("sun_enabled must be a bool")?;
+        }
+        if let Some(v) = obj.get("sun_elevation_deg") {
+            let e = parse_f32(v, "sun_elevation_deg")?;
+            if !(-10.0..=90.0).contains(&e) {
+                return Err(format!("sun_elevation_deg must be in -10..=90, got {e:?}"));
+            }
+            self.sun_elevation_deg = e;
+        }
+        if let Some(v) = obj.get("sun_azimuth_deg") {
+            self.sun_azimuth_deg = parse_f32(v, "sun_azimuth_deg")?;
+        }
+        if let Some(v) = obj.get("sun_turbidity") {
+            let t = parse_f32(v, "sun_turbidity")?;
+            if !(1.0..=10.0).contains(&t) {
+                return Err(format!("sun_turbidity must be in 1..=10, got {t:?}"));
+            }
+            self.sun_turbidity = t;
+        }
+        if let Some(v) = obj.get("caustics_strength") {
+            let s = parse_f32(v, "caustics_strength")?;
+            if !(0.0..=20.0).contains(&s) {
+                return Err(format!("caustics_strength must be in 0..=20, got {s:?}"));
+            }
+            self.caustics_strength = s;
+        }
+        if let Some(v) = obj.get("caustics_scale") {
+            let s = parse_f32(v, "caustics_scale")?;
+            if !(s > 0.0 && s <= 100.0) {
+                return Err(format!("caustics_scale must be in (0, 100], got {s:?}"));
+            }
+            self.caustics_scale = s;
+        }
+        if let Some(v) = obj.get("caustics_color") {
+            let c = parse_vec3_f32(v, "caustics_color")?;
+            validate_color(c, "caustics_color")?;
+            self.caustics_color = c;
+        }
+        if let Some(v) = obj.get("bloom_enabled") {
+            self.bloom_enabled = v.as_bool().ok_or("bloom_enabled must be a bool")?;
+        }
+        if let Some(v) = obj.get("bloom_threshold") {
+            let t = parse_f32(v, "bloom_threshold")?;
+            if !(0.0..=100.0).contains(&t) {
+                return Err(format!("bloom_threshold must be in 0..=100, got {t:?}"));
+            }
+            self.bloom_threshold = t;
+        }
+        if let Some(v) = obj.get("bloom_strength") {
+            let s = parse_f32(v, "bloom_strength")?;
+            if !(0.0..=10.0).contains(&s) {
+                return Err(format!("bloom_strength must be in 0..=10, got {s:?}"));
+            }
+            self.bloom_strength = s;
+        }
+        if let Some(v) = obj.get("vignette_strength") {
+            let s = parse_f32(v, "vignette_strength")?;
+            validate_unit(s, "vignette_strength")?;
+            self.vignette_strength = s;
+        }
+        if let Some(v) = obj.get("vignette_radius") {
+            let r = parse_f32(v, "vignette_radius")?;
+            if !(0.05..=2.0).contains(&r) {
+                return Err(format!("vignette_radius must be in 0.05..=2.0, got {r:?}"));
+            }
+            self.vignette_radius = r;
+        }
+        if let Some(v) = obj.get("chromatic_aberration") {
+            let ca = parse_f32(v, "chromatic_aberration")?;
+            if !(0.0..=0.1).contains(&ca) {
+                return Err(format!("chromatic_aberration must be in 0..=0.1, got {ca:?}"));
+            }
+            self.chromatic_aberration = ca;
+        }
+        if let Some(v) = obj.get("film_grain") {
+            let g = parse_f32(v, "film_grain")?;
+            validate_unit(g, "film_grain")?;
+            self.film_grain = g;
+        }
+        if let Some(v) = obj.get("lut_preset") {
+            let s = v.as_str().ok_or("lut_preset must be a string")?.to_ascii_lowercase();
+            if !LUT_PRESETS.contains(&s.as_str()) {
+                return Err(format!(
+                    "unknown lut_preset '{s}'; available: {}",
+                    LUT_PRESETS.join(", ")
+                ));
+            }
+            self.lut_preset = s;
+        }
+        if let Some(v) = obj.get("color_grade") {
+            let c = parse_vec3_f32(v, "color_grade")?;
+            validate_color(c, "color_grade")?;
+            self.color_grade = c;
+        }
+        if let Some(v) = obj.get("backdrop_mode") {
+            let s = v.as_str().ok_or("backdrop_mode must be a string")?.to_ascii_lowercase();
+            if !BACKDROP_MODES.contains(&s.as_str()) {
+                return Err(format!(
+                    "unknown backdrop_mode '{s}'; available: {}",
+                    BACKDROP_MODES.join(", ")
+                ));
+            }
+            self.backdrop_mode = s;
+        }
+        if let Some(v) = obj.get("backdrop_color_a") {
+            let c = parse_vec3_f32(v, "backdrop_color_a")?;
+            validate_color(c, "backdrop_color_a")?;
+            self.backdrop_color_a = c;
+        }
+        if let Some(v) = obj.get("backdrop_color_b") {
+            let c = parse_vec3_f32(v, "backdrop_color_b")?;
+            validate_color(c, "backdrop_color_b")?;
+            self.backdrop_color_b = c;
+        }
+        if let Some(v) = obj.get("backdrop_seed") {
+            self.backdrop_seed = v.as_u64().ok_or("backdrop_seed must be a non-negative integer")?;
+        }
+        if let Some(v) = obj.get("fog_enabled") {
+            self.fog.enabled = v.as_bool().ok_or("fog_enabled must be a bool")?;
+        }
         Ok(())
     }
 }
@@ -488,7 +1522,7 @@ pub fn scene_bounds(parts: &[Part]) -> (DVec3, DVec3, DVec3, f64) {
     if parts.is_empty() {
         return (DVec3::splat(-0.5), DVec3::splat(0.5), DVec3::ZERO, 0.866_025_4);
     }
-    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.positions.iter().copied()));
+    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.world_positions()));
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-5);
     (lo, hi, center, radius)
@@ -533,6 +1567,9 @@ pub struct ResolvedCamera {
     pub far: f64,
     pub focal_length_mm: f64,
     pub ortho: bool,
+    pub dof_enabled: bool,
+    pub focus_distance: f64,
+    pub aperture_fstop: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -545,6 +1582,13 @@ pub struct ResolvedLight {
     pub intensity: f32,
     pub size: f32,
     pub cast_shadows: bool,
+    pub cone_angle_deg: f32,
+    pub spot_softness: f32,
+    pub area_shape: String,
+    pub area_width: f32,
+    pub area_height: f32,
+    pub gobo_pattern: String,
+    pub gobo_scale: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -560,7 +1604,7 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     let focus_parts: Vec<&Part> = if cam.target_part == "all" || parts.is_empty() {
         let solids: Vec<&Part> = parts
             .iter()
-            .filter(|p| p.material.role == PartRole::Solid && !p.positions.is_empty())
+            .filter(|p| p.material.role == PartRole::Solid && !p.mesh.positions.is_empty())
             .collect();
         if solids.is_empty() {
             parts.iter().collect()
@@ -585,9 +1629,9 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     let (lo, hi) = if focus_parts.is_empty() {
         (scene_lo, scene_hi)
     } else {
-        bounds(focus_parts.iter().flat_map(|p| p.positions.iter().copied()))
+        bounds(focus_parts.iter().flat_map(|p| p.world_positions()))
     };
-    let target = cam
+    let mut target = cam
         .target
         .map(DVec3::from_array)
         .unwrap_or_else(|| (lo + hi) * 0.5);
@@ -598,7 +1642,7 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     let fov_y = vertical_fov_rad(cam.focal_length_mm);
     let frame_fov_y = vertical_fov_rad(cam.frame_focal_mm);
 
-    let (eye, up) = if let Some(pos) = cam.position {
+    let (mut eye, up) = if let Some(pos) = cam.position {
         let eye = DVec3::from_array(pos);
         let back = (eye - target).try_normalize().unwrap_or(default_back);
         let up_in = DVec3::from_array(cam.up).try_normalize().unwrap_or(DVec3::Z);
@@ -639,6 +1683,45 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
         (target + back * dist, cam_up)
     };
 
+    // Apply optional handheld camera shake offset/rotation.
+    let shake_off = DVec3::from_array(cam.shake_offset);
+    let shake_rot = DVec3::from_array(cam.shake_rot_deg);
+    if shake_off.length_squared() > 0.0 {
+        eye += shake_off;
+        target += shake_off * 0.35;
+    }
+    if shake_rot.length_squared() > 0.0 {
+        let q = glam::DQuat::from_euler(
+            glam::EulerRot::ZYX,
+            shake_rot.z.to_radians(),
+            shake_rot.y.to_radians(),
+            shake_rot.x.to_radians(),
+        );
+        target = eye + q * (target - eye);
+    }
+
+    let focus_distance = if let Some(d) = cam.focus_distance {
+        d
+    } else if let Some(ref ft) = cam.focus_target {
+        let matched: Vec<&Part> = parts
+            .iter()
+            .filter(|p| {
+                p.name
+                    .strip_prefix(ft.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+            .collect();
+        if !matched.is_empty() {
+            let (flo, fhi) = bounds(matched.iter().flat_map(|p| p.world_positions()));
+            let fc = (flo + fhi) * 0.5;
+            (fc - eye).length().max(1e-4)
+        } else {
+            (target - eye).length().max(1e-4)
+        }
+    } else {
+        (target - eye).length().max(1e-4)
+    };
+
     let d_center = (eye - scene_center).length().max(scene_radius);
     let near = (d_center - scene_radius * 2.2)
         .max(scene_radius * 0.01)
@@ -657,6 +1740,9 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
         far,
         focal_length_mm: cam.focal_length_mm,
         ortho: cam.ortho,
+        dof_enabled: cam.dof_enabled,
+        focus_distance,
+        aperture_fstop: cam.aperture_fstop,
     }
 }
 
@@ -686,6 +1772,13 @@ pub fn resolve_lights(lookdev: &Lookdev, parts: &[Part]) -> Vec<ResolvedLight> {
                     l.size
                 },
                 cast_shadows: l.cast_shadows,
+                cone_angle_deg: l.cone_angle_deg,
+                spot_softness: l.spot_softness,
+                area_shape: l.area_shape.clone(),
+                area_width: l.area_width,
+                area_height: l.area_height,
+                gobo_pattern: l.gobo_pattern.clone(),
+                gobo_scale: l.gobo_scale,
             }
         })
         .collect()
@@ -724,6 +1817,31 @@ struct RenderPayload<'a> {
     lights: Vec<ResolvedLight>,
     fog: &'a Fog,
     ground: ResolvedGround,
+    exposure: f32,
+    white_balance_k: f32,
+    hdri_path: &'a Option<String>,
+    hdri_strength: f32,
+    hdri_rotation_deg: f32,
+    sun_enabled: bool,
+    sun_elevation_deg: f32,
+    sun_azimuth_deg: f32,
+    sun_turbidity: f32,
+    caustics_strength: f32,
+    caustics_scale: f32,
+    caustics_color: [f32; 3],
+    bloom_enabled: bool,
+    bloom_threshold: f32,
+    bloom_strength: f32,
+    vignette_strength: f32,
+    vignette_radius: f32,
+    chromatic_aberration: f32,
+    film_grain: f32,
+    lut_preset: &'a str,
+    color_grade: [f32; 3],
+    backdrop_mode: &'a str,
+    backdrop_color_a: [f32; 3],
+    backdrop_color_b: [f32; 3],
+    backdrop_seed: u64,
 }
 
 pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<String, String> {
@@ -733,9 +1851,9 @@ pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<S
             .iter()
             .map(|p| PartPayload {
                 name: &p.name,
-                vertex_count: p.positions.len(),
-                face_count: p.faces.len(),
-                bounds: (!p.positions.is_empty()).then(|| {
+                vertex_count: p.mesh.positions.len(),
+                face_count: p.mesh.faces.len(),
+                bounds: (!p.mesh.positions.is_empty()).then(|| {
                     let (a, b) = p.bounds();
                     (a.to_array(), b.to_array())
                 }),
@@ -751,6 +1869,31 @@ pub fn export_render_payload_json(parts: &[Part], lookdev: &Lookdev) -> Result<S
         lights: resolve_lights(lookdev, parts),
         fog: &lookdev.fog,
         ground: resolve_ground(&lookdev.ground, parts),
+        exposure: lookdev.exposure,
+        white_balance_k: lookdev.white_balance_k,
+        hdri_path: &lookdev.hdri_path,
+        hdri_strength: lookdev.hdri_strength,
+        hdri_rotation_deg: lookdev.hdri_rotation_deg,
+        sun_enabled: lookdev.sun_enabled,
+        sun_elevation_deg: lookdev.sun_elevation_deg,
+        sun_azimuth_deg: lookdev.sun_azimuth_deg,
+        sun_turbidity: lookdev.sun_turbidity,
+        caustics_strength: lookdev.caustics_strength,
+        caustics_scale: lookdev.caustics_scale,
+        caustics_color: lookdev.caustics_color,
+        bloom_enabled: lookdev.bloom_enabled,
+        bloom_threshold: lookdev.bloom_threshold,
+        bloom_strength: lookdev.bloom_strength,
+        vignette_strength: lookdev.vignette_strength,
+        vignette_radius: lookdev.vignette_radius,
+        chromatic_aberration: lookdev.chromatic_aberration,
+        film_grain: lookdev.film_grain,
+        lut_preset: &lookdev.lut_preset,
+        color_grade: lookdev.color_grade,
+        backdrop_mode: &lookdev.backdrop_mode,
+        backdrop_color_a: lookdev.backdrop_color_a,
+        backdrop_color_b: lookdev.backdrop_color_b,
+        backdrop_seed: lookdev.backdrop_seed,
     };
     serde_json::to_string(&payload).map_err(|e| e.to_string())
 }
@@ -830,7 +1973,7 @@ mod tests {
     #[test]
     fn ground_auto_seats_at_bbox_min_z() {
         let mut part = cuboid("b".into(), 2.0, 2.0, 1.0);
-        for p in &mut part.positions {
+        for p in &mut part.mesh_mut().positions {
             p.z += 3.0;
         }
         let g = resolve_ground(
@@ -847,5 +1990,35 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(val["parts"].as_array().unwrap().len(), 0);
         assert!(val["camera"]["near"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn legacy_material_serde_defaults_and_ext_validation() {
+        let legacy = r#"{"preset":"plastic","base_color":[0.2,0.4,0.8],"metallic":0.0,"roughness":0.4,"emissive_color":[0,0,0],"emissive_strength":0.0,"ior":1.5,"transmission":0.0,"opacity":1.0,"role":"Solid"}"#;
+        let mut mat: Material = serde_json::from_str(legacy).unwrap();
+        assert_eq!(mat.shader_mode, "pbr");
+        assert_eq!(mat.shader_scale, 1.0);
+        assert_eq!(mat.clearcoat_roughness, 0.1);
+        let ok: serde_json::Value =
+            serde_json::from_str(r#"{"shader_mode":"carbon_fiber","clearcoat":0.9,"edge_wear":0.5}"#)
+                .unwrap();
+        mat.apply_ext_json(ok.as_object().unwrap()).unwrap();
+        assert_eq!(mat.shader_mode, "carbon_fiber");
+        assert_eq!(mat.clearcoat, 0.9);
+        let gpu = mat.to_gpu();
+        assert_eq!(gpu.shader_info[0], shader_mode_id("carbon_fiber") as f32);
+        let bad: serde_json::Value =
+            serde_json::from_str(r#"{"shader_mode":"invalid_shader"}"#).unwrap();
+        assert!(mat.apply_ext_json(bad.as_object().unwrap()).is_err());
+
+        let mut ld = Lookdev::default();
+        let bad_lut: serde_json::Value = serde_json::from_str(r#"{"lut_preset":"sepia99"}"#).unwrap();
+        assert!(ld.apply_ext_json(bad_lut.as_object().unwrap()).is_err());
+        let good_light: serde_json::Value = serde_json::from_str(
+            r#"{"kind":"spot","position":[1,2,3],"intensity":5.0,"cone_angle_deg":30,"gobo_pattern":"blinds"}"#,
+        )
+        .unwrap();
+        ld.add_custom_light_json(good_light.as_object().unwrap()).unwrap();
+        assert_eq!(ld.lights.last().unwrap().gobo_pattern, "blinds");
     }
 }

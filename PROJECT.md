@@ -122,3 +122,57 @@ Every feature from `ORIGINAL_REQUEST.md` is assigned to a milestone (zero unassi
 
 ### `registry.PACKS` Invariant
 - Every `@command` defined in `python/nullmesh/packs/<pack>.py` MUST appear in `registry.PACKS` mapping to `<pack>`, and core/unknown commands MUST import zero `nullmesh.packs.*` modules.
+- Zero cross-pack imports are allowed (`test_lazy_loading_all_m5_packs` verifies invoking a pack command loads only that single pack).
+
+---
+
+## Phase 6: Complete 200-Function Standard Library & Audit Caveats
+
+### Overview
+- Expand NullMesh from **72 commands** (39 core + 33 pack across 7 packs) to **231 commands** (39 core + 192 pack across **20 lazy-loaded packs** = 7 extended + 13 new), genuinely implementing ALL 200 functions in `.agents/teamwork/ORIGINAL_REQUEST.md` (ZERO stubs/no-ops) with ergonomic typed parameters and full backward compatibility for all 72 existing commands.
+- Fix all 3 prior-audit caveats:
+  1. `export_blueprint(views=...)` forwarding `views` through `layout.py` → `src/lib.rs` → `src/io.rs` with dynamic SVG grid.
+  2. `jobs.py` stale PID detection for `"queued"` as well as `"running"` (persisting `worker.pid` race-free + startup grace period).
+  3. `src/mesh.rs` `analyze()` skipping `PartRole::Fx` for pairwise intersection warnings (+ `shared > 0.0` guard).
+- Preserve all locked-in constraints: zero Blender, zero GUI/windowing/`gles`, `pyyaml>=6` only core dep, lazy loading, atomic rollback + JSON errors, step history, units (`m`/`mm`/`cm`), YAML-only macros, 6-tool FastMCP (`< 1,000` tok), `AGENTS.md` (`< 800` tok, 5 blocks).
+
+### Phase 6 Pack Taxonomy (20 Lazy Packs, 192 Pack Cmds + 39 Core = 231)
+| Pack (`python/nullmesh/packs/*.py`) | Owner | Existing | New | Total |
+|---|---|---:|---:|---:|
+| `primitives.py` (new) | W1 (`worker_geom`) | 0 | 5 | 5 |
+| `modeling.py` (new) | W1 (`worker_geom`) | 0 | 10 | 10 |
+| `deform.py` (new) | W1 (`worker_geom`) | 0 | 10 | 10 |
+| `cad.py` (ext) | W1 (`worker_geom`) | 4 | 12 | 16 |
+| `arch.py` (ext) | W1 (`worker_geom`) | 6 | 6 | 12 |
+| `layout.py` (ext) | W1 (`worker_geom`) | 6 | 8 | 14 |
+| `shaders.py` (new) | W2 (`worker_lookdev`) | 0 | 8 | 8 |
+| `materials.py` (new) | W2 (`worker_lookdev`) | 0 | 10 | 10 |
+| `lighting.py` (new) | W2 (`worker_lookdev`) | 0 | 9 | 9 |
+| `fx.py` (ext) | W2 (`worker_lookdev`) | 5 | 4 | 9 |
+| `camera_post.py` (new) | W2 (`worker_lookdev`) | 0 | 8 | 8 |
+| `diagnostics.py` (new) | W2 (`worker_lookdev`) | 0 | 7 | 7 |
+| `vision.py` (ext) | W2 (`worker_lookdev`) | 6 | 2 | 8 |
+| `nature.py` (ext) | W3 (`worker_sim`) | 5 | 6 | 11 |
+| `organic.py` (new) | W3 (`worker_sim`) | 0 | 10 | 10 |
+| `physics.py` (new) | W3 (`worker_sim`) | 0 | 10 | 10 |
+| `animation.py` (new) | W3 (`worker_sim`) | 0 | 4 | 4 |
+| `rigging.py` (new) | W3 (`worker_sim`) | 0 | 10 | 10 |
+| `mograph.py` (ext) | W3 (`worker_sim`) | 1 | 10 | 11 |
+| `pipeline.py` (new) | W3 (`worker_sim`) | 0 | 10 | 10 |
+
+### Phase 6 Milestones & Disjoint Write Ownership
+| # | Name | Exclusive Files Owned | Dependencies | Status |
+|---|---|---|---|---|
+| P6-M0 | Rust Core, Shaders, PyO3 Primitives & Caveats #1/#3 | `src/*.rs`, `src/shaders/*.wgsl` (`Cargo.toml` unchanged unless needed, zero GUI/gles) | none | IN_PROGRESS |
+| P6-M1 | W1: Geometry, Modeling, Deform, CAD, Arch & Layout | `python/nullmesh/packs/{primitives,modeling,deform,cad,arch,layout}.py`, `tests/test_stdlib_geom.py` | P6-M0 | PLANNED |
+| P6-M2 | W2: Shaders, Materials, Lighting, FX, Camera/Post, Diagnostics & Vision | `python/nullmesh/packs/{shaders,materials,lighting,fx,camera_post,diagnostics,vision}.py`, `tests/test_stdlib_lookdev.py` | P6-M0 | PLANNED |
+| P6-M3 | W3: Nature, Organic, Physics, Animation, Rigging, MoGraph, Pipeline, `jobs.py` (Caveat #2) & `motion.py` | `python/nullmesh/packs/{nature,organic,physics,animation,rigging,mograph,pipeline}.py`, `python/nullmesh/jobs.py`, `python/nullmesh/motion.py`, `tests/test_stdlib_sim.py` | P6-M0 | PLANNED |
+| P6-M4 | Integration, Registry, DSL, Docs & Full 200-Fn Contract Tests | `python/nullmesh/registry.py`, `python/nullmesh/dsl.py`, `tests/test_m5.py`, `tests/test_stdlib_200_contract.py`, `README.md`, `AGENTS.md` | P6-M1, P6-M2, P6-M3 | PLANNED |
+| P6-V | Verification Wave (2 Reviewers, 2 Challengers, 1 Forensic Auditor) + Sentinel Victory Audit | read-only verification | P6-M4 | PLANNED |
+
+### Phase 6 Interface Contracts (P6-M0 Rust → Python Packs)
+- **Raw mesh & meta**: `get_mesh(name)`, `add_mesh(...)`, `set_mesh(...)`, `remove_part(name)`, `rename_part(old, new)`, `set_part_meta(...)`, `get_part_meta(name)`, `instance_clone(source, new_name, offset=None)` (shared `Arc<MeshData>`), `get_extra_json()`, `set_extra_json(s)`, `get_lookdev_json()`, `to_json()`, `Scene.from_json(s)`.
+- **Geometry & analysis**: `bevel_edges`, `subdivide_smooth`, `decimate_mesh`, `deform_part`, `fracture_voronoi`, `remesh_voxel`, `add_wireframe_mesh`, `slice_part_plane`, `part_mass_json`, `check_watertight_json`, `auto_uv_unwrap`, `bake_ao`, `bake_lighting`, `auto_lod`, `cull_frustum`, `closest_point_on_target`.
+- **Lookdev / Shaders / Lights / Camera / Post-FX**: `set_material_ext(target, json)`, `add_custom_light(json)`, `set_lookdev_ext(json)`, `set_camera_ext(json)` with `GpuMaterial` storage buffer in `pbr.wgsl`, `dof.wgsl`, configurable `bloom.wgsl`, upgraded `tonemap.wgsl`, `wireframe.wgsl`, `hdri` RGBE loader, procedural shader modes, weathering overlays, gobo, caustics, and backdrop modes (`cyclorama`, `gradient`, `solid`, `transparent`, `starfield`).
+- **Vision & Export**: `render_depth_map(..., bit_depth=8|16)`, `render_normal_map(..., space="camera"|"world"|"tangent")`, `render_wireframe_pass(...)`, `render_alpha_sticker(...)`, `export_blueprint_svg(path, units_str="m", scale=None, views=None)`, upgraded `write_glb` (materials/UVs/colors/hierarchy), `write_compressed_glb` (`KHR_mesh_quantization`), `write_usd` (`.usda`), `write_fbx` (FBX 7.4 ASCII).
+

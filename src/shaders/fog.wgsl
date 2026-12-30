@@ -4,6 +4,8 @@ struct GpuLight {
     pos_kind: vec4<f32>,
     dir_size: vec4<f32>,
     color_intensity: vec4<f32>,
+    spot_area_gobo: vec4<f32>,
+    extra: vec4<f32>,
 };
 
 struct SceneUniform {
@@ -18,6 +20,12 @@ struct SceneUniform {
     fog_color: vec4<f32>,    // rgb=color, w=anisotropy
     fog_range: vec4<f32>,    // x=start_distance, y=max_distance, z=width, w=height
     lights: array<GpuLight, 8>,
+    env_params: vec4<f32>,
+    sun_params: vec4<f32>,
+    caustics_params: vec4<f32>,
+    caustics_extra: vec4<f32>,
+    backdrop_a: vec4<f32>,
+    backdrop_b: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -88,7 +96,6 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     let falloff = max(u.fog_params.z, 0.0);
     let base_z = u.fog_params.w;
 
-    // 4-point midpoint quadrature along the camera ray handles height transitions cleanly.
     var accum: f32 = 0.0;
     for (var s: i32 = 0; s < 4; s = s + 1) {
         let t = start_d + seg_len * ((f32(s) + 0.5) * 0.25);
@@ -99,8 +106,6 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     let optical_depth = density * seg_len * (accum * 0.25);
     let transmittance = exp(-clamp(optical_depth, 0.0, 8.0));
 
-    // Light-coupled in-scattering tuned for moody studio contrast:
-    // dark ambient base + luminous directional glow around rim/back lights.
     let g = clamp(u.fog_color.w, -0.85, 0.85);
     let height_vis = exp(-falloff * max((u.cam_pos.z + ray_dir.z * (start_d + seg_len * 0.5)) - base_z, 0.0) * 0.35);
     var scatter = u.fog_color.rgb * (u.ambient.rgb * u.ambient.w * 0.16 + vec3<f32>(0.005));

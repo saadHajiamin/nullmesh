@@ -1,8 +1,14 @@
 struct ToneParams {
     exposure: f32,
     bloom_strength: f32,
-    _pad0: f32,
-    _pad1: f32,
+    white_balance_k: f32,
+    vignette_strength: f32,
+    vignette_radius: f32,
+    chromatic_aberration: f32,
+    film_grain: f32,
+    lut_id: f32,            // 0=none, 1=noir, 2=matte, 3=teal_orange, 4=warm, 5=cool, 6=vintage
+    color_grade: vec4<f32>, // rgb multiplier, w=transparent_bg (1.0 -> keep alpha via mask)
+    resolution: vec4<f32>,  // w, h, seed, 0
 };
 
 @group(0) @binding(0)
@@ -55,12 +61,116 @@ fn dither(pos: vec2<f32>) -> f32 {
     return (fract(52.9829189 * fract(dot(pos, vec2<f32>(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 }
 
+fn grain_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + vec2<f32>(33.33));
+    return fract((r.x + r.y) * r.x) * 2.0 - 1.0;
+}
+
+fn kelvin_rgb(k_in: f32) -> vec3<f32> {
+    let t = clamp(k_in, 1500.0, 20000.0) / 100.0;
+    var r = 1.0;
+    var g = 1.0;
+    var b = 1.0;
+    if (t <= 66.0) {
+        r = 1.0;
+        g = clamp((99.4708 * log(max(t, 1.0)) - 161.1195) / 255.0, 0.0, 1.0);
+        if (t <= 19.0) {
+            b = 0.0;
+        } else {
+            b = clamp((138.5177 * log(max(t - 10.0, 1.0)) - 305.0448) / 255.0, 0.0, 1.0);
+        }
+    } else {
+        r = clamp((329.6987 * pow(t - 60.0, -0.1332)) / 255.0, 0.0, 1.0);
+        g = clamp((288.1222 * pow(t - 60.0, -0.0755)) / 255.0, 0.0, 1.0);
+        b = 1.0;
+    }
+    return vec3<f32>(r, g, b);
+}
+
+fn apply_lut(c_in: vec3<f32>, id: i32) -> vec3<f32> {
+    let c = clamp(c_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if (id == 1) {
+        // Noir: high-contrast monochrome
+        let m = clamp((luma - 0.5) * 1.38 + 0.48, 0.0, 1.0);
+        return vec3<f32>(m, m * 0.99, m * 1.02);
+    } else if (id == 2) {
+        // Matte: lifted shadows & soft filmic rolloff
+        return mix(vec3<f32>(0.06, 0.06, 0.07), c * 0.92 + vec3<f32>(0.04), 0.92);
+    } else if (id == 3) {
+        // Teal & orange split tone
+        let shadows = vec3<f32>(0.02, 0.14, 0.22);
+        let highlights = vec3<f32>(1.08, 0.86, 0.68);
+        return mix(c * mix(vec3<f32>(0.78, 0.95, 1.12), vec3<f32>(1.12, 0.94, 0.76), smoothstep(0.2, 0.8, luma)),
+                   mix(shadows, highlights, smoothstep(0.0, 1.0, luma)), 0.16);
+    } else if (id == 4) {
+        // Warm
+        return c * vec3<f32>(1.08, 1.0, 0.88);
+    } else if (id == 5) {
+        // Cool
+        return c * vec3<f32>(0.88, 0.97, 1.10);
+    } else if (id == 6) {
+        // Vintage sepia-fade
+        let sep = vec3<f32>(
+            dot(c, vec3<f32>(0.393, 0.769, 0.189)),
+            dot(c, vec3<f32>(0.349, 0.686, 0.168)),
+            dot(c, vec3<f32>(0.272, 0.534, 0.131))
+        );
+        return mix(c, sep, 0.55) * 0.94 + vec3<f32>(0.04, 0.03, 0.02);
+    }
+    return c;
+}
+
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
-    let hdr = textureSample(hdr_tex, lin_sampler, in.uv).rgb;
-    let bloom = textureSample(bloom_tex, lin_sampler, in.uv).rgb;
-    let combined = (hdr + bloom * tp.bloom_strength) * tp.exposure;
-    let mapped = aces_filmic(max(combined, vec3<f32>(0.0)));
-    let srgb = clamp(linear_to_srgb(mapped) + vec3<f32>(dither(in.clip_pos.xy)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let dir = in.uv - vec2<f32>(0.5, 0.5);
+    let dist = length(dir);
+    let ca = tp.chromatic_aberration;
+
+    var hdr: vec3<f32>;
+    var bloom: vec3<f32>;
+    if (ca > 0.0001) {
+        let off = dir * ca * (0.4 + dist * 1.6);
+        let uv_r = clamp(in.uv + off, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv_b = clamp(in.uv - off, vec2<f32>(0.0), vec2<f32>(1.0));
+        hdr = vec3<f32>(
+            textureSample(hdr_tex, lin_sampler, uv_r).r,
+            textureSample(hdr_tex, lin_sampler, in.uv).g,
+            textureSample(hdr_tex, lin_sampler, uv_b).b
+        );
+        bloom = vec3<f32>(
+            textureSample(bloom_tex, lin_sampler, uv_r).r,
+            textureSample(bloom_tex, lin_sampler, in.uv).g,
+            textureSample(bloom_tex, lin_sampler, uv_b).b
+        );
+    } else {
+        hdr = textureSample(hdr_tex, lin_sampler, in.uv).rgb;
+        bloom = textureSample(bloom_tex, lin_sampler, in.uv).rgb;
+    }
+
+    // White balance neutral at 6500 K.
+    var wb = vec3<f32>(1.0);
+    if (abs(tp.white_balance_k - 6500.0) > 1.0) {
+        wb = kelvin_rgb(6500.0) / max(kelvin_rgb(tp.white_balance_k), vec3<f32>(0.05));
+    }
+
+    let combined = (hdr + bloom * tp.bloom_strength) * tp.exposure * wb;
+    var mapped = aces_filmic(max(combined, vec3<f32>(0.0)));
+    mapped = mapped * tp.color_grade.rgb;
+    mapped = apply_lut(mapped, i32(tp.lut_id + 0.5));
+
+    if (tp.vignette_strength > 0.001) {
+        let r = length((in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.35, 1.35));
+        let vig = 1.0 - smoothstep(tp.vignette_radius * 0.45, tp.vignette_radius * 1.15, r) * tp.vignette_strength;
+        mapped *= clamp(vig, 0.0, 1.0);
+    }
+
+    var srgb = linear_to_srgb(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)));
+    if (tp.film_grain > 0.001) {
+        let n = grain_hash(in.clip_pos.xy + vec2<f32>(tp.resolution.z * 1.7, tp.resolution.z * 3.1));
+        srgb += vec3<f32>(n * tp.film_grain * 0.08);
+    }
+    srgb = clamp(srgb + vec3<f32>(dither(in.clip_pos.xy)), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(srgb, 1.0);
 }

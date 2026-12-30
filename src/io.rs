@@ -1,21 +1,26 @@
-//! GLB and binary STL export. `factor` converts scene units to the file's unit.
-//! glTF is Y-up and in meters, so (x, y, z) is written as (x, z, -y).
-//! STL keeps Z-up and is written in millimeters, which slicers assume.
+//! Exporters and image helpers: GLB (PBR + UVs + colors + hierarchy), compressed GLB
+//! (`KHR_mesh_quantization`), OpenUSD ASCII (`.usda`), FBX 7.4 ASCII, binary STL, PLY,
+//! sRGB conversion, RMSE image comparison, and dynamic-grid orthographic SVG blueprint.
 
+use crate::csg;
+use crate::lookdev::PartRole;
 use crate::mesh::Part;
 use glam::DVec3;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as FmtWrite;
 
 fn to_gltf(v: DVec3) -> [f32; 3] {
     [v.x as f32, v.z as f32, -v.y as f32]
 }
 
-fn push_vec3(
+fn push_vec3_f32(
     bin: &mut Vec<u8>,
     views: &mut Vec<Value>,
     accessors: &mut Vec<Value>,
     data: &[[f32; 3]],
 ) -> usize {
+    bin.resize(bin.len().next_multiple_of(4), 0);
     let offset = bin.len();
     for value in data.iter().flatten() {
         bin.extend_from_slice(&value.to_le_bytes());
@@ -27,48 +32,81 @@ fn push_vec3(
             hi[k] = hi[k].max(v[k]);
         }
     }
-    views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": bin.len() - offset,
-                      "target": 34962}));
-    accessors.push(json!({"bufferView": views.len() - 1, "componentType": 5126,
-                          "count": data.len(), "type": "VEC3", "min": lo, "max": hi}));
+    views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": bin.len() - offset,
+        "target": 34962
+    }));
+    accessors.push(json!({
+        "bufferView": views.len() - 1,
+        "componentType": 5126,
+        "count": data.len(),
+        "type": "VEC3",
+        "min": lo,
+        "max": hi
+    }));
     accessors.len() - 1
 }
 
-pub fn write_glb(parts: &[Part], path: &str, factor: f64) -> Result<(), String> {
-    let mut bin = Vec::new();
-    let (mut views, mut accessors, mut meshes, mut nodes) = (vec![], vec![], vec![], vec![]);
-
-    for part in parts {
-        // Unindexed triangles give crisp flat shading in every viewer.
-        let (mut positions, mut normals) = (Vec::new(), Vec::new());
-        for face in &part.faces {
-            let p = part.corners(face);
-            let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-            positions.extend(p.map(|v| to_gltf(v * factor)));
-            normals.extend([to_gltf(n); 3]);
-        }
-        let pos = push_vec3(&mut bin, &mut views, &mut accessors, &positions);
-        let nrm = push_vec3(&mut bin, &mut views, &mut accessors, &normals);
-        meshes.push(json!({"name": part.name, "primitives": [
-            {"attributes": {"POSITION": pos, "NORMAL": nrm}, "material": 0}]}));
-        nodes.push(json!({"name": part.name, "mesh": meshes.len() - 1}));
+fn push_vec2_f32(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    data: &[[f32; 2]],
+) -> usize {
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let offset = bin.len();
+    for value in data.iter().flatten() {
+        bin.extend_from_slice(&value.to_le_bytes());
     }
+    views.push(json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": bin.len() - offset,
+        "target": 34962
+    }));
+    accessors.push(json!({
+        "bufferView": views.len() - 1,
+        "componentType": 5126,
+        "count": data.len(),
+        "type": "VEC2"
+    }));
+    accessors.len() - 1
+}
 
-    let document = json!({
-        "asset": {"version": "2.0", "generator": "NullMesh"},
-        "scene": 0,
-        "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
-        "nodes": nodes,
-        "meshes": meshes,
-        "materials": [{"name": "default", "pbrMetallicRoughness": {
-            "baseColorFactor": [0.72, 0.74, 0.78, 1.0],
-            "metallicFactor": 0.0, "roughnessFactor": 0.7}}],
-        "accessors": accessors,
-        "bufferViews": views,
-        "buffers": [{"byteLength": bin.len()}],
+fn part_gltf_material(part: &Part) -> Value {
+    let m = &part.material;
+    let alpha = if m.role == PartRole::Fx || m.opacity < 0.999 || m.transmission > 0.05 {
+        m.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mut obj = json!({
+        "name": format!("{}_mat", part.name),
+        "pbrMetallicRoughness": {
+            "baseColorFactor": [m.base_color[0], m.base_color[1], m.base_color[2], alpha],
+            "metallicFactor": m.metallic.clamp(0.0, 1.0),
+            "roughnessFactor": m.roughness.clamp(0.02, 1.0),
+        }
     });
+    if m.emissive_strength > 0.0 {
+        let s = m.emissive_strength;
+        obj["emissiveFactor"] = json!([
+            (m.emissive_color[0] * s).min(1.0),
+            (m.emissive_color[1] * s).min(1.0),
+            (m.emissive_color[2] * s).min(1.0),
+        ]);
+    }
+    if alpha < 0.999 {
+        obj["alphaMode"] = json!("BLEND");
+        obj["doubleSided"] = json!(true);
+    }
+    obj
+}
 
-    let mut text = serde_json::to_vec(&document).map_err(|e| e.to_string())?;
+fn pack_glb_container(document: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut text = serde_json::to_vec(document).map_err(|e| e.to_string())?;
     text.resize(text.len().next_multiple_of(4), b' ');
     bin.resize(bin.len().next_multiple_of(4), 0);
 
@@ -83,16 +121,780 @@ pub fn write_glb(parts: &[Part], path: &str, factor: f64) -> Result<(), String> 
         out.extend_from_slice(kind);
         out.extend_from_slice(chunk);
     }
-    std::fs::write(path, out).map_err(|e| format!("cannot write '{path}': {e}"))
+    Ok(out)
+}
+
+fn wire_node_hierarchy(parts: &[Part], nodes: &mut [Value]) -> Vec<usize> {
+    let name_to_idx: HashMap<&str, usize> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+    let mut children_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(ref parent_name) = p.parent {
+            if let Some(&pi) = name_to_idx.get(parent_name.as_str()) {
+                if pi != i {
+                    children_map.entry(pi).or_default().push(i);
+                    continue;
+                }
+            }
+        }
+        roots.push(i);
+    }
+    for (pi, kids) in children_map {
+        nodes[pi]["children"] = json!(kids);
+    }
+    roots
+}
+
+fn build_glb_bytes(parts: &[Part], factor: f64) -> Result<Vec<u8>, String> {
+    let mut bin = Vec::new();
+    let (mut views, mut accessors, mut meshes, mut materials, mut nodes) =
+        (vec![], vec![], vec![], vec![], vec![]);
+
+    for part in parts {
+        let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
+        let has_vc =
+            part.mesh.vertex_colors.len() == part.vert_count() && !part.mesh.vertex_colors.is_empty();
+        let normals_split =
+            crate::wgpu_render::compute_split_normals(part, crate::wgpu_render::CREASE_ANGLE_DEG);
+        let mut positions = Vec::with_capacity(part.face_count() * 3);
+        let mut normals = Vec::with_capacity(part.face_count() * 3);
+        let mut uvs = if has_uv { Vec::with_capacity(part.face_count() * 3) } else { Vec::new() };
+        let mut vcols = if has_vc { Vec::with_capacity(part.face_count() * 3) } else { Vec::new() };
+
+        for (fi, face) in part.mesh.faces.iter().enumerate() {
+            let p = part.corners(face);
+            let nrms = normals_split[fi];
+            for k in 0..3 {
+                positions.push(to_gltf(p[k] * factor));
+                normals.push(to_gltf(nrms[k].as_dvec3()));
+                if has_uv {
+                    let uv = part.mesh.uvs[face[k] as usize];
+                    uvs.push([uv[0], 1.0 - uv[1]]);
+                }
+                if has_vc {
+                    vcols.push(part.mesh.vertex_colors[face[k] as usize]);
+                }
+            }
+        }
+        let pos_acc = push_vec3_f32(&mut bin, &mut views, &mut accessors, &positions);
+        let nrm_acc = push_vec3_f32(&mut bin, &mut views, &mut accessors, &normals);
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("POSITION".to_string(), json!(pos_acc));
+        attrs.insert("NORMAL".to_string(), json!(nrm_acc));
+        if has_uv {
+            let uv_acc = push_vec2_f32(&mut bin, &mut views, &mut accessors, &uvs);
+            attrs.insert("TEXCOORD_0".to_string(), json!(uv_acc));
+        }
+        if has_vc {
+            let col_acc = push_vec3_f32(&mut bin, &mut views, &mut accessors, &vcols);
+            attrs.insert("COLOR_0".to_string(), json!(col_acc));
+        }
+
+        let mat_idx = materials.len();
+        materials.push(part_gltf_material(part));
+        meshes.push(json!({
+            "name": part.name,
+            "primitives": [{"attributes": attrs, "material": mat_idx}]
+        }));
+        nodes.push(json!({"name": part.name, "mesh": meshes.len() - 1}));
+    }
+
+    let roots = wire_node_hierarchy(parts, &mut nodes);
+    let document = json!({
+        "asset": {"version": "2.0", "generator": "NullMesh"},
+        "scene": 0,
+        "scenes": [{"nodes": roots}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    pack_glb_container(&document, bin)
+}
+
+pub fn write_glb(parts: &[Part], path: &str, factor: f64) -> Result<(), String> {
+    let bytes = build_glb_bytes(parts, factor)?;
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
+fn draco_encoder_available() -> bool {
+    std::process::Command::new("draco_encoder")
+        .arg("-h")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Writes a glTF 2.0 GLB compressed via genuine `KHR_mesh_quantization` (normalized i16 positions/normals,
+/// index deduplication, optional pre-simplification).
+pub fn write_compressed_glb(
+    parts: &[Part],
+    path: &str,
+    factor: f64,
+    quantize_bits: u32,
+    simplify_tolerance: Option<f64>,
+) -> Result<String, String> {
+    if !(8..=16).contains(&quantize_bits) {
+        return Err(format!("quantize_bits must be 8..=16, got {quantize_bits}"));
+    }
+    if let Some(tol) = simplify_tolerance {
+        if !(tol.is_finite() && tol > 0.0) {
+            return Err(format!("simplify_tolerance must be positive finite, got {tol:?}"));
+        }
+    }
+    let raw_bytes = build_glb_bytes(parts, factor)?.len();
+
+    let shift = 16 - quantize_bits;
+    let quant_mask = !((1i16 << shift) - 1);
+    let mut bin = Vec::new();
+    let (mut views, mut accessors, mut meshes, mut materials, mut nodes) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+
+    // Mesh nodes sit at `parts.len()..` when hierarchy requires separate unscaled parent transforms.
+    let mut mesh_child_nodes: Vec<Value> = Vec::new();
+
+    for part in parts {
+        let owned_part;
+        let active_part = if let Some(tol) = simplify_tolerance {
+            match csg::decimate_mesh(part, 1.0, Some(tol)) {
+                Ok((p, _)) => {
+                    owned_part = p;
+                    &owned_part
+                }
+                Err(_) => part,
+            }
+        } else {
+            part
+        };
+
+        let normals_split =
+            crate::wgpu_render::compute_split_normals(active_part, crate::wgpu_render::CREASE_ANGLE_DEG);
+        let has_uv =
+            active_part.mesh.uvs.len() == active_part.vert_count() && !active_part.mesh.uvs.is_empty();
+
+        // Compute bounds in glTF coordinates for tight i16 normalization.
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for wp in active_part.world_positions() {
+            let g = to_gltf(wp * factor);
+            for k in 0..3 {
+                lo[k] = lo[k].min(g[k]);
+                hi[k] = hi[k].max(g[k]);
+            }
+        }
+        let center = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let half = [
+            ((hi[0] - lo[0]) * 0.5).max(1e-7),
+            ((hi[1] - lo[1]) * 0.5).max(1e-7),
+            ((hi[2] - lo[2]) * 0.5).max(1e-7),
+        ];
+
+        // Deduplicate quantized vertices into indexed triangles.
+        type QuantVertKey = ([i16; 3], [i16; 3], [i32; 2]);
+        let mut dedup: HashMap<QuantVertKey, u32> = HashMap::new();
+        let mut q_pos: Vec<[i16; 3]> = Vec::new();
+        let mut q_nrm: Vec<[i16; 3]> = Vec::new();
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        let mut indices: Vec<u32> = Vec::with_capacity(active_part.face_count() * 3);
+
+        for (fi, face) in active_part.mesh.faces.iter().enumerate() {
+            let corners = active_part.corners(face);
+            let nrms = normals_split[fi];
+            for k in 0..3 {
+                let g = to_gltf(corners[k] * factor);
+                let qp = [0, 1, 2].map(|c| {
+                    let norm = ((g[c] - center[c]) / half[c]).clamp(-1.0, 1.0);
+                    let raw = (norm * 32767.0).round() as i16;
+                    raw & quant_mask
+                });
+                let gn = to_gltf(nrms[k].as_dvec3());
+                let qn = [0, 1, 2].map(|c| (gn[c].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                let uv = if has_uv {
+                    let u = active_part.mesh.uvs[face[k] as usize];
+                    [u[0], 1.0 - u[1]]
+                } else {
+                    [0.0, 0.0]
+                };
+                let uv_key = [(uv[0] * 10000.0).round() as i32, (uv[1] * 10000.0).round() as i32];
+                let idx = *dedup.entry((qp, qn, uv_key)).or_insert_with(|| {
+                    let id = q_pos.len() as u32;
+                    q_pos.push(qp);
+                    q_nrm.push(qn);
+                    if has_uv {
+                        uvs.push(uv);
+                    }
+                    id
+                });
+                indices.push(idx);
+            }
+        }
+        total_verts += q_pos.len();
+        total_tris += active_part.face_count();
+
+        // Pack normalized i16 VEC3 positions with 8-byte stride (4th i16 = 0 pad for 4-byte alignment).
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let pos_off = bin.len();
+        let (mut p_min, mut p_max) = ([i16::MAX; 3], [i16::MIN; 3]);
+        for p in &q_pos {
+            for k in 0..3 {
+                p_min[k] = p_min[k].min(p[k]);
+                p_max[k] = p_max[k].max(p[k]);
+                bin.extend_from_slice(&p[k].to_le_bytes());
+            }
+            bin.extend_from_slice(&0i16.to_le_bytes());
+        }
+        views.push(json!({
+            "buffer": 0,
+            "byteOffset": pos_off,
+            "byteLength": bin.len() - pos_off,
+            "byteStride": 8,
+            "target": 34962
+        }));
+        let pos_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": views.len() - 1,
+            "componentType": 5122,
+            "normalized": true,
+            "count": q_pos.len(),
+            "type": "VEC3",
+            "min": p_min,
+            "max": p_max
+        }));
+
+        // Pack normalized i16 VEC3 normals with 8-byte stride.
+        let nrm_off = bin.len();
+        for n in &q_nrm {
+            for &val in n {
+                bin.extend_from_slice(&val.to_le_bytes());
+            }
+            bin.extend_from_slice(&0i16.to_le_bytes());
+        }
+        views.push(json!({
+            "buffer": 0,
+            "byteOffset": nrm_off,
+            "byteLength": bin.len() - nrm_off,
+            "byteStride": 8,
+            "target": 34962
+        }));
+        let nrm_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": views.len() - 1,
+            "componentType": 5122,
+            "normalized": true,
+            "count": q_nrm.len(),
+            "type": "VEC3"
+        }));
+
+        let mut attrs = serde_json::Map::new();
+        attrs.insert("POSITION".to_string(), json!(pos_acc));
+        attrs.insert("NORMAL".to_string(), json!(nrm_acc));
+        if has_uv {
+            let uv_acc = push_vec2_f32(&mut bin, &mut views, &mut accessors, &uvs);
+            attrs.insert("TEXCOORD_0".to_string(), json!(uv_acc));
+        }
+
+        // Pack u16 or u32 indices.
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let idx_off = bin.len();
+        let use_u16 = q_pos.len() <= 65535;
+        if use_u16 {
+            for &ix in &indices {
+                bin.extend_from_slice(&(ix as u16).to_le_bytes());
+            }
+        } else {
+            for &ix in &indices {
+                bin.extend_from_slice(&ix.to_le_bytes());
+            }
+        }
+        views.push(json!({
+            "buffer": 0,
+            "byteOffset": idx_off,
+            "byteLength": bin.len() - idx_off,
+            "target": 34963
+        }));
+        let idx_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": views.len() - 1,
+            "componentType": if use_u16 { 5123 } else { 5125 },
+            "count": indices.len(),
+            "type": "SCALAR"
+        }));
+
+        let mat_idx = materials.len();
+        materials.push(part_gltf_material(active_part));
+        let mesh_idx = meshes.len();
+        meshes.push(json!({
+            "name": active_part.name,
+            "primitives": [{
+                "attributes": attrs,
+                "indices": idx_acc,
+                "material": mat_idx
+            }]
+        }));
+        // Place transform on a leaf mesh node so parent hierarchy nodes remain unscaled.
+        let child_node_idx = parts.len() + mesh_child_nodes.len();
+        mesh_child_nodes.push(json!({
+            "name": format!("{}_geom", active_part.name),
+            "mesh": mesh_idx,
+            "translation": center,
+            "scale": half
+        }));
+        nodes.push(json!({"name": active_part.name, "children": [child_node_idx]}));
+    }
+
+    let roots = wire_node_hierarchy(parts, &mut nodes);
+    // Merge mesh_child_nodes into parent `children` arrays cleanly.
+    for (i, _) in parts.iter().enumerate() {
+        if let Some(arr) = nodes[i].get_mut("children").and_then(|v| v.as_array_mut()) {
+            let geom_id = parts.len() + i;
+            if !arr.iter().any(|v| v.as_u64() == Some(geom_id as u64)) {
+                arr.push(json!(geom_id));
+            }
+        }
+    }
+    nodes.extend(mesh_child_nodes);
+
+    let document = json!({
+        "asset": {"version": "2.0", "generator": "NullMesh"},
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "scene": 0,
+        "scenes": [{"nodes": roots}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": bin.len()}],
+    });
+    let compressed = pack_glb_container(&document, bin)?;
+    let compressed_bytes = compressed.len();
+    std::fs::write(path, compressed).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    let ratio = if raw_bytes > 0 {
+        (compressed_bytes as f64 / raw_bytes as f64 * 10000.0).round() / 10000.0
+    } else {
+        1.0
+    };
+    serde_json::to_string(&json!({
+        "type": "compressed_glb",
+        "path": path,
+        "raw_bytes": raw_bytes,
+        "compressed_bytes": compressed_bytes,
+        "ratio": ratio,
+        "quantize_bits": quantize_bits,
+        "simplify_tolerance": simplify_tolerance,
+        "draco_available": draco_encoder_available(),
+        "method": "KHR_mesh_quantization",
+        "parts": parts.len(),
+        "vertices": total_verts,
+        "triangles": total_tris,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn usd_ident(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+        s.insert(0, '_');
+    }
+    s
+}
+
+/// Writes a spec-compliant Pixar OpenUSD ASCII (`.usda`) scene with materials, normals, UVs, colors, and hierarchy.
+pub fn write_usd(parts: &[Part], path: &str, factor: f64) -> Result<String, String> {
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(format!("USD scale factor must be positive finite, got {factor:?}"));
+    }
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "#usda 1.0");
+    let _ = writeln!(out, "(");
+    let _ = writeln!(out, "    doc = \"Exported by NullMesh\"");
+    let _ = writeln!(out, "    metersPerUnit = 1.0");
+    let _ = writeln!(out, "    upAxis = \"Z\"");
+    let _ = writeln!(out, "    defaultPrim = \"World\"");
+    let _ = writeln!(out, ")\n");
+    let _ = writeln!(out, "def Xform \"World\" (");
+    let _ = writeln!(out, "    kind = \"assembly\"");
+    let _ = writeln!(out, ")\n{{");
+
+    // Materials scope.
+    let _ = writeln!(out, "    def Scope \"Materials\"");
+    let _ = writeln!(out, "    {{");
+    for (pi, part) in parts.iter().enumerate() {
+        let m = &part.material;
+        let mid = format!("Mat_{pi}_{}", usd_ident(&part.name));
+        let _ = writeln!(out, "        def Material \"{mid}\"");
+        let _ = writeln!(out, "        {{");
+        let _ = writeln!(
+            out,
+            "            token outputs:surface.connect = </World/Materials/{mid}/PreviewSurface.outputs:surface>"
+        );
+        let _ = writeln!(out, "            def Shader \"PreviewSurface\"");
+        let _ = writeln!(out, "            {{");
+        let _ = writeln!(out, "                uniform token info:id = \"UsdPreviewSurface\"");
+        let _ = writeln!(
+            out,
+            "                color3f inputs:diffuseColor = ({:.5}, {:.5}, {:.5})",
+            m.base_color[0], m.base_color[1], m.base_color[2]
+        );
+        let _ = writeln!(out, "                float inputs:metallic = {:.5}", m.metallic);
+        let _ = writeln!(out, "                float inputs:roughness = {:.5}", m.roughness);
+        let _ = writeln!(out, "                float inputs:opacity = {:.5}", m.opacity);
+        let _ = writeln!(out, "                float inputs:ior = {:.5}", m.ior);
+        if m.emissive_strength > 0.0 {
+            let _ = writeln!(
+                out,
+                "                color3f inputs:emissiveColor = ({:.5}, {:.5}, {:.5})",
+                m.emissive_color[0] * m.emissive_strength,
+                m.emissive_color[1] * m.emissive_strength,
+                m.emissive_color[2] * m.emissive_strength,
+            );
+        }
+        let _ = writeln!(out, "                token outputs:surface");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "    }}\n");
+
+    let name_to_idx: HashMap<&str, usize> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(ref pn) = p.parent {
+            if let Some(&pi) = name_to_idx.get(pn.as_str()) {
+                if pi != i {
+                    children.entry(pi).or_default().push(i);
+                    continue;
+                }
+            }
+        }
+        roots.push(i);
+    }
+
+    let mut total_verts = 0usize;
+    let mut total_faces = 0usize;
+
+    fn emit_usd_part(
+        idx: usize,
+        parts: &[Part],
+        children: &HashMap<usize, Vec<usize>>,
+        factor: f64,
+        indent: usize,
+        out: &mut String,
+    ) {
+        let pad = "    ".repeat(indent);
+        let p = &parts[idx];
+        let id = usd_ident(&p.name);
+        let mat_id = format!("Mat_{idx}_{id}");
+        let (lo, hi) = p.bounds();
+        let lo_s = lo * factor;
+        let hi_s = hi * factor;
+        let _ = writeln!(
+            out,
+            "{pad}def Mesh \"{id}\" (prepend apiSchemas = [\"MaterialBindingAPI\"])"
+        );
+        let _ = writeln!(out, "{pad}{{");
+        let _ = writeln!(
+            out,
+            "{pad}    float3[] extent = [({:.6}, {:.6}, {:.6}), ({:.6}, {:.6}, {:.6})]",
+            lo_s.x, lo_s.y, lo_s.z, hi_s.x, hi_s.y, hi_s.z
+        );
+        let counts: Vec<&str> = vec!["3"; p.face_count()];
+        let _ = writeln!(out, "{pad}    int[] faceVertexCounts = [{}]", counts.join(", "));
+        let idxs: Vec<String> = p.mesh.faces.iter().flatten().map(|i| i.to_string()).collect();
+        let _ = writeln!(out, "{pad}    int[] faceVertexIndices = [{}]", idxs.join(", "));
+        let pts: Vec<String> = p
+            .world_positions()
+            .map(|v| {
+                let s = v * factor;
+                format!("({:.6}, {:.6}, {:.6})", s.x, s.y, s.z)
+            })
+            .collect();
+        let _ = writeln!(out, "{pad}    point3f[] points = [{}]", pts.join(", "));
+
+        let nrms = crate::wgpu_render::compute_split_normals(p, crate::wgpu_render::CREASE_ANGLE_DEG);
+        let nrm_strs: Vec<String> = nrms
+            .iter()
+            .flatten()
+            .map(|n| format!("({:.5}, {:.5}, {:.5})", n.x, n.y, n.z))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{pad}    normal3f[] normals = [{}] (interpolation = \"faceVarying\")",
+            nrm_strs.join(", ")
+        );
+        if p.mesh.uvs.len() == p.vert_count() && !p.mesh.uvs.is_empty() {
+            let uv_strs: Vec<String> = p
+                .mesh
+                .uvs
+                .iter()
+                .map(|uv| format!("({:.5}, {:.5})", uv[0], uv[1]))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{pad}    texCoord2f[] primvars:st = [{}] (interpolation = \"vertex\")",
+                uv_strs.join(", ")
+            );
+        }
+        if p.mesh.vertex_colors.len() == p.vert_count() && !p.mesh.vertex_colors.is_empty() {
+            let c_strs: Vec<String> = p
+                .mesh
+                .vertex_colors
+                .iter()
+                .map(|c| format!("({:.5}, {:.5}, {:.5})", c[0], c[1], c[2]))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{pad}    color3f[] primvars:displayColor = [{}] (interpolation = \"vertex\")",
+                c_strs.join(", ")
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{pad}    rel material:binding = </World/Materials/{mat_id}>"
+        );
+        if let Some(kids) = children.get(&idx) {
+            for &kid in kids {
+                emit_usd_part(kid, parts, children, factor, indent + 1, out);
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+
+    for &root in &roots {
+        emit_usd_part(root, parts, &children, factor, 1, &mut out);
+    }
+    for p in parts {
+        total_verts += p.vert_count();
+        total_faces += p.face_count();
+    }
+    let _ = writeln!(out, "}}");
+
+    let bytes = out.len();
+    std::fs::write(path, out.as_bytes()).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    serde_json::to_string(&json!({
+        "type": "usd",
+        "path": path,
+        "format": "usda",
+        "bytes": bytes,
+        "parts": parts.len(),
+        "vertex_count": total_verts,
+        "face_count": total_faces,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+/// Writes a genuine FBX 7.4 ASCII scene file with geometry, normals, UVs, materials, and hierarchy.
+pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, String> {
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(format!("FBX scale factor must be positive finite, got {factor:?}"));
+    }
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "; FBX 7.4.0 project file exported by NullMesh");
+    let _ = writeln!(out, "FBXHeaderExtension:  {{");
+    let _ = writeln!(out, "\tFBXHeaderVersion: 1003");
+    let _ = writeln!(out, "\tFBXVersion: 7400");
+    let _ = writeln!(out, "\tCreator: \"NullMesh\"");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "GlobalSettings:  {{");
+    let _ = writeln!(out, "\tVersion: 1000");
+    let _ = writeln!(out, "\tProperties70:  {{");
+    let _ = writeln!(out, "\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",2");
+    let _ = writeln!(out, "\t\tP: \"UpAxisSign\", \"int\", \"Integer\", \"\",1");
+    let _ = writeln!(out, "\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100");
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "Definitions:  {{");
+    let _ = writeln!(out, "\tVersion: 100");
+    let _ = writeln!(out, "\tCount: {}", parts.len() * 3 + 1);
+    let _ = writeln!(out, "\tObjectType: \"GlobalSettings\" {{ Count: 1 }}");
+    let _ = writeln!(out, "\tObjectType: \"Geometry\" {{ Count: {} }}", parts.len());
+    let _ = writeln!(out, "\tObjectType: \"Model\" {{ Count: {} }}", parts.len());
+    let _ = writeln!(out, "\tObjectType: \"Material\" {{ Count: {} }}", parts.len());
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "Objects:  {{");
+
+    let mut total_verts = 0usize;
+    let mut total_faces = 0usize;
+    let name_to_idx: HashMap<&str, usize> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+
+    for (pi, part) in parts.iter().enumerate() {
+        let geom_id = 1000 + pi as u64 * 3;
+        let model_id = geom_id + 1;
+        let mat_id = geom_id + 2;
+        total_verts += part.vert_count();
+        total_faces += part.face_count();
+
+        let verts: Vec<String> = part
+            .world_positions()
+            .flat_map(|p| {
+                let s = p * factor;
+                [format!("{:.6}", s.x), format!("{:.6}", s.y), format!("{:.6}", s.z)]
+            })
+            .collect();
+        let poly_idx: Vec<String> = part
+            .mesh
+            .faces
+            .iter()
+            .flat_map(|&[a, b, c]| [a.to_string(), b.to_string(), (-(c as i64) - 1).to_string()])
+            .collect();
+        let nrms = crate::wgpu_render::compute_split_normals(part, crate::wgpu_render::CREASE_ANGLE_DEG);
+        let nrm_vals: Vec<String> = nrms
+            .iter()
+            .flatten()
+            .flat_map(|n| [format!("{:.5}", n.x), format!("{:.5}", n.y), format!("{:.5}", n.z)])
+            .collect();
+
+        let _ = writeln!(out, "\tGeometry: {geom_id}, \"Geometry::{}\", \"Mesh\" {{", part.name);
+        let _ = writeln!(out, "\t\tVertices: *{} {{ a: {} }}", verts.len(), verts.join(","));
+        let _ = writeln!(
+            out,
+            "\t\tPolygonVertexIndex: *{} {{ a: {} }}",
+            poly_idx.len(),
+            poly_idx.join(",")
+        );
+        let _ = writeln!(out, "\t\tGeometryVersion: 124");
+        let _ = writeln!(out, "\t\tLayerElementNormal: 0 {{");
+        let _ = writeln!(out, "\t\t\tVersion: 101");
+        let _ = writeln!(out, "\t\t\tMappingInformationType: \"ByPolygonVertex\"");
+        let _ = writeln!(out, "\t\t\tReferenceInformationType: \"Direct\"");
+        let _ = writeln!(out, "\t\t\tNormals: *{} {{ a: {} }}", nrm_vals.len(), nrm_vals.join(","));
+        let _ = writeln!(out, "\t\t}}");
+        let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
+        if has_uv {
+            let uv_vals: Vec<String> = part
+                .mesh
+                .uvs
+                .iter()
+                .flat_map(|uv| [format!("{:.5}", uv[0]), format!("{:.5}", uv[1])])
+                .collect();
+            let uv_idx: Vec<String> = part.mesh.faces.iter().flatten().map(|i| i.to_string()).collect();
+            let _ = writeln!(out, "\t\tLayerElementUV: 0 {{");
+            let _ = writeln!(out, "\t\t\tVersion: 101");
+            let _ = writeln!(out, "\t\t\tMappingInformationType: \"ByPolygonVertex\"");
+            let _ = writeln!(out, "\t\t\tReferenceInformationType: \"IndexToDirect\"");
+            let _ = writeln!(out, "\t\t\tUV: *{} {{ a: {} }}", uv_vals.len(), uv_vals.join(","));
+            let _ = writeln!(out, "\t\t\tUVIndex: *{} {{ a: {} }}", uv_idx.len(), uv_idx.join(","));
+            let _ = writeln!(out, "\t\t}}");
+        }
+        let _ = writeln!(out, "\t\tLayerElementMaterial: 0 {{");
+        let _ = writeln!(out, "\t\t\tVersion: 101");
+        let _ = writeln!(out, "\t\t\tMappingInformationType: \"AllSame\"");
+        let _ = writeln!(out, "\t\t\tReferenceInformationType: \"IndexToDirect\"");
+        let _ = writeln!(out, "\t\t\tMaterials: *1 {{ a: 0 }}");
+        let _ = writeln!(out, "\t\t}}");
+        let _ = writeln!(out, "\t\tLayer: 0 {{");
+        let _ = writeln!(out, "\t\t\tVersion: 100");
+        let _ = writeln!(out, "\t\t\tLayerElement: {{ Type: \"LayerElementNormal\", TypedIndex: 0 }}");
+        if has_uv {
+            let _ = writeln!(out, "\t\t\tLayerElement: {{ Type: \"LayerElementUV\", TypedIndex: 0 }}");
+        }
+        let _ = writeln!(out, "\t\t\tLayerElement: {{ Type: \"LayerElementMaterial\", TypedIndex: 0 }}");
+        let _ = writeln!(out, "\t\t}}");
+        let _ = writeln!(out, "\t}}");
+
+        let _ = writeln!(out, "\tModel: {model_id}, \"Model::{}\", \"Mesh\" {{", part.name);
+        let _ = writeln!(out, "\t\tVersion: 232");
+        let _ = writeln!(out, "\t\tProperties70: {{");
+        let _ = writeln!(out, "\t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,0,0");
+        let _ = writeln!(out, "\t\t\tP: \"Lcl Rotation\", \"Lcl Rotation\", \"\", \"A\",0,0,0");
+        let _ = writeln!(out, "\t\t\tP: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",1,1,1");
+        let _ = writeln!(out, "\t\t}}");
+        let _ = writeln!(out, "\t\tShading: T");
+        let _ = writeln!(out, "\t\tCulling: \"CullingOff\"");
+        let _ = writeln!(out, "\t}}");
+
+        let m = &part.material;
+        let _ = writeln!(out, "\tMaterial: {mat_id}, \"Material::{}_mat\", \"\" {{", part.name);
+        let _ = writeln!(out, "\t\tVersion: 102");
+        let _ = writeln!(out, "\t\tShadingModel: \"phong\"");
+        let _ = writeln!(out, "\t\tProperties70: {{");
+        let _ = writeln!(
+            out,
+            "\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",{:.5},{:.5},{:.5}",
+            m.base_color[0], m.base_color[1], m.base_color[2]
+        );
+        let _ = writeln!(
+            out,
+            "\t\t\tP: \"EmissiveColor\", \"Color\", \"\", \"A\",{:.5},{:.5},{:.5}",
+            m.emissive_color[0] * m.emissive_strength,
+            m.emissive_color[1] * m.emissive_strength,
+            m.emissive_color[2] * m.emissive_strength
+        );
+        let _ = writeln!(out, "\t\t\tP: \"Opacity\", \"double\", \"Number\", \"\",{:.5}", m.opacity);
+        let _ = writeln!(
+            out,
+            "\t\t\tP: \"Shininess\", \"double\", \"Number\", \"\",{:.5}",
+            ((1.0 - m.roughness) * 100.0).max(1.0)
+        );
+        let _ = writeln!(out, "\t\t}}");
+        let _ = writeln!(out, "\t}}");
+    }
+    let _ = writeln!(out, "}}");
+
+    let _ = writeln!(out, "Connections:  {{");
+    for (pi, part) in parts.iter().enumerate() {
+        let geom_id = 1000 + pi as u64 * 3;
+        let model_id = geom_id + 1;
+        let mat_id = geom_id + 2;
+        let parent_id = part
+            .parent
+            .as_deref()
+            .and_then(|pn| name_to_idx.get(pn).copied())
+            .filter(|&pidx| pidx != pi)
+            .map(|pidx| 1000 + pidx as u64 * 3 + 1)
+            .unwrap_or(0);
+        let _ = writeln!(out, "\tC: \"OO\",{model_id},{parent_id}");
+        let _ = writeln!(out, "\tC: \"OO\",{geom_id},{model_id}");
+        let _ = writeln!(out, "\tC: \"OO\",{mat_id},{model_id}");
+    }
+    let _ = writeln!(out, "}}");
+
+    let bytes = out.len();
+    std::fs::write(path, out.as_bytes()).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    serde_json::to_string(&json!({
+        "type": "fbx",
+        "path": path,
+        "format": "fbx_7.4_ascii",
+        "bytes": bytes,
+        "parts": parts.len(),
+        "vertex_count": total_verts,
+        "face_count": total_faces,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 pub fn write_stl(parts: &[Part], path: &str, factor: f64) -> Result<(), String> {
-    let count: usize = parts.iter().map(|p| p.faces.len()).sum();
+    let count: usize = parts.iter().map(Part::face_count).sum();
     let count = u32::try_from(count).map_err(|_| "too many triangles for STL".to_string())?;
     let mut out = vec![0u8; 80];
     out.extend_from_slice(&count.to_le_bytes());
     for part in parts {
-        for face in &part.faces {
+        for face in &part.mesh.faces {
             let p = part.corners(face).map(|v| v * factor);
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
             for c in [n, p[0], p[1], p[2]].iter().flat_map(|v| v.as_vec3().to_array()) {
@@ -112,10 +914,9 @@ fn sanitize_filename(name: &str) -> String {
     if s.is_empty() { "part".to_string() } else { s }
 }
 
-/// Write one part as a little-endian binary triangle PLY in Z-up coordinates
-/// with crease-split corner normals matching the `wgpu` renderer.
+/// Write one part as a little-endian binary triangle PLY in Z-up coordinates.
 pub fn write_part_ply(part: &Part, path: &str, factor: f64) -> Result<(), String> {
-    let face_count = part.faces.len();
+    let face_count = part.face_count();
     let vert_count = face_count * 3;
     let normals =
         crate::wgpu_render::compute_split_normals(part, crate::wgpu_render::CREASE_ANGLE_DEG);
@@ -135,7 +936,7 @@ pub fn write_part_ply(part: &Part, path: &str, factor: f64) -> Result<(), String
     );
     let mut out = Vec::with_capacity(header.len() + vert_count * 24 + face_count * 13);
     out.extend_from_slice(header.as_bytes());
-    for (fi, face) in part.faces.iter().enumerate() {
+    for (fi, face) in part.mesh.faces.iter().enumerate() {
         let corners = part.corners(face);
         let nrms = normals[fi];
         for k in 0..3 {
@@ -156,8 +957,6 @@ pub fn write_part_ply(part: &Part, path: &str, factor: f64) -> Result<(), String
     std::fs::write(path, out).map_err(|e| format!("cannot write '{path}': {e}"))
 }
 
-/// Export all non-empty scene parts to binary PLY files under `dir`.
-/// Returns a JSON array of `{name, path, material, role, vertex_count, face_count}`.
 pub fn export_part_plys(parts: &[Part], dir: &str, factor: f64) -> Result<String, String> {
     if !(factor.is_finite() && factor > 0.0) {
         return Err(format!("PLY scale factor must be positive and finite, got {factor:?}"));
@@ -166,7 +965,7 @@ pub fn export_part_plys(parts: &[Part], dir: &str, factor: f64) -> Result<String
     let base_dir = std::path::Path::new(dir);
     let mut manifest = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
-        if part.faces.is_empty() {
+        if part.mesh.faces.is_empty() {
             continue;
         }
         let filename = format!("{idx:04}_{}.ply", sanitize_filename(&part.name));
@@ -178,8 +977,8 @@ pub fn export_part_plys(parts: &[Part], dir: &str, factor: f64) -> Result<String
             "path": path_str,
             "material": part.material,
             "role": part.material.role,
-            "vertex_count": part.faces.len() * 3,
-            "face_count": part.faces.len(),
+            "vertex_count": part.face_count() * 3,
+            "face_count": part.face_count(),
         }));
     }
     serde_json::to_string(&manifest).map_err(|e| e.to_string())
@@ -196,7 +995,6 @@ fn linear_channel_to_srgb(v: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5).min(255.0) as u8
 }
 
-/// Convert interleaved linear float RGB or RGBA pixels into tightly packed sRGB RGB24 bytes.
 pub fn linear_to_srgb_rgb24(data: &[f32], channels: usize) -> Result<Vec<u8>, String> {
     if channels != 3 && channels != 4 {
         return Err(format!("channels must be 3 or 4, got {channels}"));
@@ -218,7 +1016,6 @@ pub fn linear_to_srgb_rgb24(data: &[f32], channels: usize) -> Result<Vec<u8>, St
 }
 
 fn heatmap_rgb(t: f32) -> [u8; 3] {
-    // 0.0 -> dark navy, 0.25 -> blue/cyan, 0.55 -> magenta/red, 0.8 -> orange, 1.0 -> bright yellow
     let c = t.clamp(0.0, 1.0);
     let (r, g, b) = if c <= 0.0 {
         (0.02, 0.03, 0.07)
@@ -242,7 +1039,6 @@ fn heatmap_rgb(t: f32) -> [u8; 3] {
     ]
 }
 
-/// Compare two PNG renders pixel-by-pixel via Rust `image` crate (zero NumPy/Pillow).
 pub fn compare_render(
     path_a: &str,
     path_b: &str,
@@ -386,17 +1182,51 @@ fn bp_view(label: &'static str, forward: DVec3) -> BpView {
     BpView { label, right, up: right.cross(forward), forward }
 }
 
-/// Export a 4-panel orthographic vector SVG blueprint (`FRONT`, `RIGHT`, `TOP`, `ISO`).
+fn parse_blueprint_views(views_req: Option<&[String]>) -> Result<Vec<BpView>, String> {
+    let default_names = ["FRONT", "RIGHT", "TOP", "ISO"];
+    let req: Vec<String> = match views_req {
+        None => default_names.iter().map(|s| (*s).to_string()).collect(),
+        Some(list) => {
+            if list.is_empty() {
+                return Err("blueprint views cannot be empty".to_string());
+            }
+            list.to_vec()
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut views = Vec::with_capacity(req.len());
+    for raw in req {
+        let upper = raw.trim().to_ascii_uppercase();
+        let v = match upper.as_str() {
+            "FRONT" => bp_view("FRONT", DVec3::Y),
+            "BACK" => bp_view("BACK", DVec3::NEG_Y),
+            "RIGHT" => bp_view("RIGHT", DVec3::NEG_X),
+            "LEFT" => bp_view("LEFT", DVec3::X),
+            "TOP" => bp_view("TOP", DVec3::NEG_Z),
+            "BOTTOM" => bp_view("BOTTOM", DVec3::Z),
+            "ISO" => bp_view("ISO", DVec3::new(-1.0, 1.0, -0.8)),
+            other => {
+                return Err(format!(
+                    "unknown blueprint view '{other}'; available: FRONT, RIGHT, TOP, ISO, BACK, LEFT, BOTTOM"
+                ));
+            }
+        };
+        if !seen.insert(v.label) {
+            return Err(format!("duplicate blueprint view '{}'", v.label));
+        }
+        views.push(v);
+    }
+    Ok(views)
+}
+
+/// Export an orthographic vector SVG blueprint with selectable views and dynamic grid layout.
 pub fn export_blueprint_svg(
     parts: &[Part],
     path: &str,
     units_str: &str,
     scale_override: Option<f64>,
+    views_req: Option<&[String]>,
 ) -> Result<String, String> {
-    use crate::lookdev::PartRole;
-    use std::collections::HashMap;
-    use std::fmt::Write;
-
     if parts.is_empty() {
         return Err("cannot export blueprint: scene is empty".to_string());
     }
@@ -405,37 +1235,34 @@ pub fn export_blueprint_svg(
             return Err(format!("blueprint scale must be positive and finite, got {s:?}"));
         }
     }
+    let views = parse_blueprint_views(views_req)?;
+    let view_labels: Vec<&'static str> = views.iter().map(|v| v.label).collect();
 
     let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
     let active: Vec<&Part> = parts
         .iter()
         .filter(|p| !has_solid || p.material.role == PartRole::Solid)
         .collect();
-    let (lo, hi) = crate::mesh::bounds(active.iter().flat_map(|p| p.positions.iter().copied()));
+    let (lo, hi) = crate::mesh::bounds(active.iter().flat_map(|p| p.world_positions()));
     let size = hi - lo;
     let center = (lo + hi) * 0.5;
     let diag = size.length().max(1e-6);
 
-    let views = [
-        bp_view("FRONT", DVec3::Y),
-        bp_view("RIGHT", DVec3::NEG_X),
-        bp_view("TOP", DVec3::NEG_Z),
-        bp_view("ISO", DVec3::new(-1.0, 1.0, -0.8)),
-    ];
-
-    let canvas_w = 1200.0_f64;
-    let canvas_h = 920.0_f64;
+    let cols = if views.len() == 1 { 1 } else { 2 };
+    let rows = views.len().div_ceil(cols);
     let margin = 24.0_f64;
     let title_h = 72.0_f64;
-    let grid_w = canvas_w - 2.0 * margin;
-    let grid_h = canvas_h - 2.0 * margin - title_h;
-    let cell_w = grid_w * 0.5;
-    let cell_h = grid_h * 0.5;
+    let cell_w = 576.0_f64;
+    let cell_h = 400.0_f64;
+    let grid_w = cell_w * cols as f64;
+    let grid_h = cell_h * rows as f64;
+    let canvas_w = grid_w + 2.0 * margin;
+    let canvas_h = grid_h + 2.0 * margin + title_h;
 
     let mut max_extent = 1e-6_f64;
     for v in &views {
         for part in &active {
-            for &p in &part.positions {
+            for p in part.world_positions() {
                 let q = p - center;
                 max_extent = max_extent.max(q.dot(v.right).abs()).max(q.dot(v.up).abs());
             }
@@ -447,7 +1274,6 @@ pub fn export_blueprint_svg(
         None => usable / max_extent,
     };
 
-    // Build shared edge map per part for clean silhouette & crease extraction.
     struct EdgeRecord {
         a: DVec3,
         b: DVec3,
@@ -456,7 +1282,7 @@ pub fn export_blueprint_svg(
     let mut all_edges: Vec<EdgeRecord> = Vec::new();
     for part in &active {
         let mut map: HashMap<([i64; 3], [i64; 3]), EdgeRecord> = HashMap::new();
-        for face in &part.faces {
+        for face in &part.mesh.faces {
             let [p0, p1, p2] = part.corners(face);
             let Some(n) = (p1 - p0).cross(p2 - p0).try_normalize() else {
                 continue;
@@ -490,20 +1316,22 @@ pub fn export_blueprint_svg(
         "  <rect x=\"{margin:.1}\" y=\"{margin:.1}\" width=\"{grid_w:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"#1e293b\" stroke-width=\"2\"/>",
         grid_h + title_h
     );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{:.1}\" y1=\"{margin:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1.2\"/>",
-        margin + cell_w,
-        margin + cell_w,
-        margin + grid_h
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{margin:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1.2\"/>",
-        margin + cell_h,
-        margin + grid_w,
-        margin + cell_h
-    );
+    for c in 1..cols {
+        let x = margin + c as f64 * cell_w;
+        let _ = writeln!(
+            svg,
+            "  <line x1=\"{x:.1}\" y1=\"{margin:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1.2\"/>",
+            margin + grid_h
+        );
+    }
+    for r in 1..rows {
+        let y = margin + r as f64 * cell_h;
+        let _ = writeln!(
+            svg,
+            "  <line x1=\"{margin:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1.2\"/>",
+            margin + grid_w
+        );
+    }
     let _ = writeln!(
         svg,
         "  <line x1=\"{margin:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"#1e293b\" stroke-width=\"1.6\"/>",
@@ -517,17 +1345,16 @@ pub fn export_blueprint_svg(
     let mut total_edges_drawn = 0usize;
 
     for (vi, v) in views.iter().enumerate() {
-        let ox = margin + (vi % 2) as f64 * cell_w;
-        let oy = margin + (vi / 2) as f64 * cell_h;
+        let ox = margin + (vi % cols) as f64 * cell_w;
+        let oy = margin + (vi / cols) as f64 * cell_h;
         let cx = ox + cell_w * 0.5;
         let cy = oy + cell_h * 0.5 + 4.0;
         let zb_half = zbuf_res as f64 * 0.5;
         let zb_scale = (zbuf_res as f64 * 0.34) / max_extent;
 
-        // Lightweight orthographic z-buffer for crisp CAD hidden-line classification.
         let mut zbuf = vec![f64::INFINITY; zbuf_res * zbuf_res];
         for part in &active {
-            for face in &part.faces {
+            for face in &part.mesh.faces {
                 let world = part.corners(face);
                 let Some(n) = (world[1] - world[0]).cross(world[2] - world[0]).try_normalize() else {
                     continue;
@@ -631,7 +1458,6 @@ pub fn export_blueprint_svg(
             if !feature {
                 continue;
             }
-
             let qa = edge.a - center;
             let qb = edge.b - center;
             let x1 = cx + qa.dot(v.right) * proj_scale;
@@ -641,7 +1467,6 @@ pub fn export_blueprint_svg(
             if ((x2 - x1).powi(2) + (y2 - y1).powi(2)) < 0.04 {
                 continue;
             }
-
             let mut hidden_samples = 0;
             for t in [0.25_f64, 0.5, 0.75] {
                 if is_hidden(edge.a.lerp(edge.b, t)) {
@@ -673,13 +1498,12 @@ pub fn export_blueprint_svg(
             let _ = writeln!(svg, "    </g>");
         }
 
-        // Dimension callouts on orthographic panels.
         let mut h_min = f64::INFINITY;
         let mut h_max = f64::NEG_INFINITY;
         let mut v_min = f64::INFINITY;
         let mut v_max = f64::NEG_INFINITY;
         for part in &active {
-            for &p in &part.positions {
+            for p in part.world_positions() {
                 let q = p - center;
                 h_min = h_min.min(cx + q.dot(v.right) * proj_scale);
                 h_max = h_max.max(cx + q.dot(v.right) * proj_scale);
@@ -688,13 +1512,13 @@ pub fn export_blueprint_svg(
             }
         }
         let u_esc = escape_xml(units_str);
-        if v.label == "FRONT" || v.label == "TOP" || v.label == "RIGHT" {
+        if matches!(v.label, "FRONT" | "BACK" | "RIGHT" | "LEFT" | "TOP" | "BOTTOM") {
             let h_val = match v.label {
-                "FRONT" | "TOP" => size.x,
+                "FRONT" | "BACK" | "TOP" | "BOTTOM" => size.x,
                 _ => size.y,
             };
             let v_val = match v.label {
-                "TOP" => size.y,
+                "TOP" | "BOTTOM" => size.y,
                 _ => size.z,
             };
             let dy = (v_max + 22.0).min(oy + cell_h - 14.0);
@@ -772,6 +1596,7 @@ pub fn export_blueprint_svg(
         "type": "blueprint",
         "path": path,
         "units": units_str,
+        "views": view_labels,
         "width": canvas_w as u32,
         "height": canvas_h as u32,
         "size": [
@@ -789,7 +1614,7 @@ pub fn export_blueprint_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::cuboid;
+    use crate::mesh::{auto_uv_unwrap, cuboid};
 
     #[test]
     fn binary_ply_header_vertex_and_face_layout() {
@@ -817,8 +1642,6 @@ mod tests {
 
         let body = &bytes[end_idx + marker.len()..];
         assert_eq!(body.len(), 36 * 24 + 12 * 13);
-
-        // Verify first vertex has unit-length axis-aligned normal (flat cuboid face)
         let n0 = [
             f32::from_le_bytes(body[12..16].try_into().unwrap()),
             f32::from_le_bytes(body[16..20].try_into().unwrap()),
@@ -827,8 +1650,6 @@ mod tests {
         let nlen = (n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt();
         assert!((nlen - 1.0).abs() < 1e-4);
         assert!(n0[0].abs() > 0.99 || n0[1].abs() > 0.99 || n0[2].abs() > 0.99);
-
-        // Verify first face record: count=3, indices=[0, 1, 2]
         let f0 = &body[36 * 24..36 * 24 + 13];
         assert_eq!(f0[0], 3);
         assert_eq!(i32::from_le_bytes(f0[1..5].try_into().unwrap()), 0);
@@ -848,24 +1669,24 @@ mod tests {
         let out = linear_to_srgb_rgb24(&rgba, 4).unwrap();
         assert_eq!(out.len(), 9);
         assert_eq!(out[0], 0);
-        assert!((out[1] as i32 - 188).abs() <= 1); // sRGB(0.5) ~= 0.735 -> 188
+        assert!((out[1] as i32 - 188).abs() <= 1);
         assert_eq!(out[2], 255);
-        assert_eq!(&out[3..6], &[0, 0, 255]); // NaN/neg -> 0, >1 -> 255
-        assert_eq!(out[6], 3); // 0.001 * 12.92 * 255 ~= 3.3 -> 3
-        assert!((out[7] as i32 - 117).abs() <= 1); // sRGB(0.18) ~= 0.461 -> 118
-        assert_eq!(out[8], 10); // 0.0031308 * 12.92 * 255 ~= 10.3 -> 10
+        assert_eq!(&out[3..6], &[0, 0, 255]);
+        assert_eq!(out[6], 3);
+        assert!((out[7] as i32 - 117).abs() <= 1);
+        assert_eq!(out[8], 10);
 
         let rgb = [0.0, 1.0, 0.5];
         let out3 = linear_to_srgb_rgb24(&rgb, 3).unwrap();
         assert_eq!(out3, vec![0, 255, out[1]]);
-
         assert!(linear_to_srgb_rgb24(&[0.0, 1.0], 4).is_err());
         assert!(linear_to_srgb_rgb24(&[0.0, 1.0], 2).is_err());
     }
 
     #[test]
     fn compare_render_identical_different_and_mismatch() {
-        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
 
         let dir = std::env::temp_dir().join(format!("nullmesh_cmp_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -881,9 +1702,8 @@ mod tests {
 
         let buf_a = vec![100u8; 4 * 4 * 3];
         let mut buf_b = buf_a.clone();
-        buf_b[0] = 200; // one channel +100
+        buf_b[0] = 200;
         let buf_c = vec![100u8; 6 * 4 * 3];
-
         write_png(&pa, 4, 4, &buf_a);
         write_png(&pb, 4, 4, &buf_b);
         write_png(&pc, 6, 4, &buf_c);
@@ -921,11 +1741,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("bp.svg");
         let meta: Value = serde_json::from_str(
-            &export_blueprint_svg(&[box_part], out.to_str().unwrap(), "mm", None).unwrap(),
+            &export_blueprint_svg(&[box_part.clone()], out.to_str().unwrap(), "mm", None, None).unwrap(),
         )
         .unwrap();
         assert!(meta["edge_count"].as_u64().unwrap() > 12);
         assert_eq!(meta["units"], "mm");
+        assert_eq!(meta["views"], json!(["FRONT", "RIGHT", "TOP", "ISO"]));
         let text = std::fs::read_to_string(&out).unwrap();
         assert!(text.contains("<svg "));
         assert!(text.contains("<line "));
@@ -934,6 +1755,99 @@ mod tests {
         assert!(text.contains("TOP"));
         assert!(text.contains("ISO"));
         assert!(text.contains("4.0 x 2.0 x 1.5 mm"));
+
+        // Dynamic single-view and multi-view + validation checks.
+        let one = dir.join("bp1.svg");
+        let m1: Value = serde_json::from_str(
+            &export_blueprint_svg(
+                &[box_part.clone()],
+                one.to_str().unwrap(),
+                "m",
+                None,
+                Some(&["front".to_string()]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m1["views"], json!(["FRONT"]));
+        assert!(m1["width"].as_u64().unwrap() < 700);
+        let t1 = std::fs::read_to_string(&one).unwrap();
+        assert!(t1.contains("view-front") && !t1.contains("view-right"));
+
+        let three = dir.join("bp3.svg");
+        let m3: Value = serde_json::from_str(
+            &export_blueprint_svg(
+                &[box_part.clone()],
+                three.to_str().unwrap(),
+                "m",
+                None,
+                Some(&["top".into(), "back".into(), "left".into()]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m3["views"], json!(["TOP", "BACK", "LEFT"]));
+        assert!(export_blueprint_svg(&[box_part.clone()], one.to_str().unwrap(), "m", None, Some(&[])).is_err());
+        assert!(export_blueprint_svg(&[box_part.clone()], one.to_str().unwrap(), "m", None, Some(&["warp".into()])).is_err());
+        assert!(export_blueprint_svg(&[box_part], one.to_str().unwrap(), "m", None, Some(&["FRONT".into(), "front".into()])).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exporters_glb_compressed_glb_usd_and_fbx_are_valid() {
+        let dir = std::env::temp_dir().join(format!("nullmesh_exp_p6_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = cuboid("body".into(), 2.0, 1.0, 1.0);
+        auto_uv_unwrap(&mut a, "box", 1.0).unwrap();
+        a.material = crate::lookdev::Material::from_preset("brushed_metal").unwrap();
+        let mut b = cuboid("cap".into(), 1.0, 0.5, 0.25);
+        b.parent = Some("body".into());
+        b.translate_by(DVec3::new(0.0, 0.0, 0.625));
+
+        let p_glb = dir.join("out.glb");
+        write_glb(&[a.clone(), b.clone()], p_glb.to_str().unwrap(), 1.0).unwrap();
+        let raw_glb = std::fs::read(&p_glb).unwrap();
+        assert_eq!(&raw_glb[0..4], b"glTF");
+        let jlen = u32::from_le_bytes(raw_glb[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&raw_glb[20..20 + jlen]).unwrap();
+        assert_eq!(doc["materials"].as_array().unwrap().len(), 2);
+        assert!(doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_number());
+        assert_eq!(doc["nodes"][0]["children"], json!([1]));
+
+        let p_cglb = dir.join("out_c.glb");
+        let cmeta: Value = serde_json::from_str(
+            &write_compressed_glb(&[a.clone(), b.clone()], p_cglb.to_str().unwrap(), 1.0, 14, None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cmeta["method"], "KHR_mesh_quantization");
+        assert!(cmeta["compressed_bytes"].as_u64().unwrap() < cmeta["raw_bytes"].as_u64().unwrap());
+        let cbytes = std::fs::read(&p_cglb).unwrap();
+        let cjlen = u32::from_le_bytes(cbytes[12..16].try_into().unwrap()) as usize;
+        let cdoc: Value = serde_json::from_slice(&cbytes[20..20 + cjlen]).unwrap();
+        assert_eq!(cdoc["extensionsUsed"], json!(["KHR_mesh_quantization"]));
+
+        let p_usd = dir.join("out.usda");
+        let umeta: Value = serde_json::from_str(
+            &write_usd(&[a.clone(), b.clone()], p_usd.to_str().unwrap(), 1.0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(umeta["format"], "usda");
+        let usda = std::fs::read_to_string(&p_usd).unwrap();
+        assert!(usda.starts_with("#usda 1.0"));
+        assert!(usda.contains("UsdPreviewSurface") && usda.contains("primvars:st"));
+
+        let p_fbx = dir.join("out.fbx");
+        let fmeta: Value = serde_json::from_str(
+            &write_fbx(&[a, b], p_fbx.to_str().unwrap(), 1.0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fmeta["format"], "fbx_7.4_ascii");
+        let fbx = std::fs::read_to_string(&p_fbx).unwrap();
+        assert!(fbx.contains("FBXVersion: 7400"));
+        assert!(fbx.contains("PolygonVertexIndex:") && fbx.contains("LayerElementUV:"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

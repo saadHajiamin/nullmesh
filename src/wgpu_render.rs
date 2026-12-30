@@ -2,10 +2,10 @@
 //! Zero windowing/GUI dependencies; selects hardware GPU first, then CPU (`llvmpipe`).
 
 use crate::lookdev::{
-    resolve_camera, resolve_ground, resolve_lights, scene_bounds, LightKind, Lookdev, PartRole,
-    ResolvedGround,
+    backdrop_mode_id, gobo_pattern_id, lut_preset_id, resolve_camera, resolve_ground,
+    resolve_lights, scene_bounds, GpuMaterial, LightKind, Lookdev, PartRole, ResolvedGround,
 };
-use crate::mesh::Part;
+use crate::mesh::{compute_edge_wear_per_vertex, Part};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -25,14 +25,14 @@ const MAX_DIM: u32 = 4096;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct Vertex {
-    pub pos: [f32; 3],
-    pub is_fg: f32,
-    pub normal: [f32; 3],
-    pub roughness: f32,
-    pub base_color: [f32; 3],
-    pub metallic: f32,
-    pub emissive: [f32; 3],
-    pub opacity: f32,
+    pub pos: [f32; 3],     // loc 0
+    pub is_fg: f32,        // loc 1
+    pub normal: [f32; 3],  // loc 2
+    pub mat_idx: u32,      // loc 3
+    pub uv: [f32; 2],      // loc 4
+    pub ao_wear: [f32; 2], // loc 5 (x=ao, y=edge_wear)
+    pub vcolor: [f32; 3],  // loc 6
+    pub has_vcolor: f32,   // loc 7
 }
 
 impl Vertex {
@@ -40,9 +40,9 @@ impl Vertex {
         0 => Float32x3,
         1 => Float32,
         2 => Float32x3,
-        3 => Float32,
-        4 => Float32x3,
-        5 => Float32,
+        3 => Uint32,
+        4 => Float32x2,
+        5 => Float32x2,
         6 => Float32x3,
         7 => Float32,
     ];
@@ -74,6 +74,8 @@ struct GpuLight {
     pos_kind: [f32; 4],
     dir_size: [f32; 4],
     color_intensity: [f32; 4],
+    spot_area_gobo: [f32; 4],
+    extra: [f32; 4],
 }
 
 #[repr(C)]
@@ -90,6 +92,12 @@ struct SceneUniform {
     fog_color: [f32; 4],
     fog_range: [f32; 4],
     lights: [GpuLight; MAX_LIGHTS],
+    env_params: [f32; 4],
+    sun_params: [f32; 4],
+    caustics_params: [f32; 4],
+    caustics_extra: [f32; 4],
+    backdrop_a: [f32; 4],
+    backdrop_b: [f32; 4],
 }
 
 #[repr(C)]
@@ -103,6 +111,15 @@ struct ShadowUniform {
 struct BloomParams {
     direction: [f32; 2],
     inv_size: [f32; 2],
+    params: [f32; 4], // x=threshold, y=enabled
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DofParams {
+    inv_proj: [[f32; 4]; 4],
+    params: [f32; 4],   // x=enabled, y=focus_distance, z=aperture_fstop, w=max_blur_px
+    inv_size: [f32; 4], // x=1/w, y=1/h, z=w, w=h
 }
 
 #[repr(C)]
@@ -110,8 +127,14 @@ struct BloomParams {
 struct ToneParams {
     exposure: f32,
     bloom_strength: f32,
-    _pad0: f32,
-    _pad1: f32,
+    white_balance_k: f32,
+    vignette_strength: f32,
+    vignette_radius: f32,
+    chromatic_aberration: f32,
+    film_grain: f32,
+    lut_id: f32,
+    color_grade: [f32; 4],
+    resolution: [f32; 4],
 }
 
 #[repr(C)]
@@ -119,6 +142,14 @@ struct ToneParams {
 struct VisionUniform {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WireUniform {
+    view_proj: [[f32; 4]; 4],
+    line_color: [f32; 4],
     params: [f32; 4],
 }
 
@@ -137,12 +168,22 @@ struct RenderMeta {
     adapter: String,
 }
 
+struct CachedEnv {
+    path: String,
+    file_len: u64,
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
     shadow_res: u32,
     linear_sampler: wgpu::Sampler,
+    env_sampler: wgpu::Sampler,
+    dummy_env_view: wgpu::TextureView,
+    cached_env: Option<CachedEnv>,
     shadow_bgl: wgpu::BindGroupLayout,
     shadow_pipeline: wgpu::RenderPipeline,
     pbr_bgl: wgpu::BindGroupLayout,
@@ -152,6 +193,8 @@ struct GpuContext {
     pbr_additive_pipeline: wgpu::RenderPipeline,
     fog_bgl: wgpu::BindGroupLayout,
     fog_pipeline: wgpu::RenderPipeline,
+    dof_bgl: wgpu::BindGroupLayout,
+    dof_pipeline: wgpu::RenderPipeline,
     bloom_bgl: wgpu::BindGroupLayout,
     bloom_bright_pipeline: wgpu::RenderPipeline,
     bloom_blur_pipeline: wgpu::RenderPipeline,
@@ -159,9 +202,260 @@ struct GpuContext {
     tone_pipeline: wgpu::RenderPipeline,
     vision_bgl: wgpu::BindGroupLayout,
     vision_pipeline: wgpu::RenderPipeline,
+    wire_bgl: wgpu::BindGroupLayout,
+    wire_pipeline: wgpu::RenderPipeline,
 }
 
 static GPU_CTX: OnceLock<Result<Mutex<GpuContext>, String>> = OnceLock::new();
+
+// --- Pure-Rust IEEE-754 f32 -> f16 & Radiance RGBE .hdr / PNG environment loader ---
+
+fn f32_to_f16(val: f32) -> u16 {
+    if !val.is_finite() {
+        return if val.is_sign_positive() { 0x7bff } else { 0x0000 };
+    }
+    let clamped = val.clamp(0.0, 65504.0);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp);
+        sign | ((m + 0x1000) >> 13) as u16
+    } else if exp >= 31 {
+        sign | 0x7bff
+    } else {
+        sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+    }
+}
+
+fn rgbe_to_linear_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
+    if e == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let f = 2.0_f32.powi(i32::from(e) - 128 - 8);
+    [
+        (f32::from(r) * f).clamp(0.0, 64.0),
+        (f32::from(g) * f).clamp(0.0, 64.0),
+        (f32::from(b) * f).clamp(0.0, 64.0),
+    ]
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Pure-Rust Radiance RGBE `.hdr` parser supporting flat and RLE scanlines.
+pub(crate) fn parse_radiance_hdr(bytes: &[u8]) -> Result<(u32, u32, Vec<u16>), String> {
+    if !bytes.starts_with(b"#?RADIANCE") && !bytes.starts_with(b"#?RGBE") {
+        return Err("not a Radiance RGBE .hdr file".to_string());
+    }
+    // Find blank line ending header.
+    let mut pos = 0usize;
+    let mut found_blank = false;
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("truncated HDR header")?
+            + pos;
+        let line = &bytes[pos..line_end];
+        pos = line_end + 1;
+        if line.is_empty() || line == b"\r" {
+            found_blank = true;
+            break;
+        }
+    }
+    if !found_blank {
+        return Err("missing blank line in HDR header".to_string());
+    }
+
+    // Parse resolution line: e.g. "-Y 512 +X 1024".
+    let res_end = bytes[pos..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or("missing HDR resolution line")?
+        + pos;
+    let res_str = std::str::from_utf8(&bytes[pos..res_end])
+        .map_err(|_| "invalid UTF-8 in HDR resolution line")?
+        .trim();
+    pos = res_end + 1;
+    let tokens: Vec<&str> = res_str.split_whitespace().collect();
+    if tokens.len() != 4 {
+        return Err(format!("invalid HDR resolution line: '{res_str}'"));
+    }
+    let (height, width) = if tokens[0].ends_with('Y') && tokens[2].ends_with('X') {
+        (
+            tokens[1].parse::<usize>().map_err(|_| "bad HDR height")?,
+            tokens[3].parse::<usize>().map_err(|_| "bad HDR width")?,
+        )
+    } else if tokens[0].ends_with('X') && tokens[2].ends_with('Y') {
+        (
+            tokens[3].parse::<usize>().map_err(|_| "bad HDR height")?,
+            tokens[1].parse::<usize>().map_err(|_| "bad HDR width")?,
+        )
+    } else {
+        return Err(format!("unsupported HDR orientation: '{res_str}'"));
+    };
+    if width == 0 || height == 0 || width > 8192 || height > 4096 {
+        return Err(format!("unsupported HDR dimensions {width}x{height}"));
+    }
+
+    let mut out = vec![0u16; width * height * 4];
+    let mut scanline = vec![[0u8; 4]; width];
+    let mut channel_buf = vec![0u8; width * 4];
+
+    for y in 0..height {
+        if pos + 4 > bytes.len() {
+            return Err("truncated HDR scanline data".to_string());
+        }
+        let b0 = bytes[pos];
+        let b1 = bytes[pos + 1];
+        let b2 = bytes[pos + 2];
+        let b3 = bytes[pos + 3];
+        let expected_w = (usize::from(b2) << 8) | usize::from(b3);
+        if b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 && expected_w == width && (8..=0x7fff).contains(&width) {
+            pos += 4;
+            for ch in 0..4 {
+                let mut x = 0usize;
+                while x < width {
+                    if pos >= bytes.len() {
+                        return Err("truncated HDR RLE stream".to_string());
+                    }
+                    let count = bytes[pos] as usize;
+                    pos += 1;
+                    if count > 128 {
+                        let run = count - 128;
+                        if pos >= bytes.len() || x + run > width {
+                            return Err("corrupt HDR RLE run".to_string());
+                        }
+                        let val = bytes[pos];
+                        pos += 1;
+                        for k in 0..run {
+                            channel_buf[ch * width + x + k] = val;
+                        }
+                        x += run;
+                    } else {
+                        if count == 0 || pos + count > bytes.len() || x + count > width {
+                            return Err("corrupt HDR RLE literal".to_string());
+                        }
+                        channel_buf[ch * width + x..ch * width + x + count]
+                            .copy_from_slice(&bytes[pos..pos + count]);
+                        pos += count;
+                        x += count;
+                    }
+                }
+            }
+            for (x, px) in scanline.iter_mut().enumerate() {
+                *px = [
+                    channel_buf[x],
+                    channel_buf[width + x],
+                    channel_buf[2 * width + x],
+                    channel_buf[3 * width + x],
+                ];
+            }
+        } else {
+            let need = width * 4;
+            if pos + need > bytes.len() {
+                return Err("truncated uncompressed HDR scanline".to_string());
+            }
+            for (x, px) in scanline.iter_mut().enumerate() {
+                let idx = pos + x * 4;
+                *px = [bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]];
+            }
+            pos += need;
+        }
+
+        let dst_y = if tokens[0] == "+Y" { height - 1 - y } else { y };
+        for (x, &[r, g, b, e]) in scanline.iter().enumerate() {
+            let lin = rgbe_to_linear_rgb(r, g, b, e);
+            let dst = (dst_y * width + x) * 4;
+            out[dst] = f32_to_f16(lin[0]);
+            out[dst + 1] = f32_to_f16(lin[1]);
+            out[dst + 2] = f32_to_f16(lin[2]);
+            out[dst + 3] = f32_to_f16(1.0);
+        }
+    }
+    Ok((width as u32, height as u32, out))
+}
+
+fn load_env_image_f16(path: &str) -> Result<(u32, u32, Vec<u16>, u64), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read HDRI '{path}': {e}"))?;
+    let file_len = bytes.len() as u64;
+    if bytes.starts_with(b"#?RADIANCE")
+        || bytes.starts_with(b"#?RGBE")
+        || path.to_ascii_lowercase().ends_with(".hdr")
+    {
+        let (w, h, data) = parse_radiance_hdr(&bytes)?;
+        return Ok((w, h, data, file_len));
+    }
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("cannot open environment image '{path}': {e}"))?
+        .decode()
+        .map_err(|e| format!("cannot decode environment image '{path}': {e}"))?
+        .to_rgb8();
+    let (w, h) = img.dimensions();
+    let raw = img.as_raw();
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for px in raw.as_chunks::<3>().0 {
+        out.push(f32_to_f16(srgb_u8_to_linear(px[0])));
+        out.push(f32_to_f16(srgb_u8_to_linear(px[1])));
+        out.push(f32_to_f16(srgb_u8_to_linear(px[2])));
+        out.push(f32_to_f16(1.0));
+    }
+    Ok((w, h, out, file_len))
+}
+
+pub(crate) fn validate_env_image(path: &str) -> Result<(), String> {
+    let _ = load_env_image_f16(path)?;
+    Ok(())
+}
+
+fn upload_f16_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    data: &[u16],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(data),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 8),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
 
 fn adapter_rank(ty: wgpu::DeviceType) -> u8 {
     match ty {
@@ -212,6 +506,18 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         mipmap_filter: wgpu::MipmapFilterMode::Nearest,
         ..Default::default()
     });
+    let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("nullmesh_env_sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+    let (_dummy_tex, dummy_env_view) =
+        upload_f16_texture(&device, &queue, "dummy_env", 1, 1, &[0, 0, 0, 0]);
 
     // --- Shadow pipeline ---
     let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -256,11 +562,7 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 2.0,
-                clamp: 0.0,
-            },
+            bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
@@ -293,6 +595,32 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
         ],
@@ -553,6 +881,83 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         cache: None,
     });
 
+    // --- DOF pipeline ---
+    let dof_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dof_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dof.wgsl").into()),
+    });
+    let dof_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("dof_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let dof_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("dof_layout"),
+        bind_group_layouts: &[Some(&dof_bgl)],
+        immediate_size: 0,
+    });
+    let dof_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("dof_pipeline"),
+        layout: Some(&dof_layout),
+        vertex: wgpu::VertexState {
+            module: &dof_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &dof_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
     // --- Bloom pipelines ---
     let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("bloom_wgsl"),
@@ -722,7 +1127,7 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         cache: None,
     });
 
-    // --- Vision passes pipeline (depth, normal, id_mask) ---
+    // --- Vision passes pipeline (depth8, depth16, normal cam/world/tangent, id_mask) ---
     let vision_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vision_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vision.wgsl").into()),
@@ -781,12 +1186,74 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         cache: None,
     });
 
+    // --- Wireframe overlay pipeline ---
+    let wire_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("wireframe_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wireframe.wgsl").into()),
+    });
+    let wire_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wire_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let wire_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("wire_layout"),
+        bind_group_layouts: &[Some(&wire_bgl)],
+        immediate_size: 0,
+    });
+    let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wire_pipeline"),
+        layout: Some(&wire_layout),
+        vertex: wgpu::VertexState {
+            module: &wire_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(Vertex::layout_full())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &wire_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
     Ok(Mutex::new(GpuContext {
         device,
         queue,
         adapter_name,
         shadow_res,
         linear_sampler,
+        env_sampler,
+        dummy_env_view,
+        cached_env: None,
         shadow_bgl,
         shadow_pipeline,
         pbr_bgl,
@@ -796,6 +1263,8 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         pbr_additive_pipeline,
         fog_bgl,
         fog_pipeline,
+        dof_bgl,
+        dof_pipeline,
         bloom_bgl,
         bloom_bright_pipeline,
         bloom_blur_pipeline,
@@ -803,6 +1272,8 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
         tone_pipeline,
         vision_bgl,
         vision_pipeline,
+        wire_bgl,
+        wire_pipeline,
     }))
 }
 
@@ -817,15 +1288,14 @@ pub(crate) fn aligned_bytes_per_row(width: u32, bpp: u32) -> u32 {
     (width * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
-/// Computes per-corner crease-angle split normals: sharp edges remain flat while
-/// curved surfaces (spheres, cylinders, rounded boxes) shade smoothly.
+/// Computes per-corner crease-angle split normals.
 pub(crate) fn compute_split_normals(part: &Part, crease_deg: f64) -> Vec<[Vec3; 3]> {
     let cos_crease = crease_deg.to_radians().cos();
-    let mut face_raw: Vec<DVec3> = Vec::with_capacity(part.faces.len());
-    let mut face_unit: Vec<DVec3> = Vec::with_capacity(part.faces.len());
+    let mut face_raw: Vec<DVec3> = Vec::with_capacity(part.face_count());
+    let mut face_unit: Vec<DVec3> = Vec::with_capacity(part.face_count());
     let mut adj: HashMap<u32, Vec<usize>> = HashMap::new();
 
-    for (fi, f) in part.faces.iter().enumerate() {
+    for (fi, f) in part.mesh.faces.iter().enumerate() {
         let [a, b, c] = part.corners(f);
         let raw = (b - a).cross(c - a);
         let unit = raw.normalize_or_zero();
@@ -838,7 +1308,8 @@ pub(crate) fn compute_split_normals(part: &Part, crease_deg: f64) -> Vec<[Vec3; 
         }
     }
 
-    part.faces
+    part.mesh
+        .faces
         .iter()
         .enumerate()
         .map(|(fi, f)| {
@@ -868,33 +1339,65 @@ pub(crate) fn build_vertices_ex(
     ground: &ResolvedGround,
     scene_center: DVec3,
     cam_eye: DVec3,
-) -> (Vec<Vertex>, Vec<Vertex>, Vec<Vertex>) {
+) -> (Vec<Vertex>, Vec<Vertex>, Vec<Vertex>, Vec<GpuMaterial>) {
     let mut opaque = Vec::new();
     let mut fx_alpha_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
     let mut fx_add_tris: Vec<(f64, [Vertex; 3])> = Vec::new();
+    let mut materials: Vec<GpuMaterial> = Vec::with_capacity(parts.len() + 1);
 
-    for part in parts {
+    for (pi, part) in parts.iter().enumerate() {
         let mat = &part.material;
+        materials.push(mat.to_gpu());
+        let mat_idx = pi as u32;
         let is_add = mat.additive;
-        let is_fx = is_add || mat.role == PartRole::Fx || mat.opacity < 0.999 || mat.transmission > 0.05;
-        let emissive = [
-            mat.emissive_color[0] * mat.emissive_strength,
-            mat.emissive_color[1] * mat.emissive_strength,
-            mat.emissive_color[2] * mat.emissive_strength,
-        ];
+        let is_fx = is_add
+            || mat.role == PartRole::Fx
+            || mat.opacity < 0.999
+            || mat.transmission > 0.05
+            || mat.shader_mode == "hologram"
+            || mat.shader_mode == "glass";
         let normals = compute_split_normals(part, CREASE_ANGLE_DEG);
-        for (fi, f) in part.faces.iter().enumerate() {
+        let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
+        let has_vc =
+            part.mesh.vertex_colors.len() == part.vert_count() && !part.mesh.vertex_colors.is_empty();
+        let has_ao = part.mesh.vertex_ao.len() == part.vert_count() && !part.mesh.vertex_ao.is_empty();
+        let computed_wear = if mat.edge_wear > 0.001 && part.mesh.edge_wear.len() != part.vert_count() {
+            Some(compute_edge_wear_per_vertex(part))
+        } else {
+            None
+        };
+        let has_stored_wear =
+            part.mesh.edge_wear.len() == part.vert_count() && !part.mesh.edge_wear.is_empty();
+
+        for (fi, f) in part.mesh.faces.iter().enumerate() {
             let corners = part.corners(f);
             let nrms = normals[fi];
-            let tri = [0, 1, 2].map(|k| Vertex {
-                pos: corners[k].as_vec3().to_array(),
-                is_fg: 1.0,
-                normal: nrms[k].to_array(),
-                roughness: mat.roughness,
-                base_color: mat.base_color,
-                metallic: mat.metallic,
-                emissive,
-                opacity: mat.opacity,
+            let tri = [0, 1, 2].map(|k| {
+                let vi = f[k] as usize;
+                let uv = if has_uv { part.mesh.uvs[vi] } else { [0.0, 0.0] };
+                let ao = if has_ao { part.mesh.vertex_ao[vi] } else { 1.0 };
+                let wear = if has_stored_wear {
+                    part.mesh.edge_wear[vi]
+                } else if let Some(ref cw) = computed_wear {
+                    cw[vi]
+                } else {
+                    0.0
+                };
+                let vc = if has_vc {
+                    part.mesh.vertex_colors[vi]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                Vertex {
+                    pos: corners[k].as_vec3().to_array(),
+                    is_fg: 1.0,
+                    normal: nrms[k].to_array(),
+                    mat_idx,
+                    uv,
+                    ao_wear: [ao, wear],
+                    vcolor: vc,
+                    has_vcolor: if has_vc { 1.0 } else { 0.0 },
+                }
             });
             if is_add {
                 let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
@@ -908,7 +1411,6 @@ pub(crate) fn build_vertices_ex(
         }
     }
 
-    // Back-to-front ordering for translucent/FX triangles.
     fx_alpha_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
     fx_add_tris.sort_by(|a, b| b.0.total_cmp(&a.0));
     let fx_alpha: Vec<Vertex> = fx_alpha_tris.into_iter().flat_map(|(_, t)| t).collect();
@@ -918,21 +1420,17 @@ pub(crate) fn build_vertices_ex(
         let half = ground.size * 0.5;
         let (cx, cy, z) = (scene_center.x as f32, scene_center.y as f32, ground.z as f32);
         let h = half as f32;
-        let m = &ground.material;
-        let em = [
-            m.emissive_color[0] * m.emissive_strength,
-            m.emissive_color[1] * m.emissive_strength,
-            m.emissive_color[2] * m.emissive_strength,
-        ];
+        let g_idx = materials.len() as u32;
+        materials.push(ground.material.to_gpu());
         let v = |x: f32, y: f32| Vertex {
             pos: [x, y, z],
             is_fg: 0.0,
             normal: [0.0, 0.0, 1.0],
-            roughness: m.roughness,
-            base_color: m.base_color,
-            metallic: m.metallic,
-            emissive: em,
-            opacity: 1.0,
+            mat_idx: g_idx,
+            uv: [x, y],
+            ao_wear: [1.0, 0.0],
+            vcolor: [0.0; 3],
+            has_vcolor: 0.0,
         };
         let p0 = v(cx - h, cy - h);
         let p1 = v(cx + h, cy - h);
@@ -941,7 +1439,10 @@ pub(crate) fn build_vertices_ex(
         opaque.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
     }
 
-    (opaque, fx_alpha, fx_add)
+    if materials.is_empty() {
+        materials.push(GpuMaterial::default());
+    }
+    (opaque, fx_alpha, fx_add, materials)
 }
 
 #[cfg(test)]
@@ -951,7 +1452,7 @@ pub(crate) fn build_vertices(
     scene_center: DVec3,
     cam_eye: DVec3,
 ) -> (Vec<Vertex>, Vec<Vertex>) {
-    let (opaque, fx_alpha, _) = build_vertices_ex(parts, ground, scene_center, cam_eye);
+    let (opaque, fx_alpha, _, _) = build_vertices_ex(parts, ground, scene_center, cam_eye);
     (opaque, fx_alpha)
 }
 
@@ -996,13 +1497,15 @@ fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Result<Vec<u8>, 
     Ok(data)
 }
 
-fn render_realtime_inner(
+type RgbaFrame = (Vec<u8>, Vec<u8>, usize, f64, String);
+
+fn render_realtime_rgba_inner(
     parts: &[Part],
     lookdev: &Lookdev,
     width: u32,
     height: u32,
     opts_json: &str,
-) -> Result<(Vec<u8>, usize, f64, String), String> {
+) -> Result<RgbaFrame, String> {
     if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
         return Err(format!(
             "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
@@ -1013,16 +1516,58 @@ fn render_realtime_inner(
     } else {
         serde_json::from_str(opts_json).map_err(|e| format!("invalid opts_json: {e}"))?
     };
-    let exposure = opts.get("exposure").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-    let bloom_strength = opts
-        .get("bloom_strength")
+    let exposure = opts
+        .get("exposure")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.35) as f32;
+        .map(|v| v as f32)
+        .unwrap_or(lookdev.exposure);
+    let bloom_strength = if let Some(v) = opts.get("bloom_strength").and_then(|v| v.as_f64()) {
+        v as f32
+    } else if lookdev.bloom_enabled {
+        lookdev.bloom_strength
+    } else {
+        0.0
+    };
+    let bloom_enabled_f = if lookdev.bloom_enabled && bloom_strength > 0.0001 {
+        1.0
+    } else {
+        0.0
+    };
+    let transparent_bg = lookdev.backdrop_mode == "transparent";
 
     let started = Instant::now();
-    let ctx = gpu()?.lock().map_err(|_| "wgpu context mutex poisoned".to_string())?;
+    let mut ctx = gpu()?.lock().map_err(|_| "wgpu context mutex poisoned".to_string())?;
+
+    // Load/cache HDRI environment texture if requested.
+    let has_hdri = if let Some(ref hp) = lookdev.hdri_path {
+        let meta_len = std::fs::metadata(hp).map(|m| m.len()).unwrap_or(0);
+        let need_reload = ctx
+            .cached_env
+            .as_ref()
+            .is_none_or(|c| c.path != *hp || c.file_len != meta_len);
+        if need_reload {
+            let (ew, eh, data, flen) = load_env_image_f16(hp)?;
+            let (tex, view) =
+                upload_f16_texture(&ctx.device, &ctx.queue, "hdri_env", ew, eh, &data);
+            ctx.cached_env = Some(CachedEnv {
+                path: hp.clone(),
+                file_len: flen,
+                _tex: tex,
+                view,
+            });
+        }
+        true
+    } else {
+        false
+    };
+
     let device = &ctx.device;
     let queue = &ctx.queue;
+    let env_view = if has_hdri {
+        &ctx.cached_env.as_ref().unwrap().view
+    } else {
+        &ctx.dummy_env_view
+    };
 
     let (scene_lo, _scene_hi, scene_center, scene_radius) = scene_bounds(parts);
     let aspect = f64::from(width) / f64::from(height);
@@ -1062,8 +1607,8 @@ fn render_realtime_inner(
     };
     let view_proj = proj * view;
     let inv_view_proj = view_proj.inverse();
+    let inv_proj = proj.inverse();
 
-    // Primary shadow light (first light marked cast_shadows).
     let shadow_light_idx = lights.iter().position(|l| l.cast_shadows);
     let (has_shadow, light_vp) = if let Some(idx) = shadow_light_idx {
         let l = &lights[idx];
@@ -1089,7 +1634,7 @@ fn render_realtime_inner(
         (0.0f32, Mat4::IDENTITY)
     };
 
-    let (opaque_verts, fx_verts, fx_add_verts) =
+    let (opaque_verts, fx_verts, fx_add_verts, gpu_materials) =
         build_vertices_ex(parts, &ground, scene_center, eye);
     let opaque_vbuf = (!opaque_verts.is_empty()).then(|| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1112,6 +1657,11 @@ fn render_realtime_inner(
             usage: wgpu::BufferUsages::VERTEX,
         })
     });
+    let mat_sbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("materials_sbuf"),
+        contents: bytemuck::cast_slice(&gpu_materials),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
 
     let mut gpu_lights = [GpuLight::default(); MAX_LIGHTS];
     let light_count = lights.len().min(MAX_LIGHTS);
@@ -1122,10 +1672,23 @@ fn render_realtime_inner(
             LightKind::Spot => 2.0,
             LightKind::Area => 3.0,
         };
+        let half_ang = (l.cone_angle_deg * 0.5).clamp(0.5, 89.5);
+        let cos_outer = half_ang.to_radians().cos();
+        let cos_inner = (half_ang * (1.0 - l.spot_softness.clamp(0.0, 0.99)))
+            .to_radians()
+            .cos()
+            .max(cos_outer + 0.001);
         gpu_lights[i] = GpuLight {
             pos_kind: [l.position[0] as f32, l.position[1] as f32, l.position[2] as f32, kind_f],
             dir_size: [l.direction[0] as f32, l.direction[1] as f32, l.direction[2] as f32, l.size],
             color_intensity: [l.color[0], l.color[1], l.color[2], l.intensity],
+            spot_area_gobo: [cos_outer, cos_inner, l.area_width, gobo_pattern_id(&l.gobo_pattern)],
+            extra: [
+                l.area_height,
+                if l.area_shape == "disc" { 1.0 } else { 0.0 },
+                l.gobo_scale,
+                0.0,
+            ],
         };
     }
 
@@ -1134,6 +1697,14 @@ fn render_realtime_inner(
         .fog
         .max_distance
         .unwrap_or((scene_radius * 28.0).max(d_eye * 3.5) as f32);
+
+    let sun_el = lookdev.sun_elevation_deg.to_radians();
+    let sun_az = lookdev.sun_azimuth_deg.to_radians();
+    let sun_dir = [
+        sun_az.sin() * sun_el.cos(),
+        -sun_az.cos() * sun_el.cos(),
+        sun_el.sin(),
+    ];
 
     let scene_u = SceneUniform {
         view_proj: view_proj.to_cols_array_2d(),
@@ -1172,6 +1743,37 @@ fn render_realtime_inner(
         ],
         fog_range: [lookdev.fog.start_distance, fog_max_d, width as f32, height as f32],
         lights: gpu_lights,
+        env_params: [
+            if has_hdri { 1.0 } else { 0.0 },
+            lookdev.hdri_strength,
+            lookdev.hdri_rotation_deg.to_radians(),
+            if lookdev.sun_enabled { 1.0 } else { 0.0 },
+        ],
+        sun_params: [sun_dir[0], sun_dir[1], sun_dir[2], lookdev.sun_turbidity],
+        caustics_params: [
+            lookdev.caustics_color[0],
+            lookdev.caustics_color[1],
+            lookdev.caustics_color[2],
+            lookdev.caustics_strength,
+        ],
+        caustics_extra: [
+            lookdev.caustics_scale,
+            backdrop_mode_id(&lookdev.backdrop_mode),
+            (lookdev.backdrop_seed % 10000) as f32,
+            if transparent_bg { 1.0 } else { 0.0 },
+        ],
+        backdrop_a: [
+            lookdev.backdrop_color_a[0],
+            lookdev.backdrop_color_a[1],
+            lookdev.backdrop_color_a[2],
+            0.0,
+        ],
+        backdrop_b: [
+            lookdev.backdrop_color_b[0],
+            lookdev.backdrop_color_b[1],
+            lookdev.backdrop_color_b[2],
+            0.0,
+        ],
     };
 
     let scene_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1181,8 +1783,20 @@ fn render_realtime_inner(
     });
     let shadow_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("shadow_ubuf"),
-        contents: bytemuck::bytes_of(&ShadowUniform {
-            light_vp: light_vp.to_cols_array_2d(),
+        contents: bytemuck::bytes_of(&ShadowUniform { light_vp: light_vp.to_cols_array_2d() }),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let dof_ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("dof_ubuf"),
+        contents: bytemuck::bytes_of(&DofParams {
+            inv_proj: inv_proj.to_cols_array_2d(),
+            params: [
+                if cam.dof_enabled { 1.0 } else { 0.0 },
+                cam.focus_distance as f32,
+                cam.aperture_fstop,
+                10.0,
+            ],
+            inv_size: [1.0 / width as f32, 1.0 / height as f32, width as f32, height as f32],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1194,6 +1808,7 @@ fn render_realtime_inner(
         contents: bytemuck::bytes_of(&BloomParams {
             direction: [1.0, 0.0],
             inv_size: [1.0 / bw as f32, 1.0 / bh as f32],
+            params: [lookdev.bloom_threshold, bloom_enabled_f, 0.0, 0.0],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1202,6 +1817,7 @@ fn render_realtime_inner(
         contents: bytemuck::bytes_of(&BloomParams {
             direction: [0.0, 1.0],
             inv_size: [1.0 / bw as f32, 1.0 / bh as f32],
+            params: [lookdev.bloom_threshold, bloom_enabled_f, 0.0, 0.0],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1210,8 +1826,24 @@ fn render_realtime_inner(
         contents: bytemuck::bytes_of(&ToneParams {
             exposure,
             bloom_strength,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            white_balance_k: lookdev.white_balance_k,
+            vignette_strength: lookdev.vignette_strength,
+            vignette_radius: lookdev.vignette_radius,
+            chromatic_aberration: lookdev.chromatic_aberration,
+            film_grain: lookdev.film_grain,
+            lut_id: lut_preset_id(&lookdev.lut_preset),
+            color_grade: [
+                lookdev.color_grade[0],
+                lookdev.color_grade[1],
+                lookdev.color_grade[2],
+                if transparent_bg { 1.0 } else { 0.0 },
+            ],
+            resolution: [
+                width as f32,
+                height as f32,
+                (lookdev.backdrop_seed % 1000) as f32,
+                0.0,
+            ],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
@@ -1236,6 +1868,14 @@ fn render_realtime_inner(
     let hdr_fogged = create_tex(
         device,
         "hdr_fogged",
+        width,
+        height,
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let hdr_dof = create_tex(
+        device,
+        "hdr_dof",
         width,
         height,
         wgpu::TextureFormat::Rgba16Float,
@@ -1285,6 +1925,7 @@ fn render_realtime_inner(
     let shadow_view = shadow_tex.create_view(&Default::default());
     let hdr_main_view = hdr_main.create_view(&Default::default());
     let hdr_fogged_view = hdr_fogged.create_view(&Default::default());
+    let hdr_dof_view = hdr_dof.create_view(&Default::default());
     let depth_view = depth_tex.create_view(&Default::default());
     let mask_view = mask_tex.create_view(&Default::default());
     let bloom_a_view = bloom_a.create_view(&Default::default());
@@ -1294,10 +1935,7 @@ fn render_realtime_inner(
     let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shadow_bg"),
         layout: &ctx.shadow_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: shadow_ubuf.as_entire_binding(),
-        }],
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: shadow_ubuf.as_entire_binding() }],
     });
     let pbr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pbr_bg"),
@@ -1307,6 +1945,15 @@ fn render_realtime_inner(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::TextureView(&shadow_view),
+            },
+            wgpu::BindGroupEntry { binding: 2, resource: mat_sbuf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(env_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&ctx.env_sampler),
             },
         ],
     });
@@ -1325,6 +1972,25 @@ fn render_realtime_inner(
             },
         ],
     });
+    let dof_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dof_bg"),
+        layout: &ctx.dof_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: dof_ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&hdr_fogged_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(&ctx.linear_sampler),
+            },
+        ],
+    });
     let bloom_bright_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("bloom_bright_bg"),
         layout: &ctx.bloom_bgl,
@@ -1332,7 +1998,7 @@ fn render_realtime_inner(
             wgpu::BindGroupEntry { binding: 0, resource: bloom_h_ubuf.as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&hdr_fogged_view),
+                resource: wgpu::BindingResource::TextureView(&hdr_dof_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1377,7 +2043,7 @@ fn render_realtime_inner(
             wgpu::BindGroupEntry { binding: 0, resource: tone_ubuf.as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&hdr_fogged_view),
+                resource: wgpu::BindingResource::TextureView(&hdr_dof_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -1419,7 +2085,7 @@ fn render_realtime_inner(
         }
     }
 
-    // Pass 2: Studio backdrop + opaque PBR + ground + foreground mask
+    // Pass 2: Backdrop + PBR + FX + additive + foreground mask
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("main_pbr_pass"),
@@ -1429,7 +2095,7 @@ fn render_realtime_inner(
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 }),
@@ -1453,25 +2119,21 @@ fn render_realtime_inner(
             }),
             ..Default::default()
         });
-
         pass.set_pipeline(&ctx.bg_pipeline);
         pass.set_bind_group(0, &pbr_bg, &[]);
         pass.draw(0..3, 0..1);
-
         if let Some(ref vb) = opaque_vbuf {
             pass.set_pipeline(&ctx.pbr_opaque_pipeline);
             pass.set_bind_group(0, &pbr_bg, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..opaque_verts.len() as u32, 0..1);
         }
-
         if let Some(ref vb) = fx_vbuf {
             pass.set_pipeline(&ctx.pbr_fx_pipeline);
             pass.set_bind_group(0, &pbr_bg, &[]);
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.draw(0..fx_verts.len() as u32, 0..1);
         }
-
         if let Some(ref vb) = fx_add_vbuf {
             pass.set_pipeline(&ctx.pbr_additive_pipeline);
             pass.set_bind_group(0, &pbr_bg, &[]);
@@ -1480,7 +2142,7 @@ fn render_realtime_inner(
         }
     }
 
-    // Pass 3: Volumetric height + distance fog
+    // Pass 3: Fog
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fog_pass"),
@@ -1501,7 +2163,28 @@ fn render_realtime_inner(
         pass.draw(0..3, 0..1);
     }
 
-    // Pass 4: Bloom bright extract + separable H & V Gaussian blur
+    // Pass 4: Depth of Field
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("dof_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &hdr_dof_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&ctx.dof_pipeline);
+        pass.set_bind_group(0, &dof_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    // Pass 5: Bloom bright + separable H/V blur
     for (label, target_view, pipeline, bg) in [
         ("bloom_bright", &bloom_a_view, &ctx.bloom_bright_pipeline, &bloom_bright_bg),
         ("bloom_blur_h", &bloom_b_view, &ctx.bloom_blur_pipeline, &bloom_h_bg),
@@ -1526,7 +2209,7 @@ fn render_realtime_inner(
         pass.draw(0..3, 0..1);
     }
 
-    // Pass 5: ACES Filmic tone-map + bloom composite + sRGB
+    // Pass 6: Tonemap + WB + CA + LUT + Vignette + Film Grain
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tonemap_pass"),
@@ -1547,7 +2230,6 @@ fn render_realtime_inner(
         pass.draw(0..3, 0..1);
     }
 
-    // 256-byte row-aligned readback buffers
     let padded_row = aligned_bytes_per_row(width, 4);
     let read_size = u64::from(padded_row) * u64::from(height);
     let ldr_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1589,7 +2271,6 @@ fn render_realtime_inner(
         wgpu::TexelCopyBufferInfo { buffer: &mask_buf, layout },
         extent,
     );
-
     queue.submit(Some(encoder.finish()));
 
     let ldr_raw = read_buffer(device, &ldr_buf)?;
@@ -1598,6 +2279,7 @@ fn render_realtime_inner(
     let row_len = (width * 4) as usize;
     let padded_usize = padded_row as usize;
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut mask_alpha = Vec::with_capacity((width * height) as usize);
     let mut fg_count: usize = 0;
 
     for y in 0..height as usize {
@@ -1607,14 +2289,28 @@ fn render_realtime_inner(
         for x in 0..width as usize {
             let p = x * 4;
             rgb.extend_from_slice(&ldr_row[p..p + 3]);
-            if mask_row[p + 3] >= 128 {
+            let a = mask_row[p + 3];
+            mask_alpha.push(a);
+            if a >= 128 {
                 fg_count += 1;
             }
         }
     }
 
     let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-    Ok((rgb, fg_count, ms, ctx.adapter_name.clone()))
+    Ok((rgb, mask_alpha, fg_count, ms, ctx.adapter_name.clone()))
+}
+
+fn render_realtime_inner(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    width: u32,
+    height: u32,
+    opts_json: &str,
+) -> Result<(Vec<u8>, usize, f64, String), String> {
+    let (rgb, _, fg_count, ms, adapter) =
+        render_realtime_rgba_inner(parts, lookdev, width, height, opts_json)?;
+    Ok((rgb, fg_count, ms, adapter))
 }
 
 fn format_meta(
@@ -1642,6 +2338,31 @@ fn format_meta(
     .map_err(|e| e.to_string())
 }
 
+fn write_rgb8_png(path: &str, rgb: &[u8], width: u32, height: u32) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
+        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
+fn write_rgba8_png(path: &str, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
+fn write_l16_png(path: &str, vals: &[u16], width: u32, height: u32) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
+    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
+        .write_image(&bytes, width, height, ExtendedColorType::L16)
+        .map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
 pub fn render_realtime(
     parts: &[Part],
     lookdev: &Lookdev,
@@ -1650,12 +2371,18 @@ pub fn render_realtime(
     height: u32,
     opts_json: &str,
 ) -> Result<String, String> {
-    let (rgb, fg_count, ms, adapter) =
-        render_realtime_inner(parts, lookdev, width, height, opts_json)?;
-    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
-    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
-        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("cannot write '{path}': {e}"))?;
+    let (rgb, mask_a, fg_count, ms, adapter) =
+        render_realtime_rgba_inner(parts, lookdev, width, height, opts_json)?;
+    if lookdev.backdrop_mode == "transparent" {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for (px, &a) in rgb.as_chunks::<3>().0.iter().zip(mask_a.iter()) {
+            rgba.extend_from_slice(px);
+            rgba.push(a);
+        }
+        write_rgba8_png(path, &rgba, width, height)?;
+    } else {
+        write_rgb8_png(path, &rgb, width, height)?;
+    }
     format_meta(path, width, height, fg_count, ms, adapter)
 }
 
@@ -1672,11 +2399,81 @@ pub fn render_realtime_rgb24(
     Ok((rgb, meta))
 }
 
-fn write_rgb8_png(path: &str, rgb: &[u8], width: u32, height: u32) -> Result<(), String> {
-    let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
-    PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
-        .write_image(rgb, width, height, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("cannot write '{path}': {e}"))
+/// Transparent-background RGBA sticker PNG tightly cropped around foreground pixels + `padding_px`.
+pub fn render_alpha_sticker(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+    padding_px: u32,
+    autocrop: bool,
+) -> Result<String, String> {
+    let mut ld = lookdev.clone();
+    ld.backdrop_mode = "transparent".to_string();
+    let (rgb, mask_a, fg_count, ms, adapter) =
+        render_realtime_rgba_inner(parts, &ld, width, height, "{}")?;
+
+    let (x0, y0, x1, y1) = if autocrop && fg_count > 0 {
+        let mut min_x = width;
+        let mut min_y = height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for y in 0..height {
+            let row = (y * width) as usize;
+            for x in 0..width {
+                if mask_a[row + x as usize] > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (
+            min_x.saturating_sub(padding_px),
+            min_y.saturating_sub(padding_px),
+            (max_x + 1 + padding_px).min(width),
+            (max_y + 1 + padding_px).min(height),
+        )
+    } else {
+        (0, 0, width, height)
+    };
+
+    let out_w = (x1 - x0).max(1);
+    let out_h = (y1 - y0).max(1);
+    let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = (y * width + x) as usize;
+            let p = idx * 3;
+            rgba.push(rgb[p]);
+            rgba.push(rgb[p + 1]);
+            rgba.push(rgb[p + 2]);
+            rgba.push(mask_a[idx]);
+        }
+    }
+    write_rgba8_png(path, &rgba, out_w, out_h)?;
+
+    let total_px = (u64::from(out_w) * u64::from(out_h)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "alpha_sticker",
+        "path": path,
+        "width": out_w,
+        "height": out_h,
+        "orig_width": width,
+        "orig_height": height,
+        "crop_box": [x0, y0, x1, y1],
+        "padding_px": padding_px,
+        "autocrop": autocrop,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 fn hsv_to_rgb8(h: f64, s: f64, v: f64) -> [u8; 3] {
@@ -1741,6 +2538,7 @@ fn build_vision_vertices(
     parts: &[Part],
     include_fx: bool,
     id_colors: Option<&[[u8; 3]]>,
+    tangent_mode: bool,
 ) -> Vec<Vertex> {
     let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
     let mut verts = Vec::new();
@@ -1755,24 +2553,74 @@ fn build_vision_vertices(
             part.material.base_color
         };
         let normals = compute_split_normals(part, CREASE_ANGLE_DEG);
-        for (fi, f) in part.faces.iter().enumerate() {
+        let has_uv = part.mesh.uvs.len() == part.vert_count() && !part.mesh.uvs.is_empty();
+        for (fi, f) in part.mesh.faces.iter().enumerate() {
             let corners = part.corners(f);
             let nrms = normals[fi];
+            let face_n = (corners[1] - corners[0])
+                .cross(corners[2] - corners[0])
+                .normalize_or_zero();
+            // Compute geometric tangent from UV gradients if present, else deterministic ortho vector.
+            let tang = if tangent_mode {
+                let mut t = None;
+                if has_uv {
+                    let uv0 = part.mesh.uvs[f[0] as usize];
+                    let uv1 = part.mesh.uvs[f[1] as usize];
+                    let uv2 = part.mesh.uvs[f[2] as usize];
+                    let du1 = uv1[0] - uv0[0];
+                    let dv1 = uv1[1] - uv0[1];
+                    let du2 = uv2[0] - uv0[0];
+                    let dv2 = uv2[1] - uv0[1];
+                    let det = du1 * dv2 - du2 * dv1;
+                    if det.abs() > 1e-6 {
+                        let e1 = corners[1] - corners[0];
+                        let e2 = corners[2] - corners[0];
+                        let inv = 1.0 / f64::from(det);
+                        t = (e1 * f64::from(dv2) - e2 * f64::from(dv1))
+                            .mul_element_wise_or(inv)
+                            .try_normalize();
+                    }
+                }
+                t.unwrap_or_else(|| {
+                    let ref_up = if face_n.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
+                    ref_up.cross(face_n).normalize_or_zero()
+                })
+                .as_vec3()
+            } else {
+                Vec3::X
+            };
+            let fn_f = face_n.as_vec3();
+
             for k in 0..3 {
+                let (uv, ao_wear, vcolor) = if tangent_mode {
+                    // Pack geometric face normal into (uv.x, uv.y, ao_wear.x) and tangent into vcolor.
+                    ([fn_f.x, fn_f.y], [fn_f.z, 0.0], tang.to_array())
+                } else {
+                    ([0.0, 0.0], [1.0, 0.0], color)
+                };
                 verts.push(Vertex {
                     pos: corners[k].as_vec3().to_array(),
                     is_fg: 1.0,
                     normal: nrms[k].to_array(),
-                    roughness: 1.0,
-                    base_color: color,
-                    metallic: 0.0,
-                    emissive: [0.0; 3],
-                    opacity: 1.0,
+                    mat_idx: pi as u32,
+                    uv,
+                    ao_wear,
+                    vcolor,
+                    has_vcolor: 0.0,
                 });
             }
         }
     }
     verts
+}
+
+trait MulScalar {
+    fn mul_element_wise_or(self, s: f64) -> DVec3;
+}
+impl MulScalar for DVec3 {
+    fn mul_element_wise_or(self, s: f64) -> DVec3 {
+        self * s
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1814,10 +2662,7 @@ fn run_vision_pass(
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vision_bg"),
         layout: &ctx.vision_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: ubuf.as_entire_binding(),
-        }],
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }],
     });
     let color_tex = create_tex(
         device,
@@ -1928,9 +2773,13 @@ pub fn render_depth_map(
     near: Option<f64>,
     far: Option<f64>,
     invert: bool,
+    bit_depth: u8,
 ) -> Result<String, String> {
+    if bit_depth != 8 && bit_depth != 16 {
+        return Err(format!("depth bit_depth must be 8 or 16, got {bit_depth}"));
+    }
     let (view, view_proj, cam_near, cam_far) = compute_camera_matrices(parts, lookdev, width, height);
-    let verts = build_vision_vertices(parts, false, None);
+    let verts = build_vision_vertices(parts, false, None, false);
 
     let (mut min_d, mut max_d) = (f32::INFINITY, f32::NEG_INFINITY);
     for v in &verts {
@@ -1976,19 +2825,33 @@ pub fn render_depth_map(
 
     let clear = if invert {
         wgpu::Color::TRANSPARENT
+    } else if bit_depth == 16 {
+        wgpu::Color { r: 1.0, g: 1.0, b: 0.0, a: 0.0 }
     } else {
         wgpu::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }
     };
+    let mode_f = if bit_depth == 16 { 5.0 } else { 0.0 };
     let (rgb, fg_count, ms, adapter) = run_vision_pass(
         &verts,
         view,
         view_proj,
-        [near_d, far_d, if invert { 1.0 } else { 0.0 }, 0.0],
+        [near_d, far_d, if invert { 1.0 } else { 0.0 }, mode_f],
         clear,
         width,
         height,
     )?;
-    write_rgb8_png(path, &rgb, width, height)?;
+
+    if bit_depth == 16 {
+        let mut l16 = Vec::with_capacity((width * height) as usize);
+        for px in rgb.as_chunks::<3>().0 {
+            let hi = u16::from(px[0]);
+            let lo = u16::from(px[1]);
+            l16.push((hi << 8) | lo);
+        }
+        write_l16_png(path, &l16, width, height)?;
+    } else {
+        write_rgb8_png(path, &rgb, width, height)?;
+    }
 
     let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
     let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
@@ -1998,6 +2861,7 @@ pub fn render_depth_map(
         "path": path,
         "width": width,
         "height": height,
+        "bit_depth": bit_depth,
         "near": (near_d as f64 * 1e6).round() / 1e6,
         "far": (far_d as f64 * 1e6).round() / 1e6,
         "invert": invert,
@@ -2018,19 +2882,29 @@ pub fn render_normal_map(
     height: u32,
     space: &str,
 ) -> Result<String, String> {
-    let mode_f = match space {
-        "camera" => 1.0,
-        "world" => 2.0,
-        other => return Err(format!("normal map space must be 'camera' or 'world', got '{other}'")),
+    let (mode_f, tangent) = match space {
+        "camera" => (1.0, false),
+        "world" => (2.0, false),
+        "tangent" => (4.0, true),
+        other => {
+            return Err(format!(
+                "normal map space must be 'camera', 'world', or 'tangent', got '{other}'"
+            ))
+        }
     };
     let (view, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
-    let verts = build_vision_vertices(parts, false, None);
+    let verts = build_vision_vertices(parts, false, None, tangent);
+    let clear = if tangent {
+        wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 0.0 }
+    } else {
+        wgpu::Color::TRANSPARENT
+    };
     let (rgb, fg_count, ms, adapter) = run_vision_pass(
         &verts,
         view,
         view_proj,
         [0.0, 1.0, 0.0, mode_f],
-        wgpu::Color::TRANSPARENT,
+        clear,
         width,
         height,
     )?;
@@ -2050,6 +2924,178 @@ pub fn render_normal_map(
         "ms": ms,
         "backend": "wgpu",
         "adapter": adapter,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_wireframe_pass(
+    parts: &[Part],
+    lookdev: &Lookdev,
+    path: &str,
+    width: u32,
+    height: u32,
+    line_color: [f32; 3],
+    line_width: f32,
+    shaded: bool,
+) -> Result<String, String> {
+    if width < 16 || height < 16 || width > MAX_DIM || height > MAX_DIM {
+        return Err(format!(
+            "render dimensions must be between 16 and {MAX_DIM}, got {width}x{height}"
+        ));
+    }
+    if !(line_width.is_finite() && (0.2..=20.0).contains(&line_width)) {
+        return Err(format!("line_width must be in 0.2..=20.0, got {line_width:?}"));
+    }
+    let started = Instant::now();
+    let (_, view_proj, _, _) = compute_camera_matrices(parts, lookdev, width, height);
+    let verts = build_vision_vertices(parts, false, None, false);
+
+    let ctx = gpu()?.lock().map_err(|_| "wgpu context mutex poisoned".to_string())?;
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+
+    let vbuf = (!verts.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wire_vbuf"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    });
+    let bg_rgb = lookdev.background_color;
+    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("wire_ubuf"),
+        contents: bytemuck::bytes_of(&WireUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            line_color: [line_color[0], line_color[1], line_color[2], line_width],
+            params: [if shaded { 1.0 } else { 0.0 }, bg_rgb[0], bg_rgb[1], bg_rgb[2]],
+        }),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wire_bg"),
+        layout: &ctx.wire_bgl,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }],
+    });
+    let color_tex = create_tex(
+        device,
+        "wire_color",
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let depth_tex = create_tex(
+        device,
+        "wire_depth",
+        width,
+        height,
+        wgpu::TextureFormat::Depth32Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    let color_view = color_tex.create_view(&Default::default());
+    let depth_view = depth_tex.create_view(&Default::default());
+    let clear = wgpu::Color {
+        r: f64::from(bg_rgb[0]),
+        g: f64::from(bg_rgb[1]),
+        b: f64::from(bg_rgb[2]),
+        a: 0.0,
+    };
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("wire_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wire_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if let Some(ref vb) = vbuf {
+            pass.set_pipeline(&ctx.wire_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..verts.len() as u32, 0..1);
+        }
+    }
+
+    let padded_row = aligned_bytes_per_row(width, 4);
+    let read_size = u64::from(padded_row) * u64::from(height);
+    let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("wire_readback"),
+        size: read_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &color_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit(Some(encoder.finish()));
+    let raw = read_buffer(device, &read_buf)?;
+    let row_len = (width * 4) as usize;
+    let padded_usize = padded_row as usize;
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    let mut fg_count: usize = 0;
+    for y in 0..height as usize {
+        let base = y * padded_usize;
+        let row = &raw[base..base + row_len];
+        for x in 0..width as usize {
+            let p = x * 4;
+            rgb.extend_from_slice(&row[p..p + 3]);
+            if row[p + 3] >= 128 {
+                fg_count += 1;
+            }
+        }
+    }
+    write_rgb8_png(path, &rgb, width, height)?;
+
+    let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let total_px = (u64::from(width) * u64::from(height)).max(1) as f64;
+    let coverage = (100.0 * fg_count as f64 / total_px * 1000.0).round() / 1000.0;
+    serde_json::to_string(&serde_json::json!({
+        "type": "wireframe_pass",
+        "mode": "vision",
+        "path": path,
+        "width": width,
+        "height": height,
+        "line_color": line_color,
+        "line_width": line_width,
+        "shaded": shaded,
+        "is_blank": fg_count == 0,
+        "alpha_coverage_pct": coverage,
+        "ms": ms,
+        "backend": "wgpu",
+        "adapter": ctx.adapter_name,
     }))
     .map_err(|e| e.to_string())
 }
@@ -2087,7 +3133,7 @@ pub fn render_id_mask(
         }
     }
 
-    let verts = build_vision_vertices(parts, false, Some(&palette));
+    let verts = build_vision_vertices(parts, false, Some(&palette), false);
     let (rgb, fg_count, ms, adapter) = run_vision_pass(
         &verts,
         view,
@@ -2195,8 +3241,7 @@ pub fn render_contact_sheet(
 
     for k in 0..total_views {
         let az = std::f64::consts::TAU * k as f64 / total_views as f64;
-        let eye = target
-            + DVec3::new(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()) * dist;
+        let eye = target + DVec3::new(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()) * dist;
         let mut view_ld = lookdev.clone();
         view_ld.camera.position = Some(eye.to_array());
         view_ld.camera.target = Some(target.to_array());
@@ -2218,7 +3263,6 @@ pub fn render_contact_sheet(
         }
     }
 
-    // Crisp 1-pixel divider grid between tiles.
     let divider = [42u8, 46, 56];
     let sw = sheet_w as usize;
     for c in 1..cols {
@@ -2282,19 +3326,15 @@ mod tests {
         let b = cuboid("b".into(), 1.0, 1.0, 1.0);
         let bn = compute_split_normals(&b, CREASE_ANGLE_DEG);
         for tri in &bn {
-            // Every corner on a flat box face keeps the exact same axis-aligned normal.
             assert!(tri[0].dot(tri[1]) > 0.9999);
             assert!(tri[1].dot(tri[2]) > 0.9999);
             assert!(tri[0].x.abs() > 0.99 || tri[0].y.abs() > 0.99 || tri[0].z.abs() > 0.99);
         }
-
         let c = cylinder("c".into(), 1.0, 2.0, 32);
         let cn = compute_split_normals(&c, CREASE_ANGLE_DEG);
         let side_tri = cn[0];
-        // Adjacent ring vertices around a 32-segment cylinder smoothly diverge (~11.25 deg).
         assert!(side_tri[0].dot(side_tri[1]) < 0.999);
         assert!(side_tri[0].dot(side_tri[1]) > 0.95);
-        // Cap faces remain strictly vertical (+Z / -Z) split from side wall.
         assert!(cn[2][0].z.abs() > 0.999);
     }
 
@@ -2308,11 +3348,90 @@ mod tests {
             &crate::lookdev::Ground { enabled: true, ..Default::default() },
             &[solid.clone()],
         );
-        let (opaque, fx) = build_vertices(&[solid, glass], &ground, DVec3::ZERO, DVec3::new(0.0, -5.0, 2.0));
-        // 12 tris solid + 2 tris ground = 14 * 3 = 42 opaque verts; 12 tris glass = 36 fx verts.
+        let (opaque, fx) =
+            build_vertices(&[solid, glass], &ground, DVec3::ZERO, DVec3::new(0.0, -5.0, 2.0));
         assert_eq!(opaque.len(), 42);
         assert_eq!(fx.len(), 36);
         assert_eq!(opaque[0].is_fg, 1.0);
         assert_eq!(opaque[41].is_fg, 0.0);
+    }
+
+    #[test]
+    fn radiance_hdr_parser_flat_and_rle() {
+        // Minimal 2x1 flat HDR
+        let mut flat = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n".to_vec();
+        flat.extend_from_slice(&[128, 0, 0, 128, 0, 128, 0, 128]);
+        let (w, h, data) = parse_radiance_hdr(&flat).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(data.len(), 8);
+        assert!(data[0] > 0 && data[1] == 0 && data[5] > 0);
+
+        // Minimal 8x1 RLE HDR
+        let mut rle = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n".to_vec();
+        rle.extend_from_slice(&[2, 2, 0, 8]);
+        rle.extend_from_slice(&[136, 128, 136, 64, 136, 32, 136, 128]);
+        let (rw, rh, rdata) = parse_radiance_hdr(&rle).unwrap();
+        assert_eq!((rw, rh), (8, 1));
+        assert_eq!(rdata.len(), 32);
+        assert!(rdata[0] > rdata[1] && rdata[1] > rdata[2]);
+        assert!(parse_radiance_hdr(b"not an hdr").is_err());
+    }
+
+    #[test]
+    fn vertex_and_gpu_structs_are_aligned() {
+        assert_eq!(std::mem::size_of::<Vertex>(), 64);
+        assert_eq!(std::mem::size_of::<GpuMaterial>() % 16, 0);
+        assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
+        assert_eq!(std::mem::size_of::<ToneParams>() % 16, 0);
+    }
+
+    #[test]
+    fn vision_passes_depth16_tangent_normal_wireframe_and_alpha_sticker() {
+        let dir = std::env::temp_dir().join(format!("nullmesh_vis_p6_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let box_p = cuboid("hero".into(), 1.2, 1.0, 0.8);
+        let mut ld = Lookdev::default();
+        ld.apply_light_preset("dramatic_rim", None, None).unwrap();
+
+        let p_d16 = dir.join("d16.png");
+        let meta_d16: serde_json::Value = serde_json::from_str(
+            &render_depth_map(&[box_p.clone()], &ld, p_d16.to_str().unwrap(), 96, 64, None, None, true, 16)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_d16["bit_depth"], 16);
+        let img_d16 = image::ImageReader::open(&p_d16).unwrap().decode().unwrap();
+        assert!(matches!(img_d16, image::DynamicImage::ImageLuma16(_)));
+
+        let p_tan = dir.join("tan.png");
+        let meta_tan: serde_json::Value = serde_json::from_str(
+            &render_normal_map(&[box_p.clone()], &ld, p_tan.to_str().unwrap(), 96, 64, "tangent")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_tan["space"], "tangent");
+        assert_eq!(meta_tan["is_blank"], false);
+
+        let p_wf = dir.join("wf.png");
+        let meta_wf: serde_json::Value = serde_json::from_str(
+            &render_wireframe_pass(&[box_p.clone()], &ld, p_wf.to_str().unwrap(), 96, 64, [0.05, 0.95, 1.0], 1.5, true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_wf["type"], "wireframe_pass");
+        assert_eq!(meta_wf["is_blank"], false);
+
+        let p_stk = dir.join("sticker.png");
+        let meta_stk: serde_json::Value = serde_json::from_str(
+            &render_alpha_sticker(&[box_p], &ld, p_stk.to_str().unwrap(), 128, 96, 6, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_stk["type"], "alpha_sticker");
+        assert_eq!(meta_stk["is_blank"], false);
+        assert!(meta_stk["width"].as_u64().unwrap() < 128 || meta_stk["height"].as_u64().unwrap() < 96);
+        let img_stk = image::ImageReader::open(&p_stk).unwrap().decode().unwrap();
+        assert!(matches!(img_stk, image::DynamicImage::ImageRgba8(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

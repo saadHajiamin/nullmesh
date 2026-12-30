@@ -59,7 +59,7 @@ fn render_view(parts: &[Part], v: &View, center: DVec3, scale: f64, size: usize)
     let half = size as f64 * 0.5;
 
     for (pi, part) in parts.iter().enumerate() {
-        for face in &part.faces {
+        for face in &part.mesh.faces {
             let world = part.corners(face);
             let cross = (world[1] - world[0]).cross(world[2] - world[0]);
             let Some(mut nrm) = cross.try_normalize() else { continue };
@@ -196,13 +196,13 @@ fn draw_label(img: &mut [u8], width: usize, ox: usize, oy: usize, text: &str) {
 /// Writes the tiled PNG and returns the percentage of pixels covered by geometry.
 pub fn snapshot(parts: &[Part], size: usize, path: &str) -> Result<f64, String> {
     let views = views();
-    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.positions.iter().copied()));
+    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.world_positions()));
     let center = if parts.is_empty() { DVec3::ZERO } else { (lo + hi) * 0.5 };
 
     let mut extent = 1e-9f64;
     for v in &views {
-        for p in parts.iter().flat_map(|p| &p.positions) {
-            let q = *p - center;
+        for p in parts.iter().flat_map(|p| p.world_positions()) {
+            let q = p - center;
             extent = extent.max(q.dot(v.right).abs()).max(q.dot(v.up).abs());
         }
     }

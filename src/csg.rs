@@ -1,20 +1,56 @@
-//! Everything that goes through the Manifold kernel: solids, booleans and shells.
+//! Everything that goes through the Manifold kernel: solids, booleans, shells, modifiers, fracture and remesh.
 
-use crate::lookdev::Material;
-use crate::mesh::Part;
+use crate::analysis::PartBvh;
+use crate::mesh::{compute_vertex_normals, is_watertight, mass, part_topology_details, surface_area, Part};
 use glam::DVec3;
 use manifold3d::{CrossSection, Manifold};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Volumes below this fraction of a part count as nothing.
 const NEGLIGIBLE: f64 = 1e-9;
 
 pub fn to_manifold(part: &Part) -> Result<Manifold, String> {
-    let verts: Vec<f64> = part.positions.iter().flat_map(|p| p.to_array()).collect();
-    let tris: Vec<u64> = part.faces.iter().flatten().map(|&i| u64::from(i)).collect();
-    Manifold::from_mesh_f64(&verts, 3, &tris)
-        .map_err(|e| format!("part '{}' is not a valid solid: {e}", part.name))
+    let verts: Vec<f64> = part.world_positions().flat_map(|p| p.to_array()).collect();
+    let tris: Vec<u64> = part.mesh.faces.iter().flatten().map(|&i| u64::from(i)).collect();
+    match Manifold::from_mesh_f64(&verts, 3, &tris) {
+        Ok(m) => Ok(m),
+        Err(first_err) => {
+            // UV seam unwrapping splits vertex indices at identical 3D positions; weld before failing.
+            let (lo, hi) = part.bounds();
+            let scale = 1.0 / ((hi - lo).length().max(1e-6) * 1e-8);
+            let mut map: HashMap<[i64; 3], u64> = HashMap::with_capacity(part.vert_count());
+            let mut remap: Vec<u64> = Vec::with_capacity(part.vert_count());
+            let mut w_verts: Vec<f64> = Vec::new();
+            for p in part.world_positions() {
+                let key = [
+                    (p.x * scale).round() as i64,
+                    (p.y * scale).round() as i64,
+                    (p.z * scale).round() as i64,
+                ];
+                let id = *map.entry(key).or_insert_with(|| {
+                    let nid = (w_verts.len() / 3) as u64;
+                    w_verts.extend_from_slice(&p.to_array());
+                    nid
+                });
+                remap.push(id);
+            }
+            let mut w_tris: Vec<u64> = Vec::with_capacity(tris.len());
+            for &[a, b, c] in &part.mesh.faces {
+                let ra = remap[a as usize];
+                let rb = remap[b as usize];
+                let rc = remap[c as usize];
+                if ra != rb && rb != rc && rc != ra {
+                    w_tris.extend_from_slice(&[ra, rb, rc]);
+                }
+            }
+            if w_tris.is_empty() {
+                return Err(format!("part '{}' is not a valid solid: {first_err}", part.name));
+            }
+            Manifold::from_mesh_f64(&w_verts, 3, &w_tris)
+                .map_err(|e| format!("part '{}' is not a valid solid: {e}", part.name))
+        }
+    }
 }
 
 fn from_manifold(solid: &Manifold, name: String) -> Result<Part, String> {
@@ -29,7 +65,7 @@ fn from_manifold(solid: &Manifold, name: String) -> Result<Part, String> {
         .iter()
         .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
         .collect();
-    Ok(Part { name, positions, faces, material: Material::default() })
+    Ok(Part::new(name, positions, faces))
 }
 
 pub fn hull(name: String, points: &[DVec3]) -> Result<Part, String> {
@@ -65,11 +101,11 @@ pub fn cone(name: String, r: f64, h: f64, top: f64, segments: u32) -> Result<Par
 pub fn rounded_box(name: String, size: DVec3, r: f64, segments: u32) -> Result<Part, String> {
     let ball = sphere(name.clone(), r, segments)?;
     let inner = size * 0.5 - DVec3::splat(r);
-    let mut points = Vec::with_capacity(ball.positions.len() * 8);
+    let mut points = Vec::with_capacity(ball.vert_count() * 8);
     for i in 0..8u32 {
         let sign = |bit: u32| if i & bit != 0 { 1.0 } else { -1.0 };
         let corner = inner * DVec3::new(sign(1), sign(2), sign(4));
-        points.extend(ball.positions.iter().map(|&p| p + corner));
+        points.extend(ball.world_positions().map(|p| p + corner));
     }
     hull(name, &points)
 }
@@ -107,7 +143,7 @@ pub fn shared_volume(a: &Part, b: &Part) -> f64 {
 }
 
 fn describe(parts: &[&Part]) -> String {
-    let (lo, hi) = crate::mesh::bounds(parts.iter().flat_map(|p| p.positions.iter().copied()));
+    let (lo, hi) = crate::mesh::bounds(parts.iter().flat_map(|p| p.world_positions()));
     let fmt = |v: DVec3| v.to_array().map(|c| (c * 1e6).round() / 1e6 + 0.0);
     format!("{:?}..{:?}", fmt(lo), fmt(hi))
 }
@@ -131,8 +167,8 @@ pub fn boolean(
     if op == "union" {
         let mut all = solids;
         all.extend(tools);
-        let mut merged = from_manifold(&Manifold::batch_union(&all), name.to_string())?;
-        merged.material = parts[targets[0]].material.clone();
+        let merged = from_manifold(&Manifold::batch_union(&all), name.to_string())?
+            .with_meta_from(&parts[targets[0]]);
         let after = to_manifold(&merged)?.volume();
         for &i in targets.iter().rev() {
             parts.remove(i);
@@ -165,8 +201,7 @@ pub fn boolean(
         }
         after += v1;
         if op == "intersect" || v0 - v1 > v0 * NEGLIGIBLE {
-            let mut updated = from_manifold(&result, part.name.clone())?;
-            updated.material = part.material.clone();
+            let updated = from_manifold(&result, part.name.clone())?.with_meta_from(part);
             changed.push((i, updated));
         }
     }
@@ -188,7 +223,7 @@ pub fn boolean(
 fn planes(part: &Part) -> Vec<(DVec3, f64)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for face in &part.faces {
+    for face in &part.mesh.faces {
         let [a, b, c] = part.corners(face);
         let Some(n) = (b - a).cross(c - a).try_normalize() else { continue };
         let d = n.dot(a);
@@ -199,9 +234,7 @@ fn planes(part: &Part) -> Vec<(DVec3, f64)> {
     out
 }
 
-/// The convex solid bounded by n.x <= d, built in one pass from the dual hull: each
-/// face of the hull of n / (d - n.center) is one corner. `None` if `center` is not
-/// strictly inside.
+/// The convex solid bounded by n.x <= d, built in one pass from the dual hull.
 fn from_half_spaces(planes: &[(DVec3, f64)], center: DVec3) -> Option<Manifold> {
     let mut dual = Vec::with_capacity(planes.len());
     for &(n, d) in planes {
@@ -212,8 +245,8 @@ fn from_half_spaces(planes: &[(DVec3, f64)], center: DVec3) -> Option<Manifold> 
         dual.push(n / room);
     }
     let dual = hull(String::new(), &dual).ok()?;
-    let mut corners = Vec::with_capacity(dual.faces.len());
-    for face in &dual.faces {
+    let mut corners = Vec::with_capacity(dual.face_count());
+    for face in &dual.mesh.faces {
         let [a, b, c] = dual.corners(face);
         let Some(m) = (b - a).cross(c - a).try_normalize() else { continue };
         let e = m.dot(a);
@@ -226,9 +259,6 @@ fn from_half_spaces(planes: &[(DVec3, f64)], center: DVec3) -> Option<Manifold> 
 }
 
 /// Hollows a part to wall thickness `t`, leaving the faces in `open` open.
-///
-/// Convex parts are exact: each face plane moves inward by `t`. Other parts use a
-/// Minkowski erosion, which is slower and cannot have open faces.
 pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
     let name = &part.name;
     let solid = to_manifold(part)?;
@@ -242,9 +272,8 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
             return Err(format!("'{name}' has no flat face on that side to open"));
         }
         let inner: Vec<(DVec3, f64)> = planes.iter().map(|&(n, d)| (n, d - t)).collect();
-        let mut cavity = match from_half_spaces(&inner, crate::mesh::mass(part).1) {
+        let mut cavity = match from_half_spaces(&inner, mass(part).1) {
             Some(cavity) => cavity,
-            // Lopsided or too thick: trim plane by plane, which needs no interior point.
             None => {
                 let mut cavity = to_manifold(part)?;
                 for &(n, d) in &inner {
@@ -256,9 +285,10 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
         if cavity.is_empty() || cavity.volume() <= volume * NEGLIGIBLE {
             return Err(too_thick());
         }
-        // Push the cavity's face on each open side out through the wall.
         for &side in open {
-            let mut points = from_manifold(&cavity, name.clone())?.positions;
+            let mut points: Vec<DVec3> = from_manifold(&cavity, name.clone())?
+                .world_positions()
+                .collect();
             let reach = points.iter().map(|p| p.dot(side)).fold(f64::NEG_INFINITY, f64::max);
             let lifted: Vec<DVec3> = points
                 .iter()
@@ -282,7 +312,756 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
     if cavity.is_empty() || cavity.volume() <= volume * NEGLIGIBLE {
         return Err(too_thick());
     }
-    let mut out = from_manifold(&solid.difference(&cavity), name.clone())?;
-    out.material = part.material.clone();
+    Ok(from_manifold(&solid.difference(&cavity), name.clone())?.with_meta_from(part))
+}
+
+// --- Phase 6 modifiers, deformation, fracture, remesh, slicing & mass ---
+
+/// Real edge bevel / chamfer on sharp dihedral edges (`angle_deg` threshold).
+/// Convex solids use exact half-space trimming; non-convex solids subtract wedge cutters along sharp convex edges.
+pub fn bevel_edges(
+    part: &Part,
+    width: f64,
+    segments: u32,
+    angle_deg: f64,
+) -> Result<(Part, serde_json::Value), String> {
+    if !(width.is_finite() && width > 0.0) {
+        return Err(format!("bevel width must be positive and finite, got {width:?}"));
+    }
+    if !(1..=16).contains(&segments) {
+        return Err(format!("bevel segments must be 1..=16, got {segments}"));
+    }
+    if !(angle_deg.is_finite() && (1.0..=179.0).contains(&angle_deg)) {
+        return Err(format!("bevel angle_deg must be in 1..=179, got {angle_deg:?}"));
+    }
+
+    let solid = to_manifold(part)?;
+    let vol_before = solid.volume();
+    let convex = solid.hull().volume() - vol_before <= vol_before * 1e-6;
+    let cos_thresh = angle_deg.to_radians().cos();
+
+    struct EdgeInfo {
+        a: DVec3,
+        b: DVec3,
+        faces: Vec<(DVec3, DVec3)>, // (unit normal, face centroid)
+    }
+    let mut edge_map: HashMap<(u32, u32), EdgeInfo> = HashMap::new();
+    for f in &part.mesh.faces {
+        let [pa, pb, pc] = part.corners(f);
+        let Some(n) = (pb - pa).cross(pc - pa).try_normalize() else { continue };
+        let fc = (pa + pb + pc) / 3.0;
+        for (u, w, pu, pw) in [(f[0], f[1], pa, pb), (f[1], f[2], pb, pc), (f[2], f[0], pc, pa)] {
+            let (key, ea, eb) = if u <= w { ((u, w), pu, pw) } else { ((w, u), pw, pu) };
+            edge_map
+                .entry(key)
+                .or_insert_with(|| EdgeInfo { a: ea, b: eb, faces: Vec::new() })
+                .faces
+                .push((n, fc));
+        }
+    }
+
+    let mut beveled_count = 0usize;
+    let mut result_solid = solid;
+
+    if convex {
+        let mut cut_planes: Vec<(DVec3, f64)> = Vec::new();
+        let mut seen = HashSet::new();
+        for info in edge_map.values() {
+            if info.faces.len() < 2 {
+                continue;
+            }
+            let (n1, _) = info.faces[0];
+            let (n2, _) = info.faces[1];
+            let dot = n1.dot(n2).clamp(-1.0, 1.0);
+            if dot > cos_thresh {
+                continue;
+            }
+            beveled_count += 1;
+            let Some(m) = (n1 + n2).try_normalize() else { continue };
+            let cos_half = m.dot(n1).clamp(0.05, 0.9999);
+            let sin_half = (1.0 - cos_half * cos_half).max(0.0).sqrt().max(1e-4);
+            if segments == 1 {
+                let depth = (width * 0.5) * sin_half / cos_half;
+                let off = m.dot(info.a) - depth;
+                let key = [m.x, m.y, m.z, off].map(|v| (v * 1e5).round() as i64);
+                if seen.insert(key) {
+                    cut_planes.push((m, off));
+                }
+            } else {
+                // Multi-segment circular fillet tangent to both adjacent planes.
+                let radius = width / (2.0 * sin_half);
+                let center_dist = radius / cos_half;
+                for s in 0..segments {
+                    let t = (s as f64 + 0.5) / f64::from(segments);
+                    let dir = (n1 * (1.0 - t) + n2 * t).normalize();
+                    let off = dir.dot(info.a) - center_dist * m.dot(dir) + radius;
+                    let key = [dir.x, dir.y, dir.z, off].map(|v| (v * 1e5).round() as i64);
+                    if seen.insert(key) {
+                        cut_planes.push((dir, off));
+                    }
+                }
+            }
+        }
+        for (dir, off) in cut_planes {
+            result_solid = result_solid.trim_by_plane((-dir).to_array(), -off);
+        }
+    } else {
+        // Non-convex solid: build prism wedge cutters for sharp convex exterior edges.
+        let mut wedges: Vec<Manifold> = Vec::new();
+        for info in edge_map.values() {
+            if info.faces.len() < 2 {
+                continue;
+            }
+            let (n1, c1) = info.faces[0];
+            let (n2, c2) = info.faces[1];
+            let dot = n1.dot(n2).clamp(-1.0, 1.0);
+            if dot > cos_thresh {
+                continue;
+            }
+            let mid = (info.a + info.b) * 0.5;
+            // Only bevel convex exterior edges (other face centroid lies behind face 1's plane).
+            if (c2 - mid).dot(n1) >= -1e-9 && (c1 - mid).dot(n2) >= -1e-9 {
+                continue;
+            }
+            let Some(edge_dir) = (info.b - info.a).try_normalize() else { continue };
+            let Some(m) = (n1 + n2).try_normalize() else { continue };
+            let cos_half = m.dot(n1).clamp(0.05, 0.9999);
+            let sin_half = (1.0 - cos_half * cos_half).max(0.0).sqrt().max(1e-4);
+            let depth = (width * 0.5) * sin_half / cos_half;
+            let tang = m.cross(edge_dir).normalize_or_zero();
+            if tang.length_squared() < 1e-6 {
+                continue;
+            }
+            let half_w = width * 0.5 + width * 0.05;
+            let ext = edge_dir * (width * 0.25);
+            let pa = info.a - ext;
+            let pb = info.b + ext;
+            let pts: Vec<[f64; 3]> = [pa, pb]
+                .iter()
+                .flat_map(|&p| {
+                    [
+                        p + m * (width * 0.4),
+                        p - m * depth + tang * half_w,
+                        p - m * depth - tang * half_w,
+                    ]
+                })
+                .map(|v| v.to_array())
+                .collect();
+            let wedge = Manifold::hull_pts(&pts);
+            if !wedge.is_empty() {
+                wedges.push(wedge);
+                beveled_count += 1;
+            }
+            if wedges.len() >= 256 {
+                break;
+            }
+        }
+        if !wedges.is_empty() {
+            let cutter = Manifold::batch_union(&wedges);
+            result_solid = result_solid.difference(&cutter);
+        }
+    }
+
+    if result_solid.is_empty() || result_solid.volume() <= vol_before * NEGLIGIBLE {
+        return Err(format!("bevel width {width} is too large for '{}'", part.name));
+    }
+
+    let out = from_manifold(&result_solid, part.name.clone())?.with_meta_from(part);
+    let stats = serde_json::json!({
+        "part": out.name,
+        "beveled_edges": beveled_count,
+        "width": width,
+        "segments": segments,
+        "angle_deg": angle_deg,
+        "convex_mode": convex,
+        "volume_before": vol_before,
+        "volume_after": result_solid.volume(),
+        "vertices_before": part.vert_count(),
+        "vertices_after": out.vert_count(),
+        "faces_before": part.face_count(),
+        "faces_after": out.face_count(),
+        "watertight": is_watertight(&out),
+    });
+    Ok((out, stats))
+}
+
+/// Real polygon reduction via `Manifold::simplify` with adaptive tolerance search toward `ratio`.
+pub fn decimate_mesh(
+    part: &Part,
+    ratio: f64,
+    tolerance: Option<f64>,
+) -> Result<(Part, serde_json::Value), String> {
+    if !(ratio.is_finite() && ratio > 0.0 && ratio <= 1.0) {
+        return Err(format!("decimate ratio must be in (0, 1], got {ratio:?}"));
+    }
+    if let Some(t) = tolerance {
+        if !(t.is_finite() && t > 0.0) {
+            return Err(format!("decimate tolerance must be positive finite, got {t:?}"));
+        }
+    }
+    let solid = to_manifold(part)?;
+    let faces_before = part.face_count();
+    let verts_before = part.vert_count();
+    let (lo, hi) = part.bounds();
+    let diag = (hi - lo).length().max(1e-6);
+
+    let (chosen, used_tol) = if let Some(tol) = tolerance {
+        let s = solid.simplify(tol);
+        if s.is_empty() {
+            return Err(format!("simplify tolerance {tol} removed all geometry from '{}'", part.name));
+        }
+        (s, tol)
+    } else {
+        let target_faces = ((faces_before as f64) * ratio).round().max(4.0) as usize;
+        let mut lo_t = diag * 1e-6;
+        let mut hi_t = diag * 0.25;
+        let mut best = solid.simplify(lo_t);
+        let mut best_tol = lo_t;
+        for _ in 0..16 {
+            let mid = (lo_t * hi_t).sqrt();
+            let cand = solid.simplify(mid);
+            if cand.is_empty() || cand.num_tri() < 4 {
+                hi_t = mid;
+                continue;
+            }
+            let nf = cand.num_tri();
+            best = cand;
+            best_tol = mid;
+            if nf <= target_faces {
+                hi_t = mid;
+            } else {
+                lo_t = mid;
+            }
+            if nf.abs_diff(target_faces) <= (target_faces / 20).max(2) {
+                break;
+            }
+        }
+        (best, best_tol)
+    };
+
+    let out = from_manifold(&chosen, part.name.clone())?.with_meta_from(part);
+    let stats = serde_json::json!({
+        "part": out.name,
+        "ratio_requested": ratio,
+        "tolerance_used": used_tol,
+        "vertices_before": verts_before,
+        "vertices_after": out.vert_count(),
+        "faces_before": faces_before,
+        "faces_after": out.face_count(),
+        "actual_ratio": (out.face_count() as f64 / faces_before.max(1) as f64 * 10000.0).round() / 10000.0,
+        "watertight": is_watertight(&out),
+    });
+    Ok((out, stats))
+}
+
+fn hash3(ix: i32, iy: i32, iz: i32, seed: u64) -> f64 {
+    let mut h = (ix as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (iy as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (iz as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ seed.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h as f64 / u64::MAX as f64) * 2.0 - 1.0
+}
+
+fn value_noise3(p: DVec3, seed: u64) -> f64 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (DVec3::splat(3.0) - 2.0 * f);
+    let (ix, iy, iz) = (i.x as i32, i.y as i32, i.z as i32);
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let n000 = hash3(ix, iy, iz, seed);
+    let n100 = hash3(ix + 1, iy, iz, seed);
+    let n010 = hash3(ix, iy + 1, iz, seed);
+    let n110 = hash3(ix + 1, iy + 1, iz, seed);
+    let n001 = hash3(ix, iy, iz + 1, seed);
+    let n101 = hash3(ix + 1, iy, iz + 1, seed);
+    let n011 = hash3(ix, iy + 1, iz + 1, seed);
+    let n111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+    let nx00 = lerp(n000, n100, u.x);
+    let nx10 = lerp(n010, n110, u.x);
+    let nx01 = lerp(n001, n101, u.x);
+    let nx11 = lerp(n011, n111, u.x);
+    let nxy0 = lerp(nx00, nx10, u.y);
+    let nxy1 = lerp(nx01, nx11, u.y);
+    lerp(nxy0, nxy1, u.z)
+}
+
+fn fbm3(p: DVec3, octaves: u32, seed: u64) -> f64 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut norm = 0.0;
+    for o in 0..octaves {
+        sum += amp * value_noise3(p * freq, seed.wrapping_add(u64::from(o) * 1013));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.02;
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}
+
+fn parse_axis(s: &str) -> Result<usize, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "x" => Ok(0),
+        "y" => Ok(1),
+        "z" => Ok(2),
+        other => Err(format!("axis must be 'x', 'y', or 'z', got '{other}'")),
+    }
+}
+
+/// Refines coarse meshes via `refine_to_length` and warps vertices for `"bend"`, `"twist"`, `"taper"`, or `"displace_noise"`.
+pub fn deform_part(
+    part: &Part,
+    mode: &str,
+    params: &serde_json::Value,
+) -> Result<(Part, serde_json::Value), String> {
+    let obj = params.as_object().ok_or("params_json must be a JSON object")?;
+    let m_low = mode.to_ascii_lowercase();
+    let (lo, hi) = part.bounds();
+    let span = hi - lo;
+    let diag = span.length().max(1e-6);
+    let center = (lo + hi) * 0.5;
+
+    let mut solid = to_manifold(part)?;
+    let default_edge = (diag / 14.0).max(1e-4);
+    let refine_len = obj
+        .get("refine_length")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_edge)
+        .max(diag / 28.0);
+    if solid.num_tri() < 4000 {
+        let refined = solid.refine_to_length(refine_len);
+        if !refined.is_empty() && refined.num_tri() <= 120_000 {
+            solid = refined;
+        }
+    }
+
+    let axis = match obj.get("axis").and_then(|v| v.as_str()) {
+        Some(a) => parse_axis(a)?,
+        None => 2,
+    };
+    let (u_ax, v_ax) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let s_lo = lo[axis];
+    let s_span = span[axis].max(1e-6);
+    let s_mid = center[axis];
+
+    let deformed = match m_low.as_str() {
+        "bend" => {
+            let angle_deg = obj.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(45.0);
+            if !(angle_deg.is_finite() && angle_deg.abs() <= 360.0) {
+                return Err(format!("bend angle_deg must be in -360..=360, got {angle_deg:?}"));
+            }
+            if angle_deg.abs() < 1e-6 {
+                solid
+            } else {
+                let bend_dir = match obj.get("bend_axis").and_then(|v| v.as_str()) {
+                    Some(b) => parse_axis(b)?,
+                    None => u_ax,
+                };
+                if bend_dir == axis {
+                    return Err("bend_axis must differ from axis".to_string());
+                }
+                let angle_rad = angle_deg.to_radians();
+                let radius = s_span / angle_rad;
+                solid.warp(|x, y, z| {
+                    let mut p = [x, y, z];
+                    let rel = p[axis] - s_mid;
+                    let theta = rel / radius;
+                    let radial = p[bend_dir] - center[bend_dir];
+                    let r_eff = radius - radial;
+                    p[axis] = s_mid + r_eff * theta.sin();
+                    p[bend_dir] = center[bend_dir] + radius - r_eff * theta.cos();
+                    p
+                })
+            }
+        }
+        "twist" => {
+            let angle_deg = obj.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(90.0);
+            if !(angle_deg.is_finite() && angle_deg.abs() <= 1440.0) {
+                return Err(format!("twist angle_deg must be in -1440..=1440, got {angle_deg:?}"));
+            }
+            let angle_rad = angle_deg.to_radians();
+            solid.warp(|x, y, z| {
+                let mut p = [x, y, z];
+                let t = ((p[axis] - s_lo) / s_span).clamp(0.0, 1.0) - 0.5;
+                let theta = t * angle_rad;
+                let (sn, cs) = theta.sin_cos();
+                let du = p[u_ax] - center[u_ax];
+                let dv = p[v_ax] - center[v_ax];
+                p[u_ax] = center[u_ax] + du * cs - dv * sn;
+                p[v_ax] = center[v_ax] + du * sn + dv * cs;
+                p
+            })
+        }
+        "taper" => {
+            let factor = obj.get("factor").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            let start_scale = obj.get("start_scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let end_scale = obj.get("end_scale").and_then(|v| v.as_f64()).unwrap_or(factor);
+            if !(start_scale.is_finite() && start_scale > 0.0 && end_scale.is_finite() && end_scale > 0.0) {
+                return Err("taper scales must be positive finite numbers".to_string());
+            }
+            solid.warp(|x, y, z| {
+                let mut p = [x, y, z];
+                let t = ((p[axis] - s_lo) / s_span).clamp(0.0, 1.0);
+                let sc = start_scale + (end_scale - start_scale) * t;
+                p[u_ax] = center[u_ax] + (p[u_ax] - center[u_ax]) * sc;
+                p[v_ax] = center[v_ax] + (p[v_ax] - center[v_ax]) * sc;
+                p
+            })
+        }
+        "displace_noise" => {
+            let amplitude = obj
+                .get("amplitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(diag * 0.04);
+            let scale = obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(2.0);
+            let octaves = obj
+                .get("octaves")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3)
+                .clamp(1, 6) as u32;
+            let seed = obj.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+            if !(amplitude.is_finite() && scale.is_finite() && scale > 0.0) {
+                return Err("displace_noise amplitude must be finite and scale > 0".to_string());
+            }
+            let refined_part = from_manifold(&solid, part.name.clone())?;
+            let normals = compute_vertex_normals(&refined_part);
+            let mut m = refined_part;
+            let freq = scale / diag;
+            {
+                let data = m.mesh_mut();
+                for (p, n) in data.positions.iter_mut().zip(normals.iter()) {
+                    let nv = fbm3(*p * freq * 3.0, octaves, seed);
+                    *p += *n * (nv * amplitude);
+                }
+            }
+            let out = m.with_meta_from(part);
+            let stats = serde_json::json!({
+                "part": out.name,
+                "mode": m_low,
+                "amplitude": amplitude,
+                "scale": scale,
+                "octaves": octaves,
+                "seed": seed,
+                "vertices": out.vert_count(),
+                "faces": out.face_count(),
+                "watertight": is_watertight(&out),
+            });
+            return Ok((out, stats));
+        }
+        other => {
+            return Err(format!(
+                "unknown deform mode '{other}'; available: bend, twist, taper, displace_noise"
+            ));
+        }
+    };
+
+    let out = from_manifold(&deformed, part.name.clone())?.with_meta_from(part);
+    let stats = serde_json::json!({
+        "part": out.name,
+        "mode": m_low,
+        "vertices": out.vert_count(),
+        "faces": out.face_count(),
+        "watertight": is_watertight(&out),
+    });
+    Ok((out, stats))
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Real 3D Voronoi cell fracture via `Manifold::trim_by_plane` across bisector planes.
+pub fn fracture_voronoi(
+    part: &Part,
+    chunks: usize,
+    seed: u64,
+    gap: f64,
+) -> Result<Vec<Part>, String> {
+    if !(2..=128).contains(&chunks) {
+        return Err(format!("fracture chunks must be 2..=128, got {chunks}"));
+    }
+    if !(gap.is_finite() && gap >= 0.0) {
+        return Err(format!("fracture gap must be finite and >= 0, got {gap:?}"));
+    }
+    let solid = to_manifold(part)?;
+    let total_vol = solid.volume();
+    let (lo, hi) = part.bounds();
+    let span = hi - lo;
+    let mut rng = SplitMix64(seed);
+
+    let mut sites = Vec::with_capacity(chunks);
+    let mut attempts = 0usize;
+    while sites.len() < chunks && attempts < chunks * 40 {
+        attempts += 1;
+        let cand = DVec3::new(
+            lo.x + span.x * rng.next_f64(),
+            lo.y + span.y * rng.next_f64(),
+            lo.z + span.z * rng.next_f64(),
+        );
+        if attempts < chunks * 25 && solid.winding_number(cand.to_array()) == 0 {
+            continue;
+        }
+        sites.push(cand);
+    }
+    while sites.len() < chunks {
+        sites.push(DVec3::new(
+            lo.x + span.x * rng.next_f64(),
+            lo.y + span.y * rng.next_f64(),
+            lo.z + span.z * rng.next_f64(),
+        ));
+    }
+
+    let mut out = Vec::new();
+    for (i, &si) in sites.iter().enumerate() {
+        let mut cell = solid.clone();
+        for (j, &sj) in sites.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let delta = sj - si;
+            let len = delta.length();
+            if len <= 1e-12 {
+                continue;
+            }
+            // Keep half-space closer to si: (-n) · x >= -n · mid + gap/2.
+            let n = delta / len;
+            let mid = (si + sj) * 0.5;
+            let d = n.dot(mid) - gap * 0.5;
+            cell = cell.trim_by_plane((-n).to_array(), -d);
+            if cell.is_empty() {
+                break;
+            }
+        }
+        if cell.is_empty() || cell.volume() <= total_vol * 1e-6 {
+            continue;
+        }
+        let chunk_name = format!("{}_chunk_{}", part.name, out.len());
+        let mut p = from_manifold(&cell, chunk_name)?.with_meta_from(part);
+        if !p.tags.iter().any(|t| t == "fracture_chunk") {
+            p.tags.push("fracture_chunk".to_string());
+        }
+        out.push(p);
+    }
+
+    if out.is_empty() {
+        return Err(format!("fracture_voronoi produced no non-empty chunks for '{}'", part.name));
+    }
     Ok(out)
+}
+
+/// Real SDF voxel-grid watertight remesh via `Manifold::from_sdf_seq` using `PartBvh` + `winding_number`.
+pub fn remesh_voxel(
+    part: &Part,
+    voxel_size: Option<f64>,
+    resolution: u32,
+) -> Result<(Part, serde_json::Value), String> {
+    if !(6..=96).contains(&resolution) {
+        return Err(format!("remesh resolution must be 6..=96, got {resolution}"));
+    }
+    let (lo, hi) = part.bounds();
+    let span = hi - lo;
+    let max_dim = span.max_element().max(1e-6);
+    let edge_len = match voxel_size {
+        Some(v) => {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(format!("voxel_size must be positive finite, got {v:?}"));
+            }
+            v.max(max_dim / 96.0)
+        }
+        None => max_dim / f64::from(resolution),
+    };
+    let bvh = PartBvh::build(part)
+        .ok_or_else(|| format!("part '{}' has no valid triangles to remesh", part.name))?;
+    let maybe_solid = to_manifold(part).ok();
+    let pad = edge_len * 2.0;
+    let bounds = ((lo - DVec3::splat(pad)).to_array(), (hi + DVec3::splat(pad)).to_array());
+    let vol_before = mass(part).0;
+
+    // `manifold3d::Manifold::from_sdf*` expects negative inside, positive outside.
+    let sdf_solid = Manifold::from_sdf_seq(
+        |x, y, z| {
+            let p = DVec3::new(x, y, z);
+            let (d2, _cp, _n) = bvh.closest_point(p);
+            let d = d2.sqrt();
+            let inside = if let Some(ref s) = maybe_solid {
+                s.winding_number([x, y, z]) != 0
+            } else {
+                bvh.is_inside_ray_parity(p)
+            };
+            if inside { -d } else { d }
+        },
+        bounds,
+        edge_len,
+        0.0,
+        edge_len * 0.1,
+    );
+
+    let out = from_manifold(&sdf_solid, part.name.clone())?.with_meta_from(part);
+    let stats = serde_json::json!({
+        "part": out.name,
+        "voxel_size": edge_len,
+        "resolution": resolution,
+        "volume_before": vol_before,
+        "volume_after": sdf_solid.volume(),
+        "vertices_before": part.vert_count(),
+        "vertices_after": out.vert_count(),
+        "faces_before": part.face_count(),
+        "faces_after": out.face_count(),
+        "watertight": is_watertight(&out),
+    });
+    Ok((out, stats))
+}
+
+/// Real plane split via `Manifold::split_by_plane`.
+pub fn slice_part_plane(
+    part: &Part,
+    normal: DVec3,
+    offset: f64,
+    name_pos: String,
+    name_neg: String,
+) -> Result<Vec<Part>, String> {
+    let Some(n) = normal.try_normalize() else {
+        return Err("slice normal cannot be zero".to_string());
+    };
+    if !offset.is_finite() {
+        return Err(format!("slice offset must be finite, got {offset:?}"));
+    }
+    let solid = to_manifold(part)?;
+    let (pos, neg) = solid.split_by_plane(n.to_array(), offset);
+    let mut out = Vec::new();
+    if !pos.is_empty() && pos.volume() > solid.volume() * NEGLIGIBLE {
+        out.push(from_manifold(&pos, name_pos)?.with_meta_from(part));
+    }
+    if !neg.is_empty() && neg.volume() > solid.volume() * NEGLIGIBLE {
+        out.push(from_manifold(&neg, name_neg)?.with_meta_from(part));
+    }
+    if out.is_empty() {
+        return Err(format!("slice_part_plane produced no non-empty geometry for '{}'", part.name));
+    }
+    Ok(out)
+}
+
+/// Rich mass/topology report for a single part.
+pub fn part_mass_info(part: &Part) -> serde_json::Value {
+    let (vol, centroid) = mass(part);
+    let area = surface_area(part);
+    let (open_edges, bodies, cavities, genus) = part_topology_details(part);
+    let (lo, hi) = part.bounds();
+    serde_json::json!({
+        "name": part.name,
+        "volume": vol,
+        "surface_area": area,
+        "centroid": centroid.to_array(),
+        "genus": genus,
+        "shells": bodies,
+        "cavities": cavities,
+        "open_edges": open_edges,
+        "watertight": is_watertight(part),
+        "vertex_count": part.vert_count(),
+        "face_count": part.face_count(),
+        "bounds": {
+            "min": lo.to_array(),
+            "max": hi.to_array(),
+            "size": (hi - lo).to_array(),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::cuboid;
+
+    #[test]
+    fn bevel_edges_convex_and_multisegment_reduces_volume_and_is_watertight() {
+        let b = cuboid("b".into(), 2.0, 2.0, 2.0);
+        let (bev, stats) = bevel_edges(&b, 0.2, 1, 30.0).unwrap();
+        assert!(is_watertight(&bev));
+        assert!(stats["beveled_edges"].as_u64().unwrap() == 12);
+        assert!(mass(&bev).0 < mass(&b).0);
+        let (bev2, _) = bevel_edges(&b, 0.2, 3, 30.0).unwrap();
+        assert!(is_watertight(&bev2));
+        assert!(bev2.face_count() > bev.face_count());
+    }
+
+    #[test]
+    fn decimate_mesh_simplifies_sphere() {
+        let s = sphere("sp".into(), 1.0, 32).unwrap();
+        let (dec, stats) = decimate_mesh(&s, 0.35, None).unwrap();
+        assert!(is_watertight(&dec));
+        assert!(dec.face_count() < s.face_count());
+        assert!(stats["actual_ratio"].as_f64().unwrap() < 0.8);
+    }
+
+    #[test]
+    fn deform_part_all_four_modes_modify_geometry() {
+        let b = cuboid("col".into(), 0.5, 0.5, 2.0);
+        let orig_bounds = b.bounds();
+
+        let (bent, _) = deform_part(&b, "bend", &serde_json::json!({"angle_deg": 60.0, "axis": "z"})).unwrap();
+        assert!(bent.bounds().1.x > orig_bounds.1.x + 0.05 || bent.bounds().0.x < orig_bounds.0.x - 0.05);
+
+        let (tw, _) = deform_part(&b, "twist", &serde_json::json!({"angle_deg": 90.0, "axis": "z"})).unwrap();
+        assert!(tw.face_count() > b.face_count());
+
+        let (tap, _) = deform_part(&b, "taper", &serde_json::json!({"factor": 0.4, "axis": "z"})).unwrap();
+        assert!(is_watertight(&tap));
+        assert!(mass(&tap).0 < mass(&b).0);
+
+        let (noisy, _) = deform_part(&b, "displace_noise", &serde_json::json!({"amplitude": 0.05, "scale": 2.0, "seed": 7})).unwrap();
+        assert_ne!(noisy.bounds().0, orig_bounds.0);
+    }
+
+    #[test]
+    fn fracture_voronoi_splits_into_watertight_chunks() {
+        let b = cuboid("wall".into(), 2.0, 2.0, 2.0);
+        let chunks = fracture_voronoi(&b, 6, 42, 0.0).unwrap();
+        assert!(chunks.len() >= 3);
+        let total: f64 = chunks.iter().map(|c| mass(c).0).sum();
+        assert!((total - 8.0).abs() < 0.05, "sum={total}");
+        assert!(chunks.iter().all(is_watertight));
+    }
+
+    #[test]
+    fn remesh_voxel_and_slice_plane_produce_watertight_solids() {
+        let b = cuboid("blk".into(), 2.0, 2.0, 2.0);
+        let (rem, _) = remesh_voxel(&b, None, 16).unwrap();
+        assert!(is_watertight(&rem));
+        let v = mass(&rem).0;
+        assert!(v > 5.0 && v < 10.0, "remesh volume={v}");
+
+        let halves = slice_part_plane(&b, DVec3::Z, 0.25, "top".into(), "bot".into()).unwrap();
+        assert_eq!(halves.len(), 2);
+        let sum: f64 = halves.iter().map(|h| mass(h).0).sum();
+        assert!((sum - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn to_manifold_welds_uv_split_box() {
+        let mut b = cuboid("uvbox".into(), 2.0, 2.0, 2.0);
+        crate::mesh::auto_uv_unwrap(&mut b, "box", 1.0).unwrap();
+        assert_eq!(b.vert_count(), 36);
+        assert!(is_watertight(&b));
+        let (dec, _) = decimate_mesh(&b, 0.8, None).unwrap();
+        assert!(is_watertight(&dec));
+        assert!((mass(&dec).0 - 8.0).abs() < 1e-3);
+    }
 }

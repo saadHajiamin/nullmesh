@@ -13,8 +13,9 @@ use lookdev::{
 use mesh::{Part, Transform};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Largest accepted size or offset; keeps the math finite.
 const LIMIT: f64 = 1e6;
@@ -66,10 +67,34 @@ fn legal_name(n: &str) -> PyResult<()> {
     Ok(())
 }
 
+fn resolve_wh(res: u32, width: Option<u32>, height: Option<u32>) -> PyResult<(u32, u32)> {
+    let h = height.unwrap_or(res);
+    let w = width.unwrap_or_else(|| ((f64::from(res) * 16.0 / 9.0).round() as u32).max(16));
+    if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) {
+        return Err(err(format!("render dimensions must be 16..=4096, got {w}x{h}")));
+    }
+    Ok((w, h))
+}
+
+fn part_meta_dict(py: Python<'_>, part: &Part) -> PyResult<Py<PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &part.name)?;
+    d.set_item("pivot", part.pivot)?;
+    d.set_item("parent", &part.parent)?;
+    d.set_item("tags", &part.tags)?;
+    d.set_item("instance_of", &part.instance_of)?;
+    d.set_item("instance_offset", part.instance_offset)?;
+    d.set_item("vertex_count", part.vert_count())?;
+    d.set_item("face_count", part.face_count())?;
+    d.set_item("shared_refs", Arc::strong_count(&part.mesh))?;
+    Ok(d.unbind())
+}
+
 #[pyclass]
 struct Scene {
     parts: Vec<Part>,
     lookdev: Lookdev,
+    extra_json: String,
 }
 
 impl Scene {
@@ -93,6 +118,16 @@ impl Scene {
             return Err(err("nothing to export: the scene is empty"));
         }
         Ok(())
+    }
+
+    fn find_exact(&self, name: &str) -> PyResult<usize> {
+        self.parts
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| {
+                let names: Vec<&str> = self.parts.iter().map(|p| p.name.as_str()).collect();
+                err(format!("no part named '{name}'; available: {}", names.join(", ")))
+            })
     }
 
     /// Indices of the parts `target` refers to; never empty.
@@ -123,8 +158,6 @@ impl Scene {
         Ok(())
     }
 
-    /// Replaces the targets with one copy per (scale, offset). Members are numbered
-    /// under the target's name, or under each part's own name for "all".
     fn replicate(&mut self, target: &str, maps: &[(DVec3, DVec3)]) -> PyResult<()> {
         let targets = self.targets(target)?;
         if targets.len().saturating_mul(maps.len()) > MAX_COPIES {
@@ -143,11 +176,16 @@ impl Scene {
                 *n += 1;
                 let mut copy = part.clone();
                 copy.name = format!("{prefix}.{n}");
-                for p in &mut copy.positions {
-                    *p = *p * scale + offset;
-                }
-                if scale.element_product() < 0.0 {
-                    copy.faces.iter_mut().for_each(|f| f.swap(1, 2));
+                if scale == DVec3::ONE {
+                    copy.translate_by(offset);
+                } else {
+                    let m = copy.mesh_mut();
+                    for p in &mut m.positions {
+                        *p = *p * scale + offset;
+                    }
+                    if scale.element_product() < 0.0 {
+                        m.faces.iter_mut().for_each(|f| f.swap(1, 2));
+                    }
                 }
                 made.push(copy);
             }
@@ -170,6 +208,7 @@ impl Scene {
         Scene {
             parts: Vec::new(),
             lookdev: Lookdev::default(),
+            extra_json: "{}".to_string(),
         }
     }
 
@@ -177,6 +216,7 @@ impl Scene {
         Scene {
             parts: self.parts.clone(),
             lookdev: self.lookdev.clone(),
+            extra_json: self.extra_json.clone(),
         }
     }
 
@@ -191,12 +231,11 @@ impl Scene {
     fn bounds(&self, target: &str) -> PyResult<([f64; 3], [f64; 3])> {
         let targets = self.targets(target)?;
         let (lo, hi) = mesh::bounds(
-            targets.iter().flat_map(|&i| self.parts[i].positions.iter().copied()),
+            targets.iter().flat_map(|&i| self.parts[i].world_positions()),
         );
         Ok((lo.to_array(), hi.to_array()))
     }
 
-    /// Removes the named parts and returns them as their own scene.
     fn take(&mut self, target: &str) -> PyResult<Scene> {
         let targets = self.targets(target)?;
         let mut taken: Vec<Part> = targets.iter().rev().map(|&i| self.parts.remove(i)).collect();
@@ -204,15 +243,14 @@ impl Scene {
         Ok(Scene {
             parts: taken,
             lookdev: Lookdev::default(),
+            extra_json: "{}".to_string(),
         })
     }
 
-    /// Adds another scene's parts as they are (used to collect boolean tools).
     fn absorb(&mut self, other: PyRef<'_, Scene>) {
         self.parts.extend(other.parts.iter().cloned());
     }
 
-    /// Adds a one-part shape under a name of its own.
     #[pyo3(signature = (shape, name=None, kind="part"))]
     fn add_part(&mut self, shape: PyRef<'_, Scene>, name: Option<String>, kind: &str) -> PyResult<()> {
         let [part] = shape.parts.as_slice() else {
@@ -224,8 +262,6 @@ impl Scene {
         Ok(())
     }
 
-    /// Adds several shapes as one named group; members are `name.1`, `name.2`...
-    /// or `name.<label>`.
     #[pyo3(signature = (shapes, name=None, labels=None, kind="group"))]
     fn add_group(
         &mut self,
@@ -250,6 +286,209 @@ impl Scene {
         }
         Ok(())
     }
+
+    // --- Phase 6 Raw Mesh, Metadata, Instancing & Scene JSON ---
+
+    fn get_mesh(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyDict>> {
+        let idx = self.find_exact(name)?;
+        let p = &self.parts[idx];
+        let d = PyDict::new(py);
+        let pos: Vec<[f64; 3]> = p.world_positions().map(|v| v.to_array()).collect();
+        d.set_item("name", &p.name)?;
+        d.set_item("positions", pos)?;
+        d.set_item("faces", &p.mesh.faces)?;
+        d.set_item("uvs", &p.mesh.uvs)?;
+        d.set_item("vertex_colors", &p.mesh.vertex_colors)?;
+        d.set_item("vertex_ao", &p.mesh.vertex_ao)?;
+        d.set_item("edge_wear", &p.mesh.edge_wear)?;
+        d.set_item("pivot", p.pivot)?;
+        d.set_item("parent", &p.parent)?;
+        d.set_item("tags", &p.tags)?;
+        d.set_item("instance_of", &p.instance_of)?;
+        d.set_item("instance_offset", p.instance_offset)?;
+        let mat_json = serde_json::to_string(&p.material).map_err(|e| err(e.to_string()))?;
+        let json_mod = py.import("json")?;
+        let mat_obj = json_mod.call_method1("loads", (mat_json,))?;
+        d.set_item("material", mat_obj)?;
+        Ok(d.unbind())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None, pivot=None, parent=None, tags=None, material=None))]
+    fn add_mesh(
+        &mut self,
+        name: &str,
+        positions: Vec<[f64; 3]>,
+        faces: Vec<[u32; 3]>,
+        uvs: Option<Vec<[f32; 2]>>,
+        vertex_colors: Option<Vec<[f32; 3]>>,
+        vertex_ao: Option<Vec<f32>>,
+        edge_wear: Option<Vec<f32>>,
+        pivot: Option<[f64; 3]>,
+        parent: Option<String>,
+        tags: Option<Vec<String>>,
+        material: Option<&str>,
+    ) -> PyResult<()> {
+        let final_name = self.new_name(Some(name.to_string()), "mesh")?;
+        let data = mesh::validate_raw_mesh(positions, faces, uvs, vertex_colors, vertex_ao, edge_wear)
+            .map_err(err)?;
+        let mut mat = Material::default();
+        if let Some(ms) = material {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(ms) {
+                let obj = val.as_object().ok_or_else(|| err("material JSON must be an object"))?;
+                mat.apply_ext_json(obj).map_err(err)?;
+            } else {
+                mat = Material::from_preset(ms).map_err(err)?;
+            }
+        }
+        if let Some(piv) = pivot {
+            finite(DVec3::from_array(piv))?;
+        }
+        let mut part = Part::from_mesh_data(final_name, data, mat);
+        part.pivot = pivot;
+        part.parent = parent;
+        part.tags = tags.unwrap_or_default();
+        self.parts.push(part);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, positions, faces, uvs=None, vertex_colors=None, vertex_ao=None, edge_wear=None))]
+    fn set_mesh(
+        &mut self,
+        name: &str,
+        positions: Vec<[f64; 3]>,
+        faces: Vec<[u32; 3]>,
+        uvs: Option<Vec<[f32; 2]>>,
+        vertex_colors: Option<Vec<[f32; 3]>>,
+        vertex_ao: Option<Vec<f32>>,
+        edge_wear: Option<Vec<f32>>,
+    ) -> PyResult<()> {
+        let idx = self.find_exact(name)?;
+        let data = mesh::validate_raw_mesh(positions, faces, uvs, vertex_colors, vertex_ao, edge_wear)
+            .map_err(err)?;
+        let p = &mut self.parts[idx];
+        p.mesh = Arc::new(data);
+        p.instance_of = None;
+        p.instance_offset = [0.0; 3];
+        Ok(())
+    }
+
+    fn remove_part(&mut self, name: &str) -> PyResult<()> {
+        let idx = self.find_exact(name)?;
+        self.parts.remove(idx);
+        Ok(())
+    }
+
+    fn rename_part(&mut self, old_name: &str, new_name: &str) -> PyResult<()> {
+        let idx = self.find_exact(old_name)?;
+        if old_name == new_name {
+            return Ok(());
+        }
+        legal_name(new_name)?;
+        if self.parts.iter().any(|p| p.name == new_name) {
+            return Err(err(format!("name '{new_name}' is already used")));
+        }
+        self.parts[idx].name = new_name.to_string();
+        for p in &mut self.parts {
+            if p.parent.as_deref() == Some(old_name) {
+                p.parent = Some(new_name.to_string());
+            }
+            if p.instance_of.as_deref() == Some(old_name) {
+                p.instance_of = Some(new_name.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, pivot=None, parent=None, tags=None, clear_pivot=false, clear_parent=false))]
+    fn set_part_meta(
+        &mut self,
+        name: &str,
+        pivot: Option<[f64; 3]>,
+        parent: Option<String>,
+        tags: Option<Vec<String>>,
+        clear_pivot: bool,
+        clear_parent: bool,
+    ) -> PyResult<()> {
+        let idx = self.find_exact(name)?;
+        if let Some(piv) = pivot {
+            finite(DVec3::from_array(piv))?;
+            self.parts[idx].pivot = Some(piv);
+        } else if clear_pivot {
+            self.parts[idx].pivot = None;
+        }
+        if let Some(par) = parent {
+            self.parts[idx].parent = Some(par);
+        } else if clear_parent {
+            self.parts[idx].parent = None;
+        }
+        if let Some(t) = tags {
+            self.parts[idx].tags = t;
+        }
+        Ok(())
+    }
+
+    fn get_part_meta(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyDict>> {
+        let idx = self.find_exact(name)?;
+        part_meta_dict(py, &self.parts[idx])
+    }
+
+    #[pyo3(signature = (source, new_name, offset=None))]
+    fn instance_clone(
+        &mut self,
+        py: Python<'_>,
+        source: &str,
+        new_name: &str,
+        offset: Option<[f64; 3]>,
+    ) -> PyResult<Py<PyDict>> {
+        let src_idx = self.find_exact(source)?;
+        let final_name = self.new_name(Some(new_name.to_string()), "inst")?;
+        let mut copy = self.parts[src_idx].clone();
+        copy.name = final_name;
+        copy.instance_of = Some(self.parts[src_idx].name.clone());
+        if let Some(off) = offset {
+            let v = DVec3::from_array(off);
+            finite(v)?;
+            copy.instance_offset[0] += v.x;
+            copy.instance_offset[1] += v.y;
+            copy.instance_offset[2] += v.z;
+        }
+        let meta = part_meta_dict(py, &copy)?;
+        self.parts.push(copy);
+        Ok(meta)
+    }
+
+    fn get_extra_json(&self) -> String {
+        self.extra_json.clone()
+    }
+
+    fn set_extra_json(&mut self, json_str: &str) -> PyResult<()> {
+        let val: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|e| err(format!("invalid extra_json: {e}")))?;
+        if !val.is_object() {
+            return Err(err("extra_json must be a JSON object"));
+        }
+        self.extra_json = json_str.to_string();
+        Ok(())
+    }
+
+    fn get_lookdev_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.lookdev).map_err(|e| err(e.to_string()))
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        mesh::scene_to_json(&self.parts, &self.lookdev, &self.extra_json).map_err(err)
+    }
+
+    #[staticmethod]
+    fn from_json(json_str: &str) -> PyResult<Scene> {
+        let (parts, lookdev, extra_json) = mesh::scene_from_json(json_str).map_err(err)?;
+        Ok(Scene { parts, lookdev, extra_json })
+    }
+
+    // --- Existing Primitives ---
 
     #[pyo3(signature = (w, d, h, name=None))]
     fn add_box(&mut self, w: f64, d: f64, h: f64, name: Option<String>) -> PyResult<()> {
@@ -343,6 +582,8 @@ impl Scene {
         self.push(csg::prism(name, &outlines, height))
     }
 
+    // --- Transforms & CSG ---
+
     fn translate(&mut self, x: f64, y: f64, z: f64, target: &str) -> PyResult<()> {
         self.apply(target, Transform::Translate(DVec3::new(x, y, z)))
     }
@@ -352,7 +593,7 @@ impl Scene {
     }
 
     fn scale(&mut self, x: f64, y: f64, z: f64, target: &str) -> PyResult<()> {
-        positive(&[("x", x), ("y", y), ("z", z)])?; // negative scale would flip winding
+        positive(&[("x", x), ("y", y), ("z", z)])?;
         self.apply(target, Transform::Scale(DVec3::new(x, y, z)))
     }
 
@@ -394,14 +635,13 @@ impl Scene {
             return self.replicate(target, &[(DVec3::ONE, DVec3::ZERO), (scale, offset)]);
         }
         for i in self.targets(target)? {
-            let part = &mut self.parts[i];
-            part.positions.iter_mut().for_each(|p| *p = *p * scale + offset);
-            part.faces.iter_mut().for_each(|f| f.swap(1, 2));
+            let m = self.parts[i].mesh_mut();
+            m.positions.iter_mut().for_each(|p| *p = *p * scale + offset);
+            m.faces.iter_mut().for_each(|f| f.swap(1, 2));
         }
         Ok(())
     }
 
-    /// Returns (volume before, volume after) of the target parts.
     fn boolean(
         &mut self,
         py: Python<'_>,
@@ -428,6 +668,357 @@ impl Scene {
         Ok(())
     }
 
+    // --- Phase 6 Geometry, Deform, Fracture, Remesh & Analysis ---
+
+    #[pyo3(signature = (target, width=0.01, segments=1, angle_deg=30.0))]
+    fn bevel_edges(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        width: f64,
+        segments: u32,
+        angle_deg: f64,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let part = &self.parts[i];
+            let (updated, stats) = py
+                .detach(|| csg::bevel_edges(part, width, segments, angle_deg))
+                .map_err(err)?;
+            self.parts[i] = updated;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap()
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target, levels=1))]
+    fn subdivide_smooth(&mut self, py: Python<'_>, target: &str, levels: u32) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let part = &self.parts[i];
+            let (updated, stats) =
+                py.detach(|| mesh::subdivide_smooth(part, levels)).map_err(err)?;
+            self.parts[i] = updated;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap()
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target, ratio=0.5, tolerance=None))]
+    fn decimate_mesh(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        ratio: f64,
+        tolerance: Option<f64>,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let part = &self.parts[i];
+            let (updated, stats) = py
+                .detach(|| csg::decimate_mesh(part, ratio, tolerance))
+                .map_err(err)?;
+            self.parts[i] = updated;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap()
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    fn deform_part(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        mode: &str,
+        params_json: &str,
+    ) -> PyResult<String> {
+        let params: serde_json::Value = serde_json::from_str(params_json)
+            .map_err(|e| err(format!("invalid params_json: {e}")))?;
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let part = &self.parts[i];
+            let (updated, stats) = py
+                .detach(|| csg::deform_part(part, mode, &params))
+                .map_err(err)?;
+            self.parts[i] = updated;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap()
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target, chunks=8, seed=42, gap=0.0, keep_original=false))]
+    fn fracture_voronoi(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        chunks: usize,
+        seed: u64,
+        gap: f64,
+        keep_original: bool,
+    ) -> PyResult<Vec<String>> {
+        let idx = self.find_exact(target)?;
+        let part = self.parts[idx].clone();
+        let mut made = py
+            .detach(|| csg::fracture_voronoi(&part, chunks, seed, gap))
+            .map_err(err)?;
+        let mut names = Vec::with_capacity(made.len());
+        for (ci, p) in made.iter_mut().enumerate() {
+            let desired = format!("{}_chunk_{ci}", part.name);
+            let unique = self.new_name(Some(desired), "chunk").unwrap_or_else(|_| {
+                (1..)
+                    .map(|k| format!("{}_chunk_{k}", part.name))
+                    .find(|n| !self.parts.iter().any(|x| x.name == *n) && !names.contains(n))
+                    .unwrap()
+            });
+            p.name = unique.clone();
+            names.push(unique);
+        }
+        if !keep_original {
+            self.parts.remove(idx);
+        }
+        self.parts.extend(made);
+        Ok(names)
+    }
+
+    #[pyo3(signature = (target, voxel_size=None, resolution=24))]
+    fn remesh_voxel(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        voxel_size: Option<f64>,
+        resolution: u32,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            let part = &self.parts[i];
+            let (updated, stats) = py
+                .detach(|| csg::remesh_voxel(part, voxel_size, resolution))
+                .map_err(err)?;
+            self.parts[i] = updated;
+            results.push(stats);
+        }
+        let out = if results.len() == 1 {
+            results.into_iter().next().unwrap()
+        } else {
+            serde_json::json!({ "parts": results })
+        };
+        serde_json::to_string(&out).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target, radius=0.005, name=None, segments=6))]
+    fn add_wireframe_mesh(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        radius: f64,
+        name: Option<String>,
+        segments: u32,
+    ) -> PyResult<String> {
+        let idx = self.find_exact(target)?;
+        let src_name = self.parts[idx].name.clone();
+        let final_name = match name {
+            Some(n) => self.new_name(Some(n), "wireframe")?,
+            None => self.new_name(Some(format!("{src_name}_wireframe")), "wireframe")?,
+        };
+        let src = &self.parts[idx];
+        let wf = py
+            .detach(|| mesh::add_wireframe_mesh(src, radius, final_name.clone(), segments))
+            .map_err(err)?;
+        self.parts.push(wf);
+        Ok(final_name)
+    }
+
+    #[pyo3(signature = (target, normal, offset, name_pos=None, name_neg=None))]
+    fn slice_part_plane(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        normal: [f64; 3],
+        offset: f64,
+        name_pos: Option<String>,
+        name_neg: Option<String>,
+    ) -> PyResult<Vec<String>> {
+        let idx = self.find_exact(target)?;
+        let part = self.parts[idx].clone();
+        let np = name_pos.unwrap_or_else(|| format!("{}_pos", part.name));
+        let nn = name_neg.unwrap_or_else(|| format!("{}_neg", part.name));
+        let halves = py
+            .detach(|| csg::slice_part_plane(&part, DVec3::from_array(normal), offset, np, nn))
+            .map_err(err)?;
+        let names: Vec<String> = halves.iter().map(|h| h.name.clone()).collect();
+        self.parts.remove(idx);
+        self.parts.extend(halves);
+        Ok(names)
+    }
+
+    fn part_mass_json(&self, py: Python<'_>, target: &str) -> PyResult<String> {
+        let idx = self.find_exact(target)?;
+        let p = &self.parts[idx];
+        let info = py.detach(|| csg::part_mass_info(p));
+        serde_json::to_string(&info).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all"))]
+    fn check_watertight_json(&self, py: Python<'_>, target: &str) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let parts = &self.parts;
+        py.detach(|| analysis::check_watertight_json(parts, &idxs)).map_err(err)
+    }
+
+    #[pyo3(signature = (target="all", method="box", scale=1.0))]
+    fn auto_uv_unwrap(&mut self, target: &str, method: &str, scale: f64) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let mut results = Vec::with_capacity(idxs.len());
+        for i in idxs {
+            results.push(mesh::auto_uv_unwrap(&mut self.parts[i], method, scale).map_err(err)?);
+        }
+        serde_json::to_string(&serde_json::json!({ "parts": results }))
+            .map_err(|e| err(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target="all", samples=32, max_distance=None, strength=1.0, apply_to_color=false))]
+    fn bake_ao(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        samples: u32,
+        max_distance: Option<f64>,
+        strength: f32,
+        apply_to_color: bool,
+    ) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let parts = &mut self.parts;
+        let stats = py
+            .detach(|| analysis::bake_ao(parts, &idxs, samples, max_distance, strength, apply_to_color))
+            .map_err(err)?;
+        serde_json::to_string(&stats).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all", samples=16))]
+    fn bake_lighting(&mut self, py: Python<'_>, target: &str, samples: u32) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        let (parts, lookdev) = (&mut self.parts, &self.lookdev);
+        let stats = py
+            .detach(|| analysis::bake_lighting(parts, lookdev, &idxs, samples))
+            .map_err(err)?;
+        serde_json::to_string(&stats).map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all", ratios=vec![1.0, 0.5, 0.2], out_prefix=None))]
+    fn auto_lod(
+        &mut self,
+        py: Python<'_>,
+        target: &str,
+        ratios: Vec<f64>,
+        out_prefix: Option<String>,
+    ) -> PyResult<String> {
+        if ratios.is_empty() {
+            return Err(err("auto_lod ratios cannot be empty"));
+        }
+        let idxs = self.targets(target)?;
+        let originals: Vec<Part> = idxs.iter().map(|&i| self.parts[i].clone()).collect();
+        let mut levels_out = Vec::with_capacity(ratios.len());
+        let mut new_parts = Vec::new();
+
+        for (li, &ratio) in ratios.iter().enumerate() {
+            if !(ratio.is_finite() && ratio > 0.0 && ratio <= 1.0) {
+                return Err(err(format!("LOD ratio must be in (0, 1], got {ratio:?}")));
+            }
+            let mut total_faces = 0usize;
+            let mut total_verts = 0usize;
+            let mut lod_names = Vec::new();
+            for orig in &originals {
+                let mut lod_part = if ratio >= 0.999 {
+                    orig.clone()
+                } else {
+                    py.detach(|| csg::decimate_mesh(orig, ratio, None))
+                        .map_err(err)?
+                        .0
+                };
+                total_faces += lod_part.face_count();
+                total_verts += lod_part.vert_count();
+                if let Some(ref prefix) = out_prefix {
+                    let pname = if originals.len() == 1 {
+                        format!("{prefix}_lod{li}")
+                    } else {
+                        format!("{prefix}_{}_lod{li}", orig.name)
+                    };
+                    lod_part.name = pname.clone();
+                    lod_part.tags.push("lod".to_string());
+                    lod_part.tags.push(format!("lod_{li}"));
+                    lod_names.push(pname);
+                    new_parts.push(lod_part);
+                } else {
+                    lod_names.push(orig.name.clone());
+                }
+            }
+            levels_out.push(serde_json::json!({
+                "level": li,
+                "ratio": ratio,
+                "parts": lod_names,
+                "vertices": total_verts,
+                "faces": total_faces,
+            }));
+        }
+        self.parts.extend(new_parts);
+        serde_json::to_string(&serde_json::json!({
+            "target": target,
+            "created": out_prefix.is_some(),
+            "levels": levels_out,
+        }))
+        .map_err(|e| err(e.to_string()))
+    }
+
+    #[pyo3(signature = (target="all", margin=0.0))]
+    fn cull_frustum(&mut self, target: &str, margin: f64) -> PyResult<String> {
+        if !margin.is_finite() {
+            return Err(err(format!("margin must be finite, got {margin:?}")));
+        }
+        let idxs = self.targets(target)?;
+        let (mut cull_idx, kept, culled) =
+            analysis::cull_frustum(&self.parts, &self.lookdev, &idxs, margin);
+        cull_idx.sort_unstable();
+        for i in cull_idx.into_iter().rev() {
+            self.parts.remove(i);
+        }
+        serde_json::to_string(&serde_json::json!({
+            "kept": kept,
+            "culled": culled,
+        }))
+        .map_err(|e| err(e.to_string()))
+    }
+
+    fn closest_point_on_target(&self, target: &str, point: [f64; 3]) -> PyResult<String> {
+        let idxs = self.targets(target)?;
+        analysis::closest_point_on_target_json(&self.parts, &idxs, DVec3::from_array(point))
+            .map_err(err)
+    }
+
     // --- Lookdev methods ---
 
     #[allow(clippy::too_many_arguments)]
@@ -450,6 +1041,46 @@ impl Scene {
         for i in targets {
             self.parts[i].material = mat.clone();
         }
+        Ok(())
+    }
+
+    fn set_material_ext(&mut self, target: &str, params_json: &str) -> PyResult<()> {
+        let val: serde_json::Value = serde_json::from_str(params_json)
+            .map_err(|e| err(format!("invalid params_json: {e}")))?;
+        let obj = val.as_object().ok_or_else(|| err("params_json must be a JSON object"))?;
+        let idxs = self.targets(target)?;
+        for i in idxs {
+            let mut m = self.parts[i].material.clone();
+            m.apply_ext_json(obj).map_err(err)?;
+            self.parts[i].material = m;
+        }
+        Ok(())
+    }
+
+    fn add_custom_light(&mut self, light_json: &str) -> PyResult<()> {
+        let val: serde_json::Value = serde_json::from_str(light_json)
+            .map_err(|e| err(format!("invalid light_json: {e}")))?;
+        let obj = val.as_object().ok_or_else(|| err("light_json must be a JSON object"))?;
+        self.lookdev.add_custom_light_json(obj).map_err(err)
+    }
+
+    fn set_lookdev_ext(&mut self, params_json: &str) -> PyResult<()> {
+        let val: serde_json::Value = serde_json::from_str(params_json)
+            .map_err(|e| err(format!("invalid params_json: {e}")))?;
+        let obj = val.as_object().ok_or_else(|| err("params_json must be a JSON object"))?;
+        let mut ld = self.lookdev.clone();
+        ld.apply_ext_json(obj).map_err(err)?;
+        self.lookdev = ld;
+        Ok(())
+    }
+
+    fn set_camera_ext(&mut self, params_json: &str) -> PyResult<()> {
+        let val: serde_json::Value = serde_json::from_str(params_json)
+            .map_err(|e| err(format!("invalid params_json: {e}")))?;
+        let obj = val.as_object().ok_or_else(|| err("params_json must be a JSON object"))?;
+        let mut cam = self.lookdev.camera.clone();
+        cam.apply_ext_json(obj).map_err(err)?;
+        self.lookdev.camera = cam;
         Ok(())
     }
 
@@ -635,25 +1266,19 @@ impl Scene {
         py.detach(|| io::export_part_plys(&self.parts, dir, factor)).map_err(err)
     }
 
-    /// Scene statistics as a JSON string.
     fn analyze(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| serde_json::to_string(&mesh::analyze(&self.parts)))
             .map_err(|e| err(e.to_string()))
     }
 
-    /// Uncapped list of colliding `PartRole::Solid` pairs as a JSON string.
     fn check_collisions_json(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| analysis::check_collisions_json(&self.parts))
-            .map_err(err)
+        py.detach(|| analysis::check_collisions_json(&self.parts)).map_err(err)
     }
 
-    /// BVH inward ray-cast minimum wall thickness (in raw scene units) as a JSON string.
     fn min_wall_thickness_json(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| analysis::min_wall_thickness_json(&self.parts))
-            .map_err(err)
+        py.detach(|| analysis::min_wall_thickness_json(&self.parts)).map_err(err)
     }
 
-    /// Returns alpha coverage in percent.
     fn snapshot(&self, py: Python<'_>, path: &str, tile: usize) -> PyResult<f64> {
         if !(128..=2048).contains(&tile) {
             return Err(err(format!("res must be between 128 and 2048, got {tile}")));
@@ -666,12 +1291,41 @@ impl Scene {
         py.detach(|| io::write_glb(&self.parts, path, factor)).map_err(err)
     }
 
+    #[pyo3(signature = (path, factor=1.0, quantize_bits=14, simplify_tolerance=None))]
+    fn write_compressed_glb(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        factor: f64,
+        quantize_bits: u32,
+        simplify_tolerance: Option<f64>,
+    ) -> PyResult<String> {
+        self.require_parts()?;
+        let parts = &self.parts;
+        py.detach(|| io::write_compressed_glb(parts, path, factor, quantize_bits, simplify_tolerance))
+            .map_err(err)
+    }
+
+    #[pyo3(signature = (path, factor=1.0))]
+    fn write_usd(&self, py: Python<'_>, path: &str, factor: f64) -> PyResult<String> {
+        self.require_parts()?;
+        let parts = &self.parts;
+        py.detach(|| io::write_usd(parts, path, factor)).map_err(err)
+    }
+
+    #[pyo3(signature = (path, factor=1.0))]
+    fn write_fbx(&self, py: Python<'_>, path: &str, factor: f64) -> PyResult<String> {
+        self.require_parts()?;
+        let parts = &self.parts;
+        py.detach(|| io::write_fbx(parts, path, factor)).map_err(err)
+    }
+
     fn write_stl(&self, py: Python<'_>, path: &str, factor: f64) -> PyResult<()> {
         self.require_parts()?;
         py.detach(|| io::write_stl(&self.parts, path, factor)).map_err(err)
     }
 
-    // --- Milestone 5: Role/blend, terrain/hull, layout analysis, vision passes, blueprint SVG ---
+    // --- Milestone 5 + 6: Role/blend, terrain/hull, layout, vision passes, blueprint SVG ---
 
     fn set_role(&mut self, target: &str, role: &str) -> PyResult<()> {
         let parsed = match role.to_ascii_lowercase().as_str() {
@@ -755,7 +1409,7 @@ impl Scene {
             self.parts
                 .iter()
                 .filter(|p| !has_solid || p.material.role == lookdev::PartRole::Solid)
-                .flat_map(|p| p.positions.iter().copied()),
+                .flat_map(|p| p.world_positions()),
         );
         Ok((lo.to_array(), hi.to_array()))
     }
@@ -777,7 +1431,7 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (path, width, height, near=None, far=None, invert=true))]
+    #[pyo3(signature = (path, width, height, near=None, far=None, invert=true, bit_depth=8))]
     fn render_depth_map(
         &self,
         py: Python<'_>,
@@ -787,10 +1441,13 @@ impl Scene {
         near: Option<f64>,
         far: Option<f64>,
         invert: bool,
+        bit_depth: u8,
     ) -> PyResult<String> {
         let (parts, lookdev) = (&self.parts, &self.lookdev);
-        py.detach(|| wgpu_render::render_depth_map(parts, lookdev, path, width, height, near, far, invert))
-            .map_err(err)
+        py.detach(|| {
+            wgpu_render::render_depth_map(parts, lookdev, path, width, height, near, far, invert, bit_depth)
+        })
+        .map_err(err)
     }
 
     #[pyo3(signature = (path, width, height, space="camera"))]
@@ -804,6 +1461,54 @@ impl Scene {
     ) -> PyResult<String> {
         let (parts, lookdev) = (&self.parts, &self.lookdev);
         py.detach(|| wgpu_render::render_normal_map(parts, lookdev, path, width, height, space))
+            .map_err(err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (out, res=512, width=None, height=None, line_color=(0.05, 0.95, 1.0), line_width=1.2, shaded=true))]
+    fn render_wireframe_pass(
+        &self,
+        py: Python<'_>,
+        out: &str,
+        res: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+        line_color: (f32, f32, f32),
+        line_width: f32,
+        shaded: bool,
+    ) -> PyResult<String> {
+        let (w, h) = resolve_wh(res, width, height)?;
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| {
+            wgpu_render::render_wireframe_pass(
+                parts,
+                lookdev,
+                out,
+                w,
+                h,
+                [line_color.0, line_color.1, line_color.2],
+                line_width,
+                shaded,
+            )
+        })
+        .map_err(err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (out, res=512, width=None, height=None, padding_px=12, autocrop=true))]
+    fn render_alpha_sticker(
+        &self,
+        py: Python<'_>,
+        out: &str,
+        res: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+        padding_px: u32,
+        autocrop: bool,
+    ) -> PyResult<String> {
+        let (w, h) = resolve_wh(res, width, height)?;
+        let (parts, lookdev) = (&self.parts, &self.lookdev);
+        py.detach(|| wgpu_render::render_alpha_sticker(parts, lookdev, out, w, h, padding_px, autocrop))
             .map_err(err)
     }
 
@@ -859,17 +1564,18 @@ impl Scene {
         .map_err(err)
     }
 
-    #[pyo3(signature = (path, units_str="m", scale=None))]
+    #[pyo3(signature = (path, units_str="m", scale=None, views=None))]
     fn export_blueprint_svg(
         &self,
         py: Python<'_>,
         path: &str,
         units_str: &str,
         scale: Option<f64>,
+        views: Option<Vec<String>>,
     ) -> PyResult<String> {
         self.require_parts()?;
         let parts = &self.parts;
-        py.detach(|| io::export_blueprint_svg(parts, path, units_str, scale))
+        py.detach(|| io::export_blueprint_svg(parts, path, units_str, scale, views.as_deref()))
             .map_err(err)
     }
 }

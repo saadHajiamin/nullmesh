@@ -35,7 +35,7 @@ fn is_solid(part: &Part) -> bool {
 /// Directed-edge twin check matching `mesh::is_watertight`.
 fn is_watertight(part: &Part) -> bool {
     let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-    for &[a, b, c] in &part.faces {
+    for &[a, b, c] in &part.mesh.faces {
         for edge in [(a, b), (b, c), (c, a)] {
             *edges.entry(edge).or_default() += 1;
         }
@@ -58,7 +58,7 @@ pub fn check_collisions(parts: &[Part]) -> Vec<CollisionPair> {
     let solids: Vec<usize> = parts
         .iter()
         .enumerate()
-        .filter(|(_, p)| is_solid(p) && !p.positions.is_empty() && !p.faces.is_empty())
+        .filter(|(_, p)| is_solid(p) && !p.mesh.positions.is_empty() && !p.mesh.faces.is_empty())
         .map(|(i, _)| i)
         .collect();
     let boxes: Vec<(DVec3, DVec3)> = solids.iter().map(|&i| parts[i].bounds()).collect();
@@ -124,7 +124,7 @@ pub(crate) struct PartBvh {
 
 impl PartBvh {
     pub(crate) fn build(part: &Part) -> Option<Self> {
-        if part.positions.is_empty() || part.faces.is_empty() {
+        if part.mesh.positions.is_empty() || part.mesh.faces.is_empty() {
             return None;
         }
         let (p_lo, p_hi) = part.bounds();
@@ -134,11 +134,11 @@ impl PartBvh {
         }
         let area_eps = diag * diag * 1e-14;
 
-        let mut tris = Vec::with_capacity(part.faces.len());
-        for &verts in &part.faces {
-            let a = part.positions[verts[0] as usize];
-            let b = part.positions[verts[1] as usize];
-            let c = part.positions[verts[2] as usize];
+        let mut tris = Vec::with_capacity(part.mesh.faces.len());
+        for &verts in &part.mesh.faces {
+            let a = part.pos(verts[0]);
+            let b = part.pos(verts[1]);
+            let c = part.pos(verts[2]);
             let cross = (b - a).cross(c - a);
             let double_area = cross.length();
             if double_area <= area_eps {
@@ -287,6 +287,128 @@ impl PartBvh {
 
         hit.then_some((best_t, best_n))
     }
+
+    /// Returns true if any triangle is hit along `(eps, max_t)`.
+    pub(crate) fn is_occluded(&self, origin: DVec3, dir: DVec3, eps: f64, max_t: f64) -> bool {
+        let det_eps = (self.diag * self.diag * 1e-14).max(1e-18);
+        let mut stack = vec![0usize];
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
+            if ray_aabb(origin, dir, node.lo, node.hi, max_t).is_none() {
+                continue;
+            }
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for &tri_idx in &self.order[node.start..end] {
+                    let tri = &self.tris[tri_idx];
+                    if ray_triangle(origin, dir, tri.a, tri.b, tri.c, eps, max_t, det_eps).is_some()
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                stack.push(node.start);
+                stack.push(node.right);
+            }
+        }
+        false
+    }
+
+    /// Exact closest point on mesh surface to `point`. Returns `(dist_sq, closest_pt, normal)`.
+    pub(crate) fn closest_point(&self, point: DVec3) -> (f64, DVec3, DVec3) {
+        let mut best_d2 = f64::INFINITY;
+        let mut best_pt = DVec3::ZERO;
+        let mut best_n = DVec3::Z;
+        let mut stack = vec![(0usize, point_aabb_dist_sq(point, self.nodes[0].lo, self.nodes[0].hi))];
+        while let Some((node_idx, nd2)) = stack.pop() {
+            if nd2 >= best_d2 {
+                continue;
+            }
+            let node = &self.nodes[node_idx];
+            if node.count > 0 {
+                let end = node.start + node.count;
+                for &tri_idx in &self.order[node.start..end] {
+                    let tri = &self.tris[tri_idx];
+                    if point_aabb_dist_sq(point, tri.lo, tri.hi) >= best_d2 {
+                        continue;
+                    }
+                    let cp = closest_point_on_triangle(point, tri.a, tri.b, tri.c);
+                    let d2 = point.distance_squared(cp);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_pt = cp;
+                        best_n = tri.normal;
+                    }
+                }
+            } else {
+                let l = node.start;
+                let r = node.right;
+                let dl = point_aabb_dist_sq(point, self.nodes[l].lo, self.nodes[l].hi);
+                let dr = point_aabb_dist_sq(point, self.nodes[r].lo, self.nodes[r].hi);
+                if dl <= dr {
+                    if dr < best_d2 {
+                        stack.push((r, dr));
+                    }
+                    if dl < best_d2 {
+                        stack.push((l, dl));
+                    }
+                } else {
+                    if dl < best_d2 {
+                        stack.push((l, dl));
+                    }
+                    if dr < best_d2 {
+                        stack.push((r, dr));
+                    }
+                }
+            }
+        }
+        (best_d2, best_pt, best_n)
+    }
+
+    /// Fallback inside/outside test using majority vote of 3 slightly tilted ray-parity counts.
+    pub(crate) fn is_inside_ray_parity(&self, point: DVec3) -> bool {
+        let dirs = [
+            DVec3::new(0.997, 0.053, 0.056).normalize(),
+            DVec3::new(-0.049, 0.996, 0.075).normalize(),
+            DVec3::new(0.061, -0.041, 0.997).normalize(),
+        ];
+        let det_eps = (self.diag * self.diag * 1e-14).max(1e-18);
+        let max_t = self.diag * 2.0 + 1.0;
+        let mut inside_votes = 0;
+        for dir in dirs {
+            let mut hits = 0usize;
+            let mut stack = vec![0usize];
+            while let Some(node_idx) = stack.pop() {
+                let node = &self.nodes[node_idx];
+                if ray_aabb(point, dir, node.lo, node.hi, max_t).is_none() {
+                    continue;
+                }
+                if node.count > 0 {
+                    for &tri_idx in &self.order[node.start..node.start + node.count] {
+                        let tri = &self.tris[tri_idx];
+                        if ray_triangle(point, dir, tri.a, tri.b, tri.c, 1e-9, max_t, det_eps)
+                            .is_some()
+                        {
+                            hits += 1;
+                        }
+                    }
+                } else {
+                    stack.push(node.start);
+                    stack.push(node.right);
+                }
+            }
+            if hits % 2 == 1 {
+                inside_votes += 1;
+            }
+        }
+        inside_votes >= 2
+    }
+}
+
+#[inline]
+fn point_aabb_dist_sq(p: DVec3, lo: DVec3, hi: DVec3) -> f64 {
+    let q = p.clamp(lo, hi);
+    p.distance_squared(q)
 }
 
 fn shares_vertex(a: [u32; 3], b: [u32; 3]) -> bool {
@@ -519,7 +641,7 @@ pub fn raycast_surface_points(
     let mut bvhs = Vec::with_capacity(target_indices.len());
     for &i in target_indices {
         let part = &parts[i];
-        if part.positions.is_empty() || part.faces.is_empty() {
+        if part.mesh.positions.is_empty() || part.mesh.faces.is_empty() {
             continue;
         }
         let (p_lo, p_hi) = part.bounds();
@@ -930,6 +1052,393 @@ pub fn measure_clearance_json(
         .map_err(|e| e.to_string())
 }
 
+// --- Phase 6: Closest-point, watertight report, AO/lighting bake, frustum cull ---
+
+pub fn closest_point_on_target_json(
+    parts: &[Part],
+    target_indices: &[usize],
+    point: DVec3,
+) -> Result<String, String> {
+    if !point.is_finite() {
+        return Err("point coordinates must be finite".to_string());
+    }
+    let mut best_d2 = f64::INFINITY;
+    let mut best_pt = DVec3::ZERO;
+    let mut best_n = DVec3::Z;
+    let mut best_part = String::new();
+    for &i in target_indices {
+        let part = &parts[i];
+        let Some(bvh) = PartBvh::build(part) else { continue };
+        let (d2, cp, n) = bvh.closest_point(point);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = cp;
+            best_n = n;
+            best_part = part.name.clone();
+        }
+    }
+    if !best_d2.is_finite() {
+        return Err("target has no valid triangles".to_string());
+    }
+    serde_json::to_string(&serde_json::json!({
+        "part": best_part,
+        "point": best_pt.to_array().map(round6),
+        "distance": round6(best_d2.sqrt()),
+        "normal": best_n.to_array().map(round6),
+    }))
+    .map_err(|e| e.to_string())
+}
+
+pub fn check_watertight_json(parts: &[Part], target_indices: &[usize]) -> Result<String, String> {
+    let mut details = Vec::with_capacity(target_indices.len());
+    let mut all_ok = !target_indices.is_empty();
+    let mut total_open = 0usize;
+    for &i in target_indices {
+        let p = &parts[i];
+        let wt = crate::mesh::is_watertight(p);
+        let (open_edges, bodies, cavities, genus) = crate::mesh::part_topology_details(p);
+        let (vol, _) = mass(p);
+        let area = crate::mesh::surface_area(p);
+        if !wt {
+            all_ok = false;
+        }
+        total_open += open_edges;
+        details.push(serde_json::json!({
+            "name": p.name,
+            "watertight": wt,
+            "open_edges": open_edges,
+            "shells": bodies,
+            "cavities": cavities,
+            "genus": genus,
+            "volume": round_significant(vol),
+            "surface_area": round_significant(area),
+            "vertex_count": p.vert_count(),
+            "face_count": p.face_count(),
+        }));
+    }
+    serde_json::to_string(&serde_json::json!({
+        "watertight": all_ok,
+        "open_edges_total": total_open,
+        "parts_checked": details.len(),
+        "parts": details,
+    }))
+    .map_err(|e| e.to_string())
+}
+
+fn radical_inverse_vdc(mut bits: u32) -> f64 {
+    bits = bits.rotate_right(16);
+    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xAAAA_AAAA) >> 1);
+    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xCCCC_CCCC) >> 2);
+    bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
+    bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
+    f64::from(bits) * 2.328_306_436_538_696_3e-10
+}
+
+fn hemisphere_dir(normal: DVec3, sample_idx: u32, total_samples: u32, twist_angle: f64) -> DVec3 {
+    let u1 = (f64::from(sample_idx) + 0.5) / f64::from(total_samples.max(1));
+    let u2 = radical_inverse_vdc(sample_idx);
+    let r = u1.sqrt();
+    let phi = std::f64::consts::TAU * u2 + twist_angle;
+    let lx = r * phi.cos();
+    let ly = r * phi.sin();
+    let lz = (1.0 - u1).max(0.0).sqrt();
+    let ref_up = if normal.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
+    let t = ref_up.cross(normal).normalize();
+    let b = normal.cross(t).normalize();
+    (t * lx + b * ly + normal * lz).normalize()
+}
+
+/// `rayon`-parallelized BVH hemisphere ambient occlusion baked into `vertex_ao`.
+pub fn bake_ao(
+    parts: &mut [Part],
+    target_indices: &[usize],
+    samples: u32,
+    max_distance: Option<f64>,
+    strength: f32,
+    apply_to_color: bool,
+) -> Result<serde_json::Value, String> {
+    use rayon::prelude::*;
+
+    if !(1..=256).contains(&samples) {
+        return Err(format!("AO samples must be 1..=256, got {samples}"));
+    }
+    if !(strength.is_finite() && (0.0..=4.0).contains(&strength)) {
+        return Err(format!("AO strength must be in 0..=4, got {strength:?}"));
+    }
+    let (lo, hi, _, radius) = crate::lookdev::scene_bounds(parts);
+    let diag = (hi - lo).length().max(radius * 2.0).max(1e-5);
+    let max_d = match max_distance {
+        Some(d) => {
+            if !(d.is_finite() && d > 0.0) {
+                return Err(format!("AO max_distance must be positive finite, got {d:?}"));
+            }
+            d
+        }
+        None => diag * 0.5,
+    };
+    let eps = (diag * 2e-4).max(1e-6);
+
+    let occluders: Vec<PartBvh> = parts
+        .iter()
+        .filter(|p| is_solid(p))
+        .filter_map(PartBvh::build)
+        .collect();
+
+    let mut total_verts = 0usize;
+    let mut sum_ao = 0.0f64;
+    let mut min_ao = 1.0f32;
+    let mut max_ao = 0.0f32;
+
+    for &ti in target_indices {
+        let positions: Vec<DVec3> = parts[ti].world_positions().collect();
+        let normals = crate::mesh::compute_vertex_normals(&parts[ti]);
+        let ao_vals: Vec<f32> = positions
+            .par_iter()
+            .zip(normals.par_iter())
+            .enumerate()
+            .map(|(vi, (&p, &n))| {
+                let twist = (vi as f64 * std::f64::consts::GOLDEN_RATIO).fract() * std::f64::consts::TAU;
+                let origin = p + n * eps;
+                let mut occ = 0u32;
+                for s in 0..samples {
+                    let dir = hemisphere_dir(n, s, samples, twist);
+                    if occluders.iter().any(|bvh| bvh.is_occluded(origin, dir, eps, max_d)) {
+                        occ += 1;
+                    }
+                }
+                let frac = occ as f32 / samples as f32;
+                (1.0 - strength * frac).clamp(0.0, 1.0)
+            })
+            .collect();
+
+        for &a in &ao_vals {
+            sum_ao += f64::from(a);
+            min_ao = min_ao.min(a);
+            max_ao = max_ao.max(a);
+        }
+        total_verts += ao_vals.len();
+
+        let base = parts[ti].material.base_color;
+        let m = parts[ti].mesh_mut();
+        if apply_to_color {
+            m.vertex_colors = ao_vals
+                .iter()
+                .map(|&a| [base[0] * a, base[1] * a, base[2] * a])
+                .collect();
+        }
+        m.vertex_ao = ao_vals;
+    }
+
+    let avg_ao = if total_verts > 0 { sum_ao / total_verts as f64 } else { 1.0 };
+    Ok(serde_json::json!({
+        "baked_parts": target_indices.len(),
+        "vertices": total_verts,
+        "samples": samples,
+        "max_distance": max_d,
+        "strength": strength,
+        "apply_to_color": apply_to_color,
+        "avg_ao": (avg_ao * 10000.0).round() / 10000.0,
+        "min_ao": min_ao,
+        "max_ao": max_ao,
+    }))
+}
+
+/// `rayon`-parallelized BVH direct light + shadow visibility + ambient irradiance baked into `vertex_colors`.
+pub fn bake_lighting(
+    parts: &mut [Part],
+    lookdev: &crate::lookdev::Lookdev,
+    target_indices: &[usize],
+    samples: u32,
+) -> Result<serde_json::Value, String> {
+    use crate::lookdev::LightKind;
+    use rayon::prelude::*;
+
+    if !(1..=128).contains(&samples) {
+        return Err(format!("bake_lighting samples must be 1..=128, got {samples}"));
+    }
+    let lights = crate::lookdev::resolve_lights(lookdev, parts);
+    let (lo, hi, _, radius) = crate::lookdev::scene_bounds(parts);
+    let diag = (hi - lo).length().max(radius * 2.0).max(1e-5);
+    let eps = (diag * 2e-4).max(1e-6);
+    let ao_dist = diag * 0.5;
+    let amb_c = lookdev.ambient_color;
+    let amb_s = lookdev.ambient_strength;
+
+    let occluders: Vec<PartBvh> = parts
+        .iter()
+        .filter(|p| is_solid(p))
+        .filter_map(PartBvh::build)
+        .collect();
+
+    let mut total_verts = 0usize;
+    let mut sum_lum = 0.0f64;
+
+    for &ti in target_indices {
+        let positions: Vec<DVec3> = parts[ti].world_positions().collect();
+        let normals = crate::mesh::compute_vertex_normals(&parts[ti]);
+        let mat = parts[ti].material.clone();
+        let colors: Vec<[f32; 3]> = positions
+            .par_iter()
+            .zip(normals.par_iter())
+            .enumerate()
+            .map(|(vi, (&p, &n))| {
+                // AO-modulated hemisphere ambient.
+                let twist = (vi as f64 * std::f64::consts::GOLDEN_RATIO).fract() * std::f64::consts::TAU;
+                let origin = p + n * eps;
+                let mut occ = 0u32;
+                for s in 0..samples {
+                    let dir = hemisphere_dir(n, s, samples, twist);
+                    if occluders.iter().any(|bvh| bvh.is_occluded(origin, dir, eps, ao_dist)) {
+                        occ += 1;
+                    }
+                }
+                let ao = 1.0 - (occ as f32 / samples as f32) * 0.85;
+                let hemi = (n.z as f32) * 0.5 + 0.5;
+                let mut col = [
+                    amb_c[0] * amb_s * (0.45 + 0.8 * hemi) * ao * mat.base_color[0],
+                    amb_c[1] * amb_s * (0.45 + 0.8 * hemi) * ao * mat.base_color[1],
+                    amb_c[2] * amb_s * (0.45 + 0.8 * hemi) * ao * mat.base_color[2],
+                ];
+
+                for l in &lights {
+                    let (l_dir, max_t, atten) = match l.kind {
+                        LightKind::Directional => {
+                            let d = -DVec3::from_array(l.direction).normalize();
+                            (d, diag * 20.0, 1.0f32)
+                        }
+                        _ => {
+                            let lp = DVec3::from_array(l.position);
+                            let delta = lp - p;
+                            let dist = delta.length().max(1e-4);
+                            let d = delta / dist;
+                            let soft = f64::from(l.size).max(radius * 0.5);
+                            let mut a = ((radius * radius * 6.0) / (dist * dist + soft * soft)) as f32;
+                            if l.kind == LightKind::Spot {
+                                let cos_ang = (-d).dot(DVec3::from_array(l.direction).normalize());
+                                let cos_out = (f64::from(l.cone_angle_deg) * 0.5).to_radians().cos();
+                                let cos_in = (f64::from(l.cone_angle_deg) * 0.5 * (1.0 - f64::from(l.spot_softness))).to_radians().cos();
+                                let t = ((cos_ang - cos_out) / (cos_in - cos_out).max(1e-4)).clamp(0.0, 1.0);
+                                a *= (t * t * (3.0 - 2.0 * t)) as f32;
+                            }
+                            (d, dist, a)
+                        }
+                    };
+                    let ndl = n.dot(l_dir).max(0.0) as f32;
+                    if ndl <= 0.0 || atten <= 1e-4 {
+                        continue;
+                    }
+                    let shadowed = occluders
+                        .iter()
+                        .any(|bvh| bvh.is_occluded(origin, l_dir, eps, max_t));
+                    if !shadowed {
+                        let scale = l.intensity * atten * ndl / std::f32::consts::PI;
+                        for k in 0..3 {
+                            col[k] += l.color[k] * mat.base_color[k] * scale;
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    col[k] += mat.emissive_color[k] * mat.emissive_strength;
+                    // Soft Reinhard clamp so baked lightmaps stay in [0, 1] displayable range.
+                    col[k] = (col[k] / (1.0 + col[k])).clamp(0.0, 1.0);
+                }
+                col
+            })
+            .collect();
+
+        for c in &colors {
+            sum_lum += 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+        }
+        total_verts += colors.len();
+        parts[ti].mesh_mut().vertex_colors = colors;
+    }
+
+    let avg_lum = if total_verts > 0 { sum_lum / total_verts as f64 } else { 0.0 };
+    Ok(serde_json::json!({
+        "baked_parts": target_indices.len(),
+        "vertices": total_verts,
+        "samples": samples,
+        "lights": lights.len(),
+        "avg_luminance": (avg_lum * 10000.0).round() / 10000.0,
+    }))
+}
+
+/// Projects each target part's bbox corners through the active camera VP matrix.
+/// Returns `(indices_to_cull, kept_names, culled_names)`.
+pub fn cull_frustum(
+    parts: &[Part],
+    lookdev: &crate::lookdev::Lookdev,
+    target_indices: &[usize],
+    margin: f64,
+) -> (Vec<usize>, Vec<String>, Vec<String>) {
+    let aspect = 16.0 / 9.0;
+    let cam = crate::lookdev::resolve_camera(&lookdev.camera, parts, aspect);
+    let eye = DVec3::from_array(cam.eye);
+    let target = DVec3::from_array(cam.target);
+    let up = DVec3::from_array(cam.up);
+    let (_, _, scene_center, scene_radius) = crate::lookdev::scene_bounds(parts);
+    let d_eye = (eye - scene_center).length().max(scene_radius);
+    let view = glam::camera::rh::view::look_at_mat4(eye.as_vec3(), target.as_vec3(), up.as_vec3());
+    let proj = if cam.ortho {
+        let half_h = (d_eye * (cam.fov_y_rad * 0.5).tan()) as f32;
+        let half_w = half_h * aspect as f32;
+        glam::camera::rh::proj::directx::orthographic(
+            -half_w,
+            half_w,
+            -half_h,
+            half_h,
+            cam.near as f32,
+            cam.far as f32,
+        )
+    } else {
+        glam::camera::rh::proj::directx::perspective(
+            cam.fov_y_rad as f32,
+            aspect as f32,
+            cam.near as f32,
+            cam.far as f32,
+        )
+    };
+    let vp = proj * view;
+    let m = margin as f32;
+
+    let mut cull_idx = Vec::new();
+    let mut kept = Vec::new();
+    let mut culled = Vec::new();
+
+    for &i in target_indices {
+        let part = &parts[i];
+        let (lo, hi) = part.bounds();
+        let mut all_left = true;
+        let mut all_right = true;
+        let mut all_bottom = true;
+        let mut all_top = true;
+        let mut all_near = true;
+        let mut all_far = true;
+        for sx in [lo.x, hi.x] {
+            for sy in [lo.y, hi.y] {
+                for sz in [lo.z, hi.z] {
+                    let clip = vp * glam::Vec4::new(sx as f32, sy as f32, sz as f32, 1.0);
+                    let w = clip.w;
+                    let bound = (1.0 + m) * w.max(0.0);
+                    if clip.x >= -bound { all_left = false; }
+                    if clip.x <= bound { all_right = false; }
+                    if clip.y >= -bound { all_bottom = false; }
+                    if clip.y <= bound { all_top = false; }
+                    if clip.z >= -m * w.max(0.0) { all_near = false; }
+                    if clip.z <= (1.0 + m) * w.max(0.0) { all_far = false; }
+                }
+            }
+        }
+        if all_left || all_right || all_bottom || all_top || all_near || all_far {
+            cull_idx.push(i);
+            culled.push(part.name.clone());
+        } else {
+            kept.push(part.name.clone());
+        }
+    }
+    (cull_idx, kept, culled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,7 +1486,6 @@ mod tests {
         let mut parts = Vec::new();
         for i in 0..64 {
             let mut p = cuboid(format!("b{i}"), 1.0, 1.0, 1.0);
-            // Stagger slightly so all 64 cubes mutually overlap -> 64 * 63 / 2 = 2016 pairs.
             let off = f64::from(i) * 0.001;
             transform(&mut std::slice::from_mut(&mut p)[..], &[0], &Transform::Translate(DVec3::new(off, 0.0, 0.0)));
             parts.push(p);
@@ -1015,17 +1523,16 @@ mod tests {
         assert!(empty.warnings.is_empty());
         assert!(check_collisions(&[]).is_empty());
 
-        let plane = Part {
-            name: "open_plane".to_string(),
-            positions: vec![
+        let plane = Part::new(
+            "open_plane".to_string(),
+            vec![
                 DVec3::new(0.0, 0.0, 0.0),
                 DVec3::new(1.0, 0.0, 0.0),
                 DVec3::new(1.0, 1.0, 0.0),
                 DVec3::new(0.0, 1.0, 0.0),
             ],
-            faces: vec![[0, 1, 2], [0, 2, 3]],
-            material: crate::lookdev::Material::default(),
-        };
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
         let report = min_wall_thickness(&[plane.clone()]);
         assert!(report.min_wall_m.is_none(), "{report:?}");
         assert_eq!(report.parts_checked, vec!["open_plane"]);
@@ -1044,28 +1551,24 @@ mod tests {
         assert!((sep.point_a[0] - 0.5).abs() < 1e-6);
         assert!((sep.point_b[0] - 2.5).abs() < 1e-6);
 
-        // Touching face-to-face: distance 0, not colliding.
         let mut touch = cuboid("touch".to_string(), 1.0, 1.0, 1.0);
         transform(std::slice::from_mut(&mut touch), &[0], &Transform::Translate(DVec3::new(1.0, 0.0, 0.0)));
         let tch = measure_clearance(&[a.clone(), touch], "a", &[0], "touch", &[1]).unwrap();
         assert!(!tch.colliding);
         assert_eq!(tch.distance, 0.0);
 
-        // Overlapping volume: distance 0, colliding true.
         let mut ov = cuboid("ov".to_string(), 1.0, 1.0, 1.0);
         transform(std::slice::from_mut(&mut ov), &[0], &Transform::Translate(DVec3::new(0.5, 0.0, 0.0)));
         let hit = measure_clearance(&[a.clone(), ov], "a", &[0], "ov", &[1]).unwrap();
         assert!(hit.colliding);
         assert_eq!(hit.distance, 0.0);
 
-        // Nested enclosed hollow shell catches volumetric overlap.
         let outer = hollow_box("outer", 4.0, 0.2);
         let solid_inner = cuboid("inner".to_string(), 4.0, 4.0, 4.0);
         let enc = measure_clearance(&[outer, solid_inner], "outer", &[0], "inner", &[1]).unwrap();
         assert!(enc.colliding);
         assert_eq!(enc.distance, 0.0);
 
-        // Diagonal corner-to-corner distance = sqrt(2^2 + 2^2) = 2*sqrt(2).
         let mut diag = cuboid("diag".to_string(), 1.0, 1.0, 1.0);
         transform(std::slice::from_mut(&mut diag), &[0], &Transform::Translate(DVec3::new(3.0, 3.0, 0.0)));
         transform(std::slice::from_mut(&mut a), &[0], &Transform::Translate(DVec3::ZERO));
@@ -1092,14 +1595,47 @@ mod tests {
         assert!(vol > 100.0 && vol < 120.0, "unexpected terrain volume {vol}");
         assert!(csg::to_manifold(&terrain).is_ok(), "terrain must be valid Manifold");
 
-        // Center (0, 0) corresponds to x=0.5, y=0.5 -> z = 0.5 + 0.4 + 0.2 = 1.1.
         let (hz, n) = raycast_surface_z(&[terrain.clone()], &[0], 0.0, 0.0).expect("should hit center");
         assert!((hz - 1.1).abs() < 1e-5, "expected ~1.1, got {hz}");
         assert!(n[2] > 0.9, "normal should face upward: {n:?}");
-        // Slope normal matches (-dh/dx, -dh/dy, 1) = (-0.08, -0.04, 1) normalized.
         let expected_n = DVec3::new(-0.08, -0.04, 1.0).normalize();
         assert!((DVec3::from_array(n) - expected_n).length() < 1e-4, "{n:?} vs {expected_n:?}");
-        // Miss outside footprint.
         assert!(raycast_surface_z(&[terrain], &[0], 9.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn closest_point_watertight_bake_ao_lighting_and_cull_frustum() {
+        let b = cuboid("hero".into(), 2.0, 2.0, 2.0);
+        let cp: serde_json::Value = serde_json::from_str(
+            &closest_point_on_target_json(&[b.clone()], &[0], DVec3::new(3.0, 0.0, 0.0)).unwrap(),
+        )
+        .unwrap();
+        assert!((cp["distance"].as_f64().unwrap() - 2.0).abs() < 1e-5);
+        assert!((cp["point"][0].as_f64().unwrap() - 1.0).abs() < 1e-5);
+
+        let wt: serde_json::Value =
+            serde_json::from_str(&check_watertight_json(&[b.clone()], &[0]).unwrap()).unwrap();
+        assert_eq!(wt["watertight"], true);
+        assert_eq!(wt["open_edges_total"], 0);
+
+        let mut parts = vec![b.clone(), cuboid("cap".into(), 2.0, 2.0, 0.5)];
+        parts[1].translate_by(DVec3::new(0.0, 0.0, 1.25));
+        let ao_res = bake_ao(&mut parts, &[0], 16, Some(2.0), 1.0, false).unwrap();
+        assert!(ao_res["vertices"].as_u64().unwrap() == 8);
+        assert_eq!(parts[0].mesh.vertex_ao.len(), 8);
+
+        let ld = crate::lookdev::Lookdev::default();
+        let lt_res = bake_lighting(&mut parts, &ld, &[0], 8).unwrap();
+        assert_eq!(parts[0].mesh.vertex_colors.len(), 8);
+        assert!(lt_res["avg_luminance"].as_f64().unwrap() > 0.0);
+
+        let mut ld_cam = crate::lookdev::Lookdev::default();
+        ld_cam.camera.position = Some([0.0, -5.0, 0.0]);
+        ld_cam.camera.target = Some([0.0, 0.0, 0.0]);
+        let mut far = cuboid("offcam".into(), 1.0, 1.0, 1.0);
+        far.translate_by(DVec3::new(50.0, 0.0, 0.0));
+        let (_, kept, culled) = cull_frustum(&[b, far], &ld_cam, &[0, 1], 0.0);
+        assert!(kept.contains(&"hero".to_string()));
+        assert!(culled.contains(&"offcam".to_string()));
     }
 }

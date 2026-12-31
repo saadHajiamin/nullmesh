@@ -207,7 +207,12 @@ def test_add_puddles_organic_mask_and_basin():
     assert p_mat["shader_mode"] == "glass"
     assert "water" in (s_basin.state.scene.get_part_meta("puddle").get("tags") or [])
     extra_b = json.loads(s_basin.state.scene.get_extra_json())
-    assert abs(extra_b["shoreline_wetness"]["ground"]["water_level"] - water_z) < 1e-6
+    wet_g = extra_b["shoreline_wetness"]["ground"]
+    assert abs(wet_g["water_level"] - water_z) < 1e-6
+    assert wet_g["basin_center"] == [0.0, -2.0]
+    assert wet_g["basin_radius"] == 3.0
+    assert wet_g["wet_roughness"] >= 0.2
+    assert wet_g["wet_coat"] <= 0.3
 
 
 def test_scatter_asset_filters_and_no_glb_bloat(tmp_path):
@@ -301,6 +306,11 @@ def test_upgraded_render_py_ast_and_markers(tmp_path):
         "ShaderNodeBsdfTransparent",
         "scene.collection.children.unlink(proto_root_col)",
         "fallback_cam",
+        "_select_blend_collection",
+        "data_to.collections",
+        "basin_center",
+        "MAXIMUM",
+        "wet_coat_roughness",
     ):
         assert marker in src, f"missing expected marker {marker!r} in render.py"
 

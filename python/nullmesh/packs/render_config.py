@@ -366,14 +366,19 @@ def _apply_fog(scene, manifest, unit_scale):
 
     falloff = max(0.0, float(fog.get("height_falloff", 0.25)))
     base_h = fog.get("base_height")
-    z0 = float(base_h) * unit_scale if base_h is not None else min_z
+    if base_h is not None:
+        z0 = float(base_h) * unit_scale
+    else:
+        wet_entries = (manifest.get("shoreline_wetness") or {}).values()
+        wls = [float(v["water_level"]) for v in wet_entries if isinstance(v, dict) and v.get("water_level") is not None]
+        z0 = (min(wls) * unit_scale) if wls else min_z
     if falloff > 1e-4:
         geo = nodes.new("ShaderNodeNewGeometry")
         sep = nodes.new("ShaderNodeSeparateXYZ")
         mr = nodes.new("ShaderNodeMapRange")
         mr.clamp = True
-        mr.inputs["From Min"].default_value = z0
-        mr.inputs["From Max"].default_value = z0 + max(2.5, min(height, 1.0 / max(falloff * 0.4, 0.06)))
+        mr.inputs["From Min"].default_value = z0 - 0.4
+        mr.inputs["From Max"].default_value = z0 + max(3.5, min(height, 2.2 / max(falloff, 0.08)))
         mr.inputs["To Min"].default_value = density
         mr.inputs["To Max"].default_value = 0.0
         links.new(geo.outputs["Position"], sep.inputs["Vector"])
@@ -723,8 +728,8 @@ def _apply_materials(manifest, unit_scale):
             nb_mr = nodes.new("ShaderNodeMapRange")
             nb_mr.inputs["From Min"].default_value = 0.0
             nb_mr.inputs["From Max"].default_value = 1.0
-            nb_mr.inputs["To Min"].default_value = -0.06
-            nb_mr.inputs["To Max"].default_value = 0.06
+            nb_mr.inputs["To Min"].default_value = -0.03
+            nb_mr.inputs["To Max"].default_value = 0.03
             links.new(noise_b.outputs["Fac"], nb_mr.inputs["Value"])
             z_add = nodes.new("ShaderNodeMath")
             z_add.operation = "ADD"
@@ -741,8 +746,59 @@ def _apply_materials(manifest, unit_scale):
             links.new(z_add.outputs["Value"], mr_wet.inputs["Value"])
             # 0.0 = wet shoreline, 1.0 = dry ground
             dry_fac = mr_wet.outputs["Result"]
+            bc_xy = wet_cfg.get("basin_center")
+            br_raw = wet_cfg.get("basin_radius")
+            if isinstance(bc_xy, (list, tuple)) and len(bc_xy) == 2 and br_raw is not None:
+                cx = float(bc_xy[0]) * unit_scale
+                cy = float(bc_xy[1]) * unit_scale
+                br = max(float(br_raw) * unit_scale, 1e-4)
+                dx = nodes.new("ShaderNodeMath")
+                dx.operation = "SUBTRACT"
+                links.new(sep_z.outputs["X"], dx.inputs[0])
+                dx.inputs[1].default_value = cx
+                dy = nodes.new("ShaderNodeMath")
+                dy.operation = "SUBTRACT"
+                links.new(sep_z.outputs["Y"], dy.inputs[0])
+                dy.inputs[1].default_value = cy
+                dx2 = nodes.new("ShaderNodeMath")
+                dx2.operation = "MULTIPLY"
+                links.new(dx.outputs["Value"], dx2.inputs[0])
+                links.new(dx.outputs["Value"], dx2.inputs[1])
+                dy2 = nodes.new("ShaderNodeMath")
+                dy2.operation = "MULTIPLY"
+                links.new(dy.outputs["Value"], dy2.inputs[0])
+                links.new(dy.outputs["Value"], dy2.inputs[1])
+                r2 = nodes.new("ShaderNodeMath")
+                r2.operation = "ADD"
+                links.new(dx2.outputs["Value"], r2.inputs[0])
+                links.new(dy2.outputs["Value"], r2.inputs[1])
+                dist = nodes.new("ShaderNodeMath")
+                dist.operation = "SQRT"
+                links.new(r2.outputs["Value"], dist.inputs[0])
+                db_mr = nodes.new("ShaderNodeMapRange")
+                db_mr.inputs["From Min"].default_value = 0.0
+                db_mr.inputs["From Max"].default_value = 1.0
+                db_mr.inputs["To Min"].default_value = -0.18 * br
+                db_mr.inputs["To Max"].default_value = 0.18 * br
+                links.new(noise_b.outputs["Fac"], db_mr.inputs["Value"])
+                d_pert = nodes.new("ShaderNodeMath")
+                d_pert.operation = "ADD"
+                links.new(dist.outputs["Value"], d_pert.inputs[0])
+                links.new(db_mr.outputs["Result"], d_pert.inputs[1])
+                mr_rad = nodes.new("ShaderNodeMapRange")
+                mr_rad.clamp = True
+                mr_rad.inputs["From Min"].default_value = br * 0.92
+                mr_rad.inputs["From Max"].default_value = br * 1.42
+                mr_rad.inputs["To Min"].default_value = 0.0
+                mr_rad.inputs["To Max"].default_value = 1.0
+                links.new(d_pert.outputs["Value"], mr_rad.inputs["Value"])
+                comb_dry = nodes.new("ShaderNodeMath")
+                comb_dry.operation = "MAXIMUM"
+                links.new(mr_wet.outputs["Result"], comb_dry.inputs[0])
+                links.new(mr_rad.outputs["Result"], comb_dry.inputs[1])
+                dry_fac = comb_dry.outputs["Value"]
             bc_in = bsdf.inputs["Base Color"]
-            darken = float(wet_cfg.get("darken", 0.42))
+            darken = float(wet_cfg.get("darken", 0.30))
             if bc_in.is_linked:
                 orig_bc_sock = bc_in.links[0].from_socket
                 dark_sock = _make_color_multiply(nodes, links, orig_bc_sock, darken)
@@ -752,7 +808,7 @@ def _apply_materials(manifest, unit_scale):
                 dry_c = list(bc_in.default_value[:3])
                 wet_c = [c * darken for c in dry_c]
                 links.new(_make_color_mix(nodes, links, dry_fac, wet_c, dry_c), bc_in)
-            wet_r = float(wet_cfg.get("wet_roughness", 0.05))
+            wet_r = float(wet_cfg.get("wet_roughness", 0.24))
             r_in = bsdf.inputs["Roughness"]
             if r_in.is_linked:
                 orig_r_sock = r_in.links[0].from_socket
@@ -767,9 +823,14 @@ def _apply_materials(manifest, unit_scale):
                     pass
             else:
                 links.new(_make_scalar_mix(nodes, links, dry_fac, wet_r, float(r_in.default_value)), r_in)
+            wet_coat = float(wet_cfg.get("wet_coat", 0.22))
+            wet_coat_r = float(wet_cfg.get("wet_coat_roughness", 0.18))
             coat_sock = bsdf.inputs.get("Coat Weight") or bsdf.inputs.get("Clearcoat")
             if coat_sock is not None:
-                links.new(_make_scalar_mix(nodes, links, dry_fac, 0.75, 0.0), coat_sock)
+                links.new(_make_scalar_mix(nodes, links, dry_fac, wet_coat, 0.0), coat_sock)
+            coat_r_sock = bsdf.inputs.get("Coat Roughness") or bsdf.inputs.get("Clearcoat Roughness")
+            if coat_r_sock is not None:
+                coat_r_sock.default_value = wet_coat_r
 
         if pmask_cfg:
             geo = nodes.new("ShaderNodeNewGeometry")
@@ -865,6 +926,61 @@ def _group_root_bounds_xy(root_obj):
     return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
 
 
+_HELPER_TOKENS = (
+    "geometry_nodes",
+    "geonodes",
+    "twig",
+    "branch",
+    "needle",
+    "trunk",
+    "leaf",
+    "leaves",
+    "collider",
+    "proxy",
+    "preview",
+    "shaderball",
+)
+_LOD_LOW_RE = re.compile(r"_lod[1-9]\\b", re.I)
+
+
+def _is_helper_or_low_lod(name):
+    low = name.lower()
+    return bool(_LOD_LOW_RE.search(low)) or any(tok in low for tok in _HELPER_TOKENS)
+
+
+def _select_blend_collection(col_names, base_stem):
+    base_low = base_stem.lower()
+    exact_lod0 = f"{base_low}_lod0"
+    for nm in col_names:
+        if nm.lower() == exact_lod0:
+            return nm
+    for nm in col_names:
+        low = nm.lower()
+        if low.endswith("_lod0") and not any(tok in low for tok in _HELPER_TOKENS):
+            return nm
+    for nm in col_names:
+        if nm.lower() == base_low:
+            return nm
+    return None
+
+
+def _collect_col_objects(col, seen):
+    out = []
+    if col is None or col.name in seen:
+        return out
+    seen.add(col.name)
+    for o in col.objects:
+        if o is not None and not _is_helper_or_low_lod(o.name):
+            out.append(o)
+    child_cols = [cc for cc in col.children if cc is not None]
+    keep_children = [cc for cc in child_cols if not _is_helper_or_low_lod(cc.name)]
+    if not keep_children and not out and child_cols:
+        keep_children = child_cols
+    for cc in keep_children:
+        out.extend(_collect_col_objects(cc, seen))
+    return out
+
+
 def _load_asset_variants(asset_path_str, proto_root_col):
     asset_path = Path(asset_path_str)
     if not asset_path.is_file():
@@ -872,27 +988,58 @@ def _load_asset_variants(asset_path_str, proto_root_col):
     before_objs = set(o.name for o in bpy.data.objects)
     before_imgs = set(i.name for i in bpy.data.images)
     ext = asset_path.suffix.lower()
+    loaded_objs = []
     if ext == ".blend":
+        base_stem = re.sub(r"_(?:1|2|4|8|16)k$", "", asset_path.stem, flags=re.I)
+        chosen_col = None
         with bpy.data.libraries.load(str(asset_path), link=False) as (data_from, data_to):
-            data_to.objects = list(data_from.objects)
-        loaded_objs = []
-        for o in data_to.objects:
-            if o is None:
-                continue
-            if o.type in ("CAMERA", "LIGHT"):
-                bpy.data.objects.remove(o, do_unlink=True)
-                continue
-            loaded_objs.append(o)
-            if o.name not in proto_root_col.objects:
-                proto_root_col.objects.link(o)
+            col_names = list(data_from.collections)
+            chosen_name = _select_blend_collection(col_names, base_stem)
+            if chosen_name is not None:
+                data_to.collections = [chosen_name]
+        if chosen_name is not None and data_to.collections:
+            chosen_col = data_to.collections[0]
+            seen_obj = set()
+            for o in _collect_col_objects(chosen_col, set()):
+                if o is None or o.name in seen_obj:
+                    continue
+                seen_obj.add(o.name)
+                if o.type in ("CAMERA", "LIGHT"):
+                    bpy.data.objects.remove(o, do_unlink=True)
+                    continue
+                if getattr(o, "hide_render", False):
+                    continue
+                loaded_objs.append(o)
+                if o.name not in proto_root_col.objects:
+                    proto_root_col.objects.link(o)
+
+        # Fallback if no hero collection matched or it yielded zero mesh objects.
+        if not any(o.type == "MESH" for o in loaded_objs):
+            loaded_objs = []
+            with bpy.data.libraries.load(str(asset_path), link=False) as (data_from, data_to):
+                cand_names = [nm for nm in data_from.objects if not _LOD_LOW_RE.search(nm.lower())]
+                non_helper = [nm for nm in cand_names if not any(tok in nm.lower() for tok in _HELPER_TOKENS)]
+                data_to.objects = non_helper if non_helper else cand_names
+            for o in data_to.objects:
+                if o is None:
+                    continue
+                if o.type in ("CAMERA", "LIGHT"):
+                    bpy.data.objects.remove(o, do_unlink=True)
+                    continue
+                if getattr(o, "hide_render", False):
+                    continue
+                loaded_objs.append(o)
+                if o.name not in proto_root_col.objects:
+                    proto_root_col.objects.link(o)
     elif ext in (".gltf", ".glb"):
         bpy.ops.import_scene.gltf(filepath=str(asset_path))
-        loaded_objs = []
         for o in list(bpy.data.objects):
             if o.name in before_objs:
                 continue
             if o.type in ("CAMERA", "LIGHT"):
                 bpy.data.objects.remove(o, do_unlink=True)
+                continue
+            if getattr(o, "hide_render", False):
                 continue
             loaded_objs.append(o)
     else:
@@ -910,20 +1057,36 @@ def _load_asset_variants(asset_path_str, proto_root_col):
     if not mesh_roots:
         return []
 
-    # Split multi-variant Poly Haven packs (disjoint XY roots) into individual prototype collections.
+    # Split multi-variant Poly Haven packs by root world-origin separation
+    # (falls back to bbox-center distance when origins coincide).
     split_variants = False
     if len(mesh_roots) > 1:
-        disjoint = True
+        origins_sep = True
         for i in range(len(mesh_roots)):
-            ax0, ax1, ay0, ay1, _, _ = mesh_roots[i][1]
+            ti = mesh_roots[i][0].matrix_world.translation
             for j in range(i + 1, len(mesh_roots)):
-                bx0, bx1, by0, by1, _, _ = mesh_roots[j][1]
-                if not (ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0):
-                    disjoint = False
+                tj = mesh_roots[j][0].matrix_world.translation
+                if math.hypot(ti.x - tj.x, ti.y - tj.y) <= 0.08:
+                    origins_sep = False
                     break
-            if not disjoint:
+            if not origins_sep:
                 break
-        split_variants = disjoint
+        if origins_sep:
+            split_variants = True
+        else:
+            centers_sep = True
+            for i in range(len(mesh_roots)):
+                bi = mesh_roots[i][1]
+                cix, ciy = 0.5 * (bi[0] + bi[1]), 0.5 * (bi[2] + bi[3])
+                for j in range(i + 1, len(mesh_roots)):
+                    bj = mesh_roots[j][1]
+                    cjx, cjy = 0.5 * (bj[0] + bj[1]), 0.5 * (bj[2] + bj[3])
+                    if math.hypot(cix - cjx, ciy - cjy) <= 0.08:
+                        centers_sep = False
+                        break
+                if not centers_sep:
+                    break
+            split_variants = centers_sep
 
     groups = [[item] for item in mesh_roots] if split_variants else [mesh_roots]
     variant_cols = []
@@ -935,7 +1098,14 @@ def _load_asset_variants(asset_path_str, proto_root_col):
         gy0 = min(b[2] for _, b in grp)
         gy1 = max(b[3] for _, b in grp)
         gz0 = min(b[4] for _, b in grp)
-        shift = Vector((-0.5 * (gx0 + gx1), -0.5 * (gy0 + gy1), -gz0))
+        if len(grp) == 1:
+            r0 = grp[0][0]
+            tx, ty = r0.matrix_world.translation.x, r0.matrix_world.translation.y
+            ox = tx if gx0 <= tx <= gx1 else 0.5 * (gx0 + gx1)
+            oy = ty if gy0 <= ty <= gy1 else 0.5 * (gy0 + gy1)
+            shift = Vector((-ox, -oy, -gz0))
+        else:
+            shift = Vector((-0.5 * (gx0 + gx1), -0.5 * (gy0 + gy1), -gz0))
         for r, _ in grp:
             r.location = r.location + shift
             stack = [r]

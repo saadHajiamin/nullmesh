@@ -434,8 +434,12 @@ def add_puddles(
             wet_map[pn] = {
                 "water_level": water_z,
                 "wet_band": wet_w,
-                "darken": 0.42,
-                "wet_roughness": 0.05,
+                "basin_center": [cx, cy],
+                "basin_radius": rad,
+                "darken": 0.30,
+                "wet_roughness": 0.24,
+                "wet_coat": 0.22,
+                "wet_coat_roughness": 0.18,
             }
         extra["shoreline_wetness"] = wet_map
         _save_extra(ctx.scene, extra)

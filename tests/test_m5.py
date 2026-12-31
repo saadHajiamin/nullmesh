@@ -440,7 +440,7 @@ def test_packaging_metadata_and_manifest_count():
     assert "nullmesh-mcp" in proj["scripts"]
     assert "nullmesh" in proj["scripts"]
 
-    # Exactly 261 pack commands across all 27 lazy-loaded packs (+ 39 core = 300 total).
+    # Exactly 263 pack commands across all 27 lazy-loaded packs (+ 39 core = 302 total).
     pack_counts = {
         "primitives": 5,
         "modeling": 10,
@@ -455,7 +455,7 @@ def test_packaging_metadata_and_manifest_count():
         "camera_post": 8,
         "diagnostics": 7,
         "vision": 8,
-        "nature": 11,
+        "nature": 12,
         "organic": 10,
         "physics": 10,
         "animation": 4,
@@ -464,7 +464,7 @@ def test_packaging_metadata_and_manifest_count():
         "pipeline": 11,
         "curves": 10,
         "mesh_ops": 10,
-        "assets_uv": 10,
+        "assets_uv": 11,
         "spatial": 10,
         "scene_graph": 9,
         "timeline": 10,
@@ -475,4 +475,4 @@ def test_packaging_metadata_and_manifest_count():
     for pack, expected in pack_counts.items():
         actual = sum(1 for p in PACKS.values() if p == pack)
         assert actual == expected, f"pack {pack}: expected {expected}, got {actual}"
-    assert len(PACKS) == 261
+    assert len(PACKS) == 263

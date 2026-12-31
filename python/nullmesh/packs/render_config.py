@@ -162,8 +162,8 @@ def _import_geometry(bundle_dir, manifest):
 
 def _scene_bounds():
     xs, ys, zs = [], [], []
-    for obj in bpy.data.objects:
-        if obj.type != "MESH" or not obj.bound_box:
+    for obj in bpy.context.scene.objects:
+        if obj.type != "MESH" or obj.name == "NullMeshFogDomain" or not obj.bound_box:
             continue
         for corner in obj.bound_box:
             wc = obj.matrix_world @ Vector(corner)
@@ -212,10 +212,33 @@ def _apply_render_settings(scene, manifest, engine_override=None, samples_overri
         scene.render.engine = "BLENDER_EEVEE" if "BLENDER_EEVEE" in items else "BLENDER_EEVEE_NEXT"
     else:
         scene.render.engine = "CYCLES"
-        scene.cycles.samples = int(samples_override if samples_override is not None else rc.get("samples", 32))
+        scene.cycles.samples = int(samples_override if samples_override is not None else rc.get("samples", 64))
         scene.cycles.use_denoising = bool(rc.get("denoiser", True))
-        if hasattr(scene.cycles, "max_bounces"):
-            scene.cycles.max_bounces = 8
+        if hasattr(scene.cycles, "denoiser"):
+            try:
+                scene.cycles.denoiser = "OPENIMAGEDENOISE"
+            except Exception:
+                pass
+        if hasattr(scene.cycles, "denoising_input_passes"):
+            try:
+                scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+            except Exception:
+                pass
+        if hasattr(scene.cycles, "use_adaptive_sampling"):
+            scene.cycles.use_adaptive_sampling = True
+        if hasattr(scene.cycles, "adaptive_threshold"):
+            scene.cycles.adaptive_threshold = 0.02
+        for attr, val in (
+            ("max_bounces", 8),
+            ("diffuse_bounces", 3),
+            ("glossy_bounces", 4),
+            ("transmission_bounces", 6),
+            ("transparent_max_bounces", 12),
+            ("volume_bounces", 0),
+            ("volume_step_rate", 1.5),
+        ):
+            if hasattr(scene.cycles, attr):
+                setattr(scene.cycles, attr, val)
     scene.render.resolution_x = int(rc.get("width", 1920))
     scene.render.resolution_y = int(rc.get("height", 1080))
     scene.render.resolution_percentage = 100
@@ -266,8 +289,8 @@ def _apply_world_and_cm(scene, manifest):
         sep = nodes.new("ShaderNodeSeparateXYZ")
         mr = nodes.new("ShaderNodeMapRange")
         mr.clamp = True
-        mr.inputs["From Min"].default_value = 0.0
-        mr.inputs["From Max"].default_value = 0.65
+        mr.inputs["From Min"].default_value = -0.12
+        mr.inputs["From Max"].default_value = 0.45
         mr.inputs["To Min"].default_value = 0.0
         mr.inputs["To Max"].default_value = 1.0
         links.new(tc.outputs["Generated"], sep.inputs["Vector"])
@@ -306,6 +329,62 @@ def _apply_world_and_cm(scene, manifest):
         scene.view_settings.gamma = float(cm["gamma"])
 
 
+def _apply_fog(scene, manifest, unit_scale):
+    fog = (manifest.get("lookdev") or {}).get("fog") or {}
+    if not fog.get("enabled"):
+        return
+    density = float(fog.get("density", 0.015))
+    if density <= 1e-6:
+        return
+    center, radius = _scene_bounds()
+    min_z = center.z - radius * 0.5
+    for obj in scene.objects:
+        if obj.type == "MESH" and obj.name != "NullMeshFogDomain" and obj.bound_box:
+            for c in obj.bound_box:
+                min_z = min(min_z, (obj.matrix_world @ Vector(c)).z)
+    span_xy = max(radius * 2.5, 42.0)
+    height = 18.0
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(center.x, center.y, min_z - 1.0 + height * 0.5))
+    fog_obj = bpy.context.active_object
+    fog_obj.name = "NullMeshFogDomain"
+    fog_obj.scale = (span_xy, span_xy, height)
+    fog_obj.display_type = "WIRE"
+    if hasattr(fog_obj, "visible_shadow"):
+        fog_obj.visible_shadow = False
+
+    mat = bpy.data.materials.new(name="NullMeshFogMat")
+    _enable_nodes(mat)
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+    out = nodes.new("ShaderNodeOutputMaterial")
+    vs = nodes.new("ShaderNodeVolumeScatter")
+    fc = fog.get("color") or [0.7, 0.78, 0.9]
+    vs.inputs["Color"].default_value = (float(fc[0]), float(fc[1]), float(fc[2]), 1.0)
+    aniso = max(0.0, min(0.85, float(fog.get("anisotropy", 0.35))))
+    vs.inputs["Anisotropy"].default_value = aniso
+
+    falloff = max(0.0, float(fog.get("height_falloff", 0.25)))
+    base_h = fog.get("base_height")
+    z0 = float(base_h) * unit_scale if base_h is not None else min_z
+    if falloff > 1e-4:
+        geo = nodes.new("ShaderNodeNewGeometry")
+        sep = nodes.new("ShaderNodeSeparateXYZ")
+        mr = nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = z0
+        mr.inputs["From Max"].default_value = z0 + max(2.5, min(height, 1.0 / max(falloff * 0.4, 0.06)))
+        mr.inputs["To Min"].default_value = density
+        mr.inputs["To Max"].default_value = 0.0
+        links.new(geo.outputs["Position"], sep.inputs["Vector"])
+        links.new(sep.outputs["Z"], mr.inputs["Value"])
+        links.new(mr.outputs["Result"], vs.inputs["Density"])
+    else:
+        vs.inputs["Density"].default_value = density
+    links.new(vs.outputs["Volume"], out.inputs["Volume"])
+    fog_obj.data.materials.append(mat)
+
+
 def _apply_part_flags(manifest):
     for pinfo in manifest.get("parts") or []:
         pname = pinfo.get("name", "")
@@ -327,25 +406,117 @@ def _apply_part_flags(manifest):
             obj.is_holdout = True
 
 
-def _apply_materials(manifest):
+def _load_image(path_str, non_color=False):
+    img = bpy.data.images.load(str(path_str), check_existing=True)
+    try:
+        img.colorspace_settings.name = "Non-Color" if non_color else "sRGB"
+    except Exception:
+        pass
+    return img
+
+
+def _make_scalar_mix(nodes, links, fac_socket, val_a, val_b):
+    try:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "FLOAT"
+        mix.inputs[2].default_value = float(val_a)
+        mix.inputs[3].default_value = float(val_b)
+        links.new(fac_socket, mix.inputs[0])
+        return mix.outputs[0]
+    except Exception:
+        mr = nodes.new("ShaderNodeMapRange")
+        mr.clamp = True
+        mr.inputs["From Min"].default_value = 0.0
+        mr.inputs["From Max"].default_value = 1.0
+        mr.inputs["To Min"].default_value = float(val_a)
+        mr.inputs["To Max"].default_value = float(val_b)
+        links.new(fac_socket, mr.inputs["Value"])
+        return mr.outputs["Result"]
+
+
+def _make_color_multiply(nodes, links, col_socket, factor_val):
+    try:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        mix.inputs[0].default_value = 1.0
+        links.new(col_socket, mix.inputs[6])
+        mix.inputs[7].default_value = (float(factor_val), float(factor_val), float(factor_val), 1.0)
+        return mix.outputs[2]
+    except Exception:
+        mix = nodes.new("ShaderNodeMixRGB")
+        mix.blend_type = "MULTIPLY"
+        mix.inputs[0].default_value = 1.0
+        links.new(col_socket, mix.inputs[1])
+        mix.inputs[2].default_value = (float(factor_val), float(factor_val), float(factor_val), 1.0)
+        return mix.outputs[0]
+
+
+def _make_color_lerp_sockets(nodes, links, fac_socket, sock_a, sock_b):
+    try:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        links.new(fac_socket, mix.inputs[0])
+        links.new(sock_a, mix.inputs[6])
+        links.new(sock_b, mix.inputs[7])
+        return mix.outputs[2]
+    except Exception:
+        mix = nodes.new("ShaderNodeMixRGB")
+        links.new(fac_socket, mix.inputs[0])
+        links.new(sock_a, mix.inputs[1])
+        links.new(sock_b, mix.inputs[2])
+        return mix.outputs[0]
+
+
+def _lookup_part_entry(mapping, obj_name):
+    val = mapping.get(obj_name) or mapping.get(obj_name.replace(".", "_"))
+    if val is None:
+        stripped = re.sub(r"\\.\\d{3}$", "", obj_name)
+        val = mapping.get(stripped) or mapping.get(stripped.replace(".", "_"))
+    return val
+
+
+def _apply_materials(manifest, unit_scale):
     mat_map = {}
+    info_map = {}
     for pinfo in manifest.get("parts") or []:
         pname = pinfo.get("name", "")
+        info_map[pname] = pinfo
+        info_map[pname.replace(".", "_")] = pinfo
         mat_cfg = pinfo.get("material")
-        if not isinstance(mat_cfg, dict):
-            continue
-        mat_map[pname] = mat_cfg
-        mat_map[pname.replace(".", "_")] = mat_cfg
+        if isinstance(mat_cfg, dict):
+            mat_map[pname] = mat_cfg
+            mat_map[pname.replace(".", "_")] = mat_cfg
+
+    pbr_raw = manifest.get("pbr_textures") or {}
+    pbr_map = {}
+    for k, v in pbr_raw.items():
+        pbr_map[k] = v
+        pbr_map[k.replace(".", "_")] = v
+
+    wet_raw = manifest.get("shoreline_wetness") or {}
+    wet_map = {}
+    for k, v in wet_raw.items():
+        wet_map[k] = v
+        wet_map[k.replace(".", "_")] = v
+
+    pmask_raw = manifest.get("puddle_masks") or {}
+    pmask_map = {}
+    for k, v in pmask_raw.items():
+        pmask_map[k] = v
+        pmask_map[k.replace(".", "_")] = v
 
     for obj in bpy.data.objects:
-        if obj.type != "MESH":
+        if obj.type != "MESH" or obj.name == "NullMeshFogDomain":
             continue
-        mat_cfg = mat_map.get(obj.name) or mat_map.get(obj.name.replace(".", "_"))
-        if mat_cfg is None:
-            stripped = re.sub(r"\\.\\d{3}$", "", obj.name)
-            mat_cfg = mat_map.get(stripped) or mat_map.get(stripped.replace(".", "_"))
-        if mat_cfg is None:
+        mat_cfg = _lookup_part_entry(mat_map, obj.name)
+        pinfo = _lookup_part_entry(info_map, obj.name) or {}
+        pbr_cfg = _lookup_part_entry(pbr_map, obj.name)
+        wet_cfg = _lookup_part_entry(wet_map, obj.name)
+        pmask_cfg = _lookup_part_entry(pmask_map, obj.name)
+        if mat_cfg is None and pbr_cfg is None and wet_cfg is None and pmask_cfg is None:
             continue
+        mat_cfg = mat_cfg or {}
 
         if obj.data.materials and obj.data.materials[0] is not None:
             mat = obj.data.materials[0].copy()
@@ -370,11 +541,14 @@ def _apply_materials(manifest):
         bc = mat_cfg.get("base_color") or [0.7, 0.7, 0.7]
         sc = mat_cfg.get("secondary_color") or [0.25, 0.27, 0.3]
         rough = float(mat_cfg.get("roughness", 0.5))
+        opacity = float(mat_cfg.get("opacity", 1.0))
+        tags = set(pinfo.get("tags") or [])
+        role = str(mat_cfg.get("role") or "Solid")
         _set_socket(bsdf, ["Base Color"], (float(bc[0]), float(bc[1]), float(bc[2]), 1.0))
         _set_socket(bsdf, ["Metallic"], float(mat_cfg.get("metallic", 0.0)))
         _set_socket(bsdf, ["Roughness"], rough)
         _set_socket(bsdf, ["IOR"], float(mat_cfg.get("ior", 1.5)))
-        _set_socket(bsdf, ["Alpha"], float(mat_cfg.get("opacity", 1.0)))
+        _set_socket(bsdf, ["Alpha"], opacity)
 
         em_str = float(mat_cfg.get("emissive_strength", 0.0))
         if em_str > 0.0:
@@ -388,8 +562,73 @@ def _apply_materials(manifest):
 
         shader_mode = str(mat_cfg.get("shader_mode") or "pbr").lower()
         s_scale = float(mat_cfg.get("shader_scale", 1.0) or 1.0)
-        if shader_mode == "brick_wall":
+
+        if pbr_cfg:
             tc = nodes.new("ShaderNodeTexCoord")
+            mp = nodes.new("ShaderNodeMapping")
+            uv_sc = pbr_cfg.get("uv_scale") or [1.0, 1.0]
+            mp.inputs["Scale"].default_value = (float(uv_sc[0]), float(uv_sc[1]), 1.0)
+            uv_out = tc.outputs["UV"] if (obj.data.uv_layers and len(obj.data.uv_layers) > 0) else tc.outputs["Generated"]
+            links.new(uv_out, mp.inputs["Vector"])
+            albedo_p = pbr_cfg.get("albedo")
+            ao_p = pbr_cfg.get("ao")
+            if albedo_p and Path(str(albedo_p)).is_file():
+                tex_a = nodes.new("ShaderNodeTexImage")
+                tex_a.image = _load_image(albedo_p, non_color=False)
+                links.new(mp.outputs["Vector"], tex_a.inputs["Vector"])
+                if ao_p and Path(str(ao_p)).is_file():
+                    tex_ao = nodes.new("ShaderNodeTexImage")
+                    tex_ao.image = _load_image(ao_p, non_color=True)
+                    links.new(mp.outputs["Vector"], tex_ao.inputs["Vector"])
+                    try:
+                        mx = nodes.new("ShaderNodeMix")
+                        mx.data_type = "RGBA"
+                        mx.blend_type = "MULTIPLY"
+                        mx.inputs[0].default_value = 0.7
+                        links.new(tex_a.outputs["Color"], mx.inputs[6])
+                        links.new(tex_ao.outputs["Color"], mx.inputs[7])
+                        links.new(mx.outputs[2], bsdf.inputs["Base Color"])
+                    except Exception:
+                        links.new(tex_a.outputs["Color"], bsdf.inputs["Base Color"])
+                else:
+                    links.new(tex_a.outputs["Color"], bsdf.inputs["Base Color"])
+            rough_p = pbr_cfg.get("roughness")
+            if rough_p and Path(str(rough_p)).is_file():
+                tex_r = nodes.new("ShaderNodeTexImage")
+                tex_r.image = _load_image(rough_p, non_color=True)
+                links.new(mp.outputs["Vector"], tex_r.inputs["Vector"])
+                links.new(tex_r.outputs["Color"], bsdf.inputs["Roughness"])
+            norm_p = pbr_cfg.get("normal")
+            if norm_p and Path(str(norm_p)).is_file() and bsdf.inputs.get("Normal") is not None:
+                tex_n = nodes.new("ShaderNodeTexImage")
+                tex_n.image = _load_image(norm_p, non_color=True)
+                links.new(mp.outputs["Vector"], tex_n.inputs["Vector"])
+                nm = nodes.new("ShaderNodeNormalMap")
+                nm.inputs["Strength"].default_value = float(pbr_cfg.get("normal_strength", 1.0))
+                links.new(tex_n.outputs["Color"], nm.inputs["Color"])
+                links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+            disp_p = pbr_cfg.get("displacement")
+            disp_str = float(pbr_cfg.get("displacement_strength", 0.0))
+            if disp_p and Path(str(disp_p)).is_file() and disp_str > 0.0:
+                tex_d = nodes.new("ShaderNodeTexImage")
+                tex_d.image = _load_image(disp_p, non_color=True)
+                links.new(mp.outputs["Vector"], tex_d.inputs["Vector"])
+                dp = nodes.new("ShaderNodeDisplacement")
+                dp.inputs["Midlevel"].default_value = 0.5
+                dp.inputs["Scale"].default_value = disp_str
+                links.new(tex_d.outputs["Color"], dp.inputs["Height"])
+                links.new(dp.outputs["Displacement"], out.inputs["Displacement"])
+                if hasattr(mat, "displacement_method"):
+                    try:
+                        mat.displacement_method = "BUMP"
+                    except Exception:
+                        pass
+        elif shader_mode == "brick_wall":
+            tc = nodes.new("ShaderNodeTexCoord")
+            sep = nodes.new("ShaderNodeSeparateXYZ")
+            add_xy = nodes.new("ShaderNodeMath")
+            add_xy.operation = "ADD"
+            comb = nodes.new("ShaderNodeCombineXYZ")
             brick = nodes.new("ShaderNodeTexBrick")
             brick.inputs["Scale"].default_value = 5.0 * s_scale
             brick.inputs["Color1"].default_value = (float(bc[0]), float(bc[1]), float(bc[2]), 1.0)
@@ -397,10 +636,45 @@ def _apply_materials(manifest):
             brick.inputs["Mortar"].default_value = (float(sc[0]), float(sc[1]), float(sc[2]), 1.0)
             bump = nodes.new("ShaderNodeBump")
             bump.inputs["Strength"].default_value = 0.25
-            links.new(tc.outputs["Object"], brick.inputs["Vector"])
+            links.new(tc.outputs["Object"], sep.inputs["Vector"])
+            links.new(sep.outputs["X"], add_xy.inputs[0])
+            links.new(sep.outputs["Y"], add_xy.inputs[1])
+            links.new(add_xy.outputs["Value"], comb.inputs["X"])
+            links.new(sep.outputs["Z"], comb.inputs["Y"])
+            links.new(comb.outputs["Vector"], brick.inputs["Vector"])
             links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
             links.new(brick.outputs["Fac"], bump.inputs["Height"])
             if bsdf.inputs.get("Normal") is not None:
+                links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        elif shader_mode == "water" or "water" in tags:
+            s_params = mat_cfg.get("shader_params") or [0.02, 0.0, 0.0, 0.0]
+            rip = max(0.0, float(s_params[0]))
+            _set_socket(bsdf, ["Base Color"], (0.03, 0.055, 0.05, 1.0))
+            _set_socket(bsdf, ["Roughness"], 0.012)
+            _set_socket(bsdf, ["IOR"], 1.333)
+            _set_socket(bsdf, ["Transmission Weight", "Transmission"], 0.78)
+            _set_socket(bsdf, ["Coat Weight", "Clearcoat"], 1.0)
+            _set_socket(bsdf, ["Coat IOR"], 1.333)
+            _set_socket(bsdf, ["Coat Roughness", "Clearcoat Roughness"], 0.008)
+            if rip > 1e-5 and bsdf.inputs.get("Normal") is not None:
+                tc = nodes.new("ShaderNodeTexCoord")
+                n1 = nodes.new("ShaderNodeTexNoise")
+                n1.inputs["Scale"].default_value = 8.0 * s_scale
+                if "Detail" in n1.inputs:
+                    n1.inputs["Detail"].default_value = 4.0
+                n2 = nodes.new("ShaderNodeTexNoise")
+                n2.inputs["Scale"].default_value = 28.0 * s_scale
+                if "Detail" in n2.inputs:
+                    n2.inputs["Detail"].default_value = 3.0
+                madd = nodes.new("ShaderNodeMath")
+                madd.operation = "ADD"
+                bump = nodes.new("ShaderNodeBump")
+                bump.inputs["Strength"].default_value = rip
+                links.new(tc.outputs["Object"], n1.inputs["Vector"])
+                links.new(tc.outputs["Object"], n2.inputs["Vector"])
+                links.new(n1.outputs["Fac"], madd.inputs[0])
+                links.new(n2.outputs["Fac"], madd.inputs[1])
+                links.new(madd.outputs["Value"], bump.inputs["Height"])
                 links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
         elif shader_mode == "wet_asphalt":
             tc = nodes.new("ShaderNodeTexCoord")
@@ -439,6 +713,289 @@ def _apply_materials(manifest):
             if bsdf.inputs.get("Normal") is not None:
                 links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
+        if wet_cfg:
+            geo = nodes.new("ShaderNodeNewGeometry")
+            sep_z = nodes.new("ShaderNodeSeparateXYZ")
+            noise_b = nodes.new("ShaderNodeTexNoise")
+            noise_b.inputs["Scale"].default_value = 2.5
+            links.new(geo.outputs["Position"], sep_z.inputs["Vector"])
+            links.new(geo.outputs["Position"], noise_b.inputs["Vector"])
+            nb_mr = nodes.new("ShaderNodeMapRange")
+            nb_mr.inputs["From Min"].default_value = 0.0
+            nb_mr.inputs["From Max"].default_value = 1.0
+            nb_mr.inputs["To Min"].default_value = -0.06
+            nb_mr.inputs["To Max"].default_value = 0.06
+            links.new(noise_b.outputs["Fac"], nb_mr.inputs["Value"])
+            z_add = nodes.new("ShaderNodeMath")
+            z_add.operation = "ADD"
+            links.new(sep_z.outputs["Z"], z_add.inputs[0])
+            links.new(nb_mr.outputs["Result"], z_add.inputs[1])
+            wl = float(wet_cfg.get("water_level", 0.0)) * unit_scale
+            wb = float(wet_cfg.get("wet_band", 0.5)) * unit_scale
+            mr_wet = nodes.new("ShaderNodeMapRange")
+            mr_wet.clamp = True
+            mr_wet.inputs["From Min"].default_value = wl - 0.04 * unit_scale
+            mr_wet.inputs["From Max"].default_value = wl + wb
+            mr_wet.inputs["To Min"].default_value = 0.0
+            mr_wet.inputs["To Max"].default_value = 1.0
+            links.new(z_add.outputs["Value"], mr_wet.inputs["Value"])
+            # 0.0 = wet shoreline, 1.0 = dry ground
+            dry_fac = mr_wet.outputs["Result"]
+            bc_in = bsdf.inputs["Base Color"]
+            darken = float(wet_cfg.get("darken", 0.42))
+            if bc_in.is_linked:
+                orig_bc_sock = bc_in.links[0].from_socket
+                dark_sock = _make_color_multiply(nodes, links, orig_bc_sock, darken)
+                blended = _make_color_lerp_sockets(nodes, links, dry_fac, dark_sock, orig_bc_sock)
+                links.new(blended, bc_in)
+            else:
+                dry_c = list(bc_in.default_value[:3])
+                wet_c = [c * darken for c in dry_c]
+                links.new(_make_color_mix(nodes, links, dry_fac, wet_c, dry_c), bc_in)
+            wet_r = float(wet_cfg.get("wet_roughness", 0.05))
+            r_in = bsdf.inputs["Roughness"]
+            if r_in.is_linked:
+                orig_r_sock = r_in.links[0].from_socket
+                try:
+                    mx_r = nodes.new("ShaderNodeMix")
+                    mx_r.data_type = "FLOAT"
+                    links.new(dry_fac, mx_r.inputs[0])
+                    mx_r.inputs[2].default_value = wet_r
+                    links.new(orig_r_sock, mx_r.inputs[3])
+                    links.new(mx_r.outputs[0], r_in)
+                except Exception:
+                    pass
+            else:
+                links.new(_make_scalar_mix(nodes, links, dry_fac, wet_r, float(r_in.default_value)), r_in)
+            coat_sock = bsdf.inputs.get("Coat Weight") or bsdf.inputs.get("Clearcoat")
+            if coat_sock is not None:
+                links.new(_make_scalar_mix(nodes, links, dry_fac, 0.75, 0.0), coat_sock)
+
+        if pmask_cfg:
+            geo = nodes.new("ShaderNodeNewGeometry")
+            p_noise = nodes.new("ShaderNodeTexNoise")
+            p_noise.inputs["Scale"].default_value = float(pmask_cfg.get("scale", 1.6))
+            if "Detail" in p_noise.inputs:
+                p_noise.inputs["Detail"].default_value = 6.0
+            links.new(geo.outputs["Position"], p_noise.inputs["Vector"])
+            cov = max(0.05, min(0.95, float(pmask_cfg.get("coverage", 0.4))))
+            thr = 1.0 - cov
+            p_mr = nodes.new("ShaderNodeMapRange")
+            p_mr.clamp = True
+            p_mr.inputs["From Min"].default_value = max(0.0, thr - 0.08)
+            p_mr.inputs["From Max"].default_value = min(1.0, thr + 0.04)
+            p_mr.inputs["To Min"].default_value = 0.0
+            p_mr.inputs["To Max"].default_value = 1.0
+            links.new(p_noise.outputs["Fac"], p_mr.inputs["Value"])
+            # 1.0 inside puddle mask, 0.0 outside
+            in_puddle = p_mr.outputs["Result"]
+            bc_in = bsdf.inputs["Base Color"]
+            p_dark = float(pmask_cfg.get("darken", 0.55))
+            if bc_in.is_linked:
+                orig_bc = bc_in.links[0].from_socket
+                dark_bc = _make_color_multiply(nodes, links, orig_bc, p_dark)
+                links.new(_make_color_lerp_sockets(nodes, links, in_puddle, orig_bc, dark_bc), bc_in)
+            else:
+                dry_c = list(bc_in.default_value[:3])
+                wet_c = [c * p_dark for c in dry_c]
+                links.new(_make_color_mix(nodes, links, in_puddle, dry_c, wet_c), bc_in)
+            r_in = bsdf.inputs["Roughness"]
+            r_val = float(pmask_cfg.get("roughness", 0.02))
+            if r_in.is_linked:
+                orig_r = r_in.links[0].from_socket
+                try:
+                    mx_r = nodes.new("ShaderNodeMix")
+                    mx_r.data_type = "FLOAT"
+                    links.new(in_puddle, mx_r.inputs[0])
+                    links.new(orig_r, mx_r.inputs[2])
+                    mx_r.inputs[3].default_value = r_val
+                    links.new(mx_r.outputs[0], r_in)
+                except Exception:
+                    pass
+            else:
+                links.new(_make_scalar_mix(nodes, links, in_puddle, float(r_in.default_value), r_val), r_in)
+            coat_sock = bsdf.inputs.get("Coat Weight") or bsdf.inputs.get("Clearcoat")
+            if coat_sock is not None:
+                links.new(_make_scalar_mix(nodes, links, in_puddle, 0.0, float(pmask_cfg.get("coat", 0.95))), coat_sock)
+
+        if "rain" in tags or (role.lower() == "fx" and opacity < 0.99):
+            if hasattr(obj, "visible_shadow"):
+                obj.visible_shadow = False
+            if "rain" in tags:
+                _set_socket(bsdf, ["Roughness"], 0.05)
+                _set_socket(bsdf, ["IOR"], 1.333)
+            transp = nodes.new("ShaderNodeBsdfTransparent")
+            mix_sh = nodes.new("ShaderNodeMixShader")
+            mix_sh.inputs["Fac"].default_value = max(0.02, min(0.98, opacity))
+            links.new(transp.outputs["BSDF"], mix_sh.inputs[1])
+            links.new(bsdf.outputs["BSDF"], mix_sh.inputs[2])
+            links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
+
+
+def _resolve_relative_images(asset_dir, before_names):
+    for img in bpy.data.images:
+        if img.name in before_names:
+            continue
+        fp = img.filepath or ""
+        if fp.startswith("//"):
+            rel = fp[2:].replace("\\\\", "/")
+            cand = (asset_dir / rel).resolve()
+            if cand.is_file():
+                img.filepath = str(cand)
+        elif fp and not Path(fp).is_absolute():
+            cand = (asset_dir / fp).resolve()
+            if cand.is_file():
+                img.filepath = str(cand)
+
+
+def _group_root_bounds_xy(root_obj):
+    xs, ys, zs = [], [], []
+    stack = [root_obj]
+    while stack:
+        cur = stack.pop()
+        stack.extend(cur.children)
+        if cur.type == "MESH" and cur.bound_box:
+            for c in cur.bound_box:
+                wc = cur.matrix_world @ Vector(c)
+                xs.append(wc.x)
+                ys.append(wc.y)
+                zs.append(wc.z)
+    if not xs:
+        return None
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def _load_asset_variants(asset_path_str, proto_root_col):
+    asset_path = Path(asset_path_str)
+    if not asset_path.is_file():
+        return []
+    before_objs = set(o.name for o in bpy.data.objects)
+    before_imgs = set(i.name for i in bpy.data.images)
+    ext = asset_path.suffix.lower()
+    if ext == ".blend":
+        with bpy.data.libraries.load(str(asset_path), link=False) as (data_from, data_to):
+            data_to.objects = list(data_from.objects)
+        loaded_objs = []
+        for o in data_to.objects:
+            if o is None:
+                continue
+            if o.type in ("CAMERA", "LIGHT"):
+                bpy.data.objects.remove(o, do_unlink=True)
+                continue
+            loaded_objs.append(o)
+            if o.name not in proto_root_col.objects:
+                proto_root_col.objects.link(o)
+    elif ext in (".gltf", ".glb"):
+        bpy.ops.import_scene.gltf(filepath=str(asset_path))
+        loaded_objs = []
+        for o in list(bpy.data.objects):
+            if o.name in before_objs:
+                continue
+            if o.type in ("CAMERA", "LIGHT"):
+                bpy.data.objects.remove(o, do_unlink=True)
+                continue
+            loaded_objs.append(o)
+    else:
+        return []
+
+    _resolve_relative_images(asset_path.parent, before_imgs)
+    bpy.context.view_layer.update()
+
+    roots = [o for o in loaded_objs if o.parent is None or o.parent not in loaded_objs]
+    mesh_roots = []
+    for r in roots:
+        b = _group_root_bounds_xy(r)
+        if b is not None:
+            mesh_roots.append((r, b))
+    if not mesh_roots:
+        return []
+
+    # Split multi-variant Poly Haven packs (disjoint XY roots) into individual prototype collections.
+    split_variants = False
+    if len(mesh_roots) > 1:
+        disjoint = True
+        for i in range(len(mesh_roots)):
+            ax0, ax1, ay0, ay1, _, _ = mesh_roots[i][1]
+            for j in range(i + 1, len(mesh_roots)):
+                bx0, bx1, by0, by1, _, _ = mesh_roots[j][1]
+                if not (ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0):
+                    disjoint = False
+                    break
+            if not disjoint:
+                break
+        split_variants = disjoint
+
+    groups = [[item] for item in mesh_roots] if split_variants else [mesh_roots]
+    variant_cols = []
+    for gi, grp in enumerate(groups):
+        vcol = bpy.data.collections.new(f"NM_Proto_{asset_path.stem}_{gi}")
+        proto_root_col.children.link(vcol)
+        gx0 = min(b[0] for _, b in grp)
+        gx1 = max(b[1] for _, b in grp)
+        gy0 = min(b[2] for _, b in grp)
+        gy1 = max(b[3] for _, b in grp)
+        gz0 = min(b[4] for _, b in grp)
+        shift = Vector((-0.5 * (gx0 + gx1), -0.5 * (gy0 + gy1), -gz0))
+        for r, _ in grp:
+            r.location = r.location + shift
+            stack = [r]
+            while stack:
+                cur = stack.pop()
+                stack.extend(cur.children)
+                for uc in list(cur.users_collection):
+                    uc.objects.unlink(cur)
+                vcol.objects.link(cur)
+        variant_cols.append(vcol)
+    return variant_cols
+
+
+def _apply_external_assets(scene, manifest, unit_scale):
+    scatters = manifest.get("asset_scatters") or []
+    if not scatters:
+        return
+    proto_root_col = bpy.data.collections.get("_NM_Prototypes")
+    if proto_root_col is None:
+        proto_root_col = bpy.data.collections.new("_NM_Prototypes")
+    if proto_root_col.name not in scene.collection.children:
+        scene.collection.children.link(proto_root_col)
+
+    loaded_cache = {}
+    for s_idx, sc in enumerate(scatters):
+        if not isinstance(sc, dict):
+            continue
+        asset_path = str(sc.get("asset_path") or "")
+        if not asset_path:
+            continue
+        if asset_path not in loaded_cache:
+            loaded_cache[asset_path] = _load_asset_variants(asset_path, proto_root_col)
+        variants = loaded_cache[asset_path]
+        if not variants:
+            continue
+        scatter_name = str(sc.get("name") or f"scatter_{s_idx}")
+        sc_col = bpy.data.collections.new(scatter_name)
+        scene.collection.children.link(sc_col)
+        for i_idx, item in enumerate(sc.get("instances") or []):
+            vcol = variants[int(item.get("variant", i_idx)) % len(variants)]
+            inst = bpy.data.objects.new(f"{scatter_name}_{i_idx}", None)
+            inst.instance_type = "COLLECTION"
+            inst.instance_collection = vcol
+            pos = item.get("position") or [0.0, 0.0, 0.0]
+            rot = item.get("rotation_deg") or [0.0, 0.0, 0.0]
+            scale_v = item.get("scale") or [1.0, 1.0, 1.0]
+            inst.location = (float(pos[0]) * unit_scale, float(pos[1]) * unit_scale, float(pos[2]) * unit_scale)
+            inst.rotation_euler = (math.radians(float(rot[0])), math.radians(float(rot[1])), math.radians(float(rot[2])))
+            if isinstance(scale_v, (list, tuple)):
+                inst.scale = (float(scale_v[0]), float(scale_v[1]), float(scale_v[2]))
+            else:
+                sv = float(scale_v)
+                inst.scale = (sv, sv, sv)
+            sc_col.objects.link(inst)
+
+    # Unlink prototypes from scene collection instead of setting hide_render=True
+    # so child COLLECTION instances always render cleanly without hidden originals.
+    if proto_root_col.name in scene.collection.children:
+        scene.collection.children.unlink(proto_root_col)
+
 
 def _apply_lights(scene, manifest, unit_scale):
     lights_cfg = (manifest.get("lookdev") or {}).get("lights") or []
@@ -476,6 +1033,8 @@ def _apply_lights(scene, manifest, unit_scale):
 
         if bkind == "SUN":
             ldata.energy = intensity * 1.5
+            if hasattr(ldata, "angle"):
+                ldata.angle = math.radians(max(0.5, min(5.0, float(linfo.get("size", 1.0)) * 1.2)))
         elif bkind == "SPOT":
             ldata.energy = intensity * max(dist * dist * 8.0, 40.0)
             ldata.spot_size = math.radians(float(linfo.get("cone_angle_deg", 45.0)))
@@ -519,17 +1078,25 @@ def _apply_passes(scene, manifest):
             setattr(vl, attr, True)
 
 
-def _configure_camera_data(cam_data, cdata, unit_scale):
+def _configure_camera_data(cam_data, cdata, unit_scale, fallback_cam=None):
     cam_data.lens = float(cdata.get("focal_length_mm", 50.0))
     cam_data.type = "ORTHO" if cdata.get("ortho") else "PERSP"
     cam_data.clip_start = 0.05
     cam_data.clip_end = 1000.0
-    if cdata.get("dof_enabled"):
+    dof_src = cdata
+    if not cdata.get("dof_enabled") and isinstance(fallback_cam, dict) and fallback_cam.get("dof_enabled"):
+        dof_src = fallback_cam
+    if dof_src.get("dof_enabled"):
         cam_data.dof.use_dof = True
-        if cdata.get("focus_distance") is not None:
-            cam_data.dof.focus_distance = float(cdata["focus_distance"]) * unit_scale
-        if cdata.get("aperture_fstop") is not None:
-            cam_data.dof.aperture_fstop = float(cdata["aperture_fstop"])
+        if dof_src.get("focus_distance") is not None:
+            cam_data.dof.focus_distance = float(dof_src["focus_distance"]) * unit_scale
+        elif dof_src.get("focus_target") is not None:
+            ft = str(dof_src["focus_target"])
+            fobj = bpy.data.objects.get(ft) or bpy.data.objects.get(ft.replace(".", "_"))
+            if fobj is not None:
+                cam_data.dof.focus_object = fobj
+        if dof_src.get("aperture_fstop") is not None:
+            cam_data.dof.aperture_fstop = float(dof_src["aperture_fstop"])
 
 
 def _apply_timeline_and_cameras(scene, manifest, unit_scale):
@@ -545,11 +1112,12 @@ def _apply_timeline_and_cameras(scene, manifest, unit_scale):
         scene.render.motion_blur_shutter = float(mb.get("shutter_angle_deg", 180.0)) / 360.0
 
     center, radius = _scene_bounds()
+    lcam = (manifest.get("lookdev") or {}).get("camera") or {}
     cams = manifest.get("cameras") or {}
     created_cams = {}
     for cname, cdata in cams.items():
         cam_data = bpy.data.cameras.new(cname)
-        _configure_camera_data(cam_data, cdata, unit_scale)
+        _configure_camera_data(cam_data, cdata, unit_scale, fallback_cam=lcam)
         cam_obj = bpy.data.objects.new(cname, cam_data)
         scene.collection.objects.link(cam_obj)
         pos_raw = cdata.get("position")
@@ -573,7 +1141,6 @@ def _apply_timeline_and_cameras(scene, manifest, unit_scale):
             scene.camera = created_cams[first_cam]
 
     if scene.camera is None:
-        lcam = (manifest.get("lookdev") or {}).get("camera") or {}
         cam_data = bpy.data.cameras.new("NullMeshCamera")
         _configure_camera_data(cam_data, lcam, unit_scale)
         cam_obj = bpy.data.objects.new("NullMeshCamera", cam_data)
@@ -604,7 +1171,9 @@ def main():
     _apply_render_settings(scene, manifest, engine_override=engine_override, samples_override=samples_override)
     _apply_world_and_cm(scene, manifest)
     _apply_part_flags(manifest)
-    _apply_materials(manifest)
+    _apply_materials(manifest, unit_scale)
+    _apply_external_assets(scene, manifest, unit_scale)
+    _apply_fog(scene, manifest, unit_scale)
     _apply_lights(scene, manifest, unit_scale)
     _apply_passes(scene, manifest)
     _apply_timeline_and_cameras(scene, manifest, unit_scale)
@@ -1207,6 +1776,11 @@ def export_to_blender(
         "morph_tracks": motion.get("morph_tracks") or [],
         "path_follow_tracks": motion.get("path_follow_tracks") or [],
         "loop": motion.get("loop"),
+        "pbr_textures": extra.get("pbr_textures") or {},
+        "shoreline_wetness": extra.get("shoreline_wetness") or {},
+        "puddle_masks": extra.get("puddle_masks") or {},
+        "external_assets": extra.get("external_assets") or {},
+        "asset_scatters": extra.get("asset_scatters") or [],
         "animation": do_anim,
         "render_out": str(render_out) if render_out else None,
     }

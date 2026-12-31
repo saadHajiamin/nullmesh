@@ -74,7 +74,7 @@ EXPECTED_27_PACK_COUNTS: dict[str, int] = {
     "camera_post": 8,
     "diagnostics": 7,
     "vision": 8,
-    "nature": 11,
+    "nature": 12,
     "organic": 10,
     "physics": 10,
     "animation": 4,
@@ -83,7 +83,7 @@ EXPECTED_27_PACK_COUNTS: dict[str, int] = {
     "pipeline": 11,
     "curves": 10,
     "mesh_ops": 10,
-    "assets_uv": 10,
+    "assets_uv": 11,
     "spatial": 10,
     "scene_graph": 9,
     "timeline": 10,
@@ -233,14 +233,14 @@ print(json.dumps({
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     info = json.loads(proc.stdout)
     assert len(info["core"]) == 39
-    assert len(info["packs"]) == 261
+    assert len(info["packs"]) == 263
     assert info["overlap"] == []
     assert info["loaded"] == []
-    assert len(set(info["core"]) | set(info["packs"])) == 300
+    assert len(set(info["core"]) | set(info["packs"])) == 302
     assert all_269.issubset(set(info["core"]) | set(info["packs"]))
 
     assert len(EXPECTED_27_PACK_COUNTS) == 27
-    assert sum(EXPECTED_27_PACK_COUNTS.values()) == 261
+    assert sum(EXPECTED_27_PACK_COUNTS.values()) == 263
     assert set(PACKS.values()) == set(EXPECTED_27_PACK_COUNTS)
     for pack, expected in EXPECTED_27_PACK_COUNTS.items():
         actual = sum(1 for p in PACKS.values() if p == pack)
@@ -267,10 +267,10 @@ print(json.dumps({
         f"only_registry={set(PACKS.items()) - set(ast_pack_map.items())}"
     )
 
-    # Import all 27 packs and check all 300 docstrings >= 10 chars & zero **kwargs stubs.
+    # Import all 27 packs and check all 302 docstrings >= 10 chars & zero **kwargs stubs.
     for pack in sorted(EXPECTED_27_PACK_COUNTS):
         importlib.import_module(f"nullmesh.packs.{pack}")
-    assert len(COMMANDS) == 300
+    assert len(COMMANDS) == 302
     for name, entry in sorted(COMMANDS.items()):
         doc = inspect.getdoc(entry.fn)
         assert doc and len(doc.strip()) >= 10, f"command {name!r} missing meaningful docstring: {doc!r}"

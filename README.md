@@ -1,13 +1,13 @@
 # NullMesh
 
-Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL and a **300-function standard library** across **27 lazy-loaded packs** (**300 total registered commands** = 39 core + 261 pack, preserving full backward compatibility with all 72 baseline and 231 Phase 6 commands). NullMesh is designed to **generate, lay out, validate, animate, and set up the entire scene headlessly** (with zero Blender or GUI/windowing runtime dependencies), then **hand off final production-quality rendering to Blender (Cycles / EEVEE)** via `export_to_blender()`.
+Headless Z-up CAD, lookdev, physics, rigging, motion, and AI-vision engine with a pipe DSL and a **302-function standard library** across **27 lazy-loaded packs** (**302 total registered commands** = 39 core + 263 pack, preserving full backward compatibility with all 72 baseline, 231 Phase 6, and 300 Phase 7 commands; see [INDEX.md](INDEX.md)). NullMesh is designed to **generate, lay out, validate, animate, and set up the entire scene headlessly** (with zero Blender or GUI/windowing runtime dependencies), then **hand off final production-quality rendering to Blender (Cycles / EEVEE)** via `export_to_blender()`.
 
 > **Note:** NullMesh is vibe coded and open to any new features, packs, improvements, or bug fixes — issues and pull requests are very welcome!
 
 ## Workflow: Scene Setup in NullMesh -> Final Render in Blender
 
-- **Author & iterate in NullMesh (fast, headless, zero Blender needed):** Build CAD/procedural geometry, PBR/procedural materials, lighting rigs, cameras, animation tracks, and `--assert` spatial gates; use built-in `snapshot` / `realtime` (`wgpu`) / optional `pathtrace` for rapid agent previews, diagnostics, and AI-vision passes.
-- **Final render in Blender (production render quality):** Because Blender (Cycles / EEVEE) wins on final render quality, call `export_to_blender(out_dir="blender_bundle", format="both", run=False)` to package `.glb`/`.usd`, validated `scene.json` (materials, lights, world, AgX color management, cameras, keyframes, render passes, shadow catchers, holdouts), and standalone headless `render.py`, then execute:
+- **Author & iterate in NullMesh (fast, headless, zero Blender needed):** Build CAD/procedural geometry, fetch CC0 Poly Haven assets/HDRIs/2K PBR textures (`fetch_polyhaven`), carve organic terrain puddles (`add_puddles(mode="basin"|"mask")`), queue linked asset instancing (`scatter_asset`), and run `--assert` spatial gates; use built-in `snapshot` / `realtime` (`wgpu`) / optional `pathtrace` for rapid agent previews, diagnostics, and AI-vision passes.
+- **Final render in Blender (production render quality):** Because Blender (Cycles / EEVEE) wins on final render quality, call `export_to_blender(out_dir="blender_bundle", format="both", run=False)` to package `.glb`/`.usd`, validated `scene.json` (materials, PBR textures, shoreline wetness, puddle masks, external linked-collection asset scatters, lights, world, AgX color management, cameras, keyframes, render passes, shadow catchers, holdouts), and standalone laptop-tuned headless `render.py`, then execute:
 
 ```bash
 blender --background --python blender_bundle/render.py -- blender_bundle/scene.json
@@ -75,9 +75,9 @@ Core commands live in `python/nullmesh/commands.py` (all 39 documented with conc
   1. `snapshot` — Rust CPU 4-view orthographic diagnostic rasterizer (`2*res × 2*res`).
   2. `realtime` — Headless Rust `wgpu` PBR renderer (shadows, texture arrays, triplanar mapping, material slots & blending, procedural shaders, weathering overlays, HDRI/sun-sky/area/spot/gobo/caustics, additive/alpha FX, shadow catchers, holdout masks, Cryptomatte & multi-layer OpenEXR 2.0 passes, DOF, bloom, LUT, backdrops, `AgX`/`ACES`/`Filmic`/`Standard`/`Raw` color management, `llvmpipe` CPU fallback).
   3. `pathtrace` — Lazy Mitsuba 3 `scalar_rgb` path tracer (`nullmesh[pathtrace]`).
-- **Progressive Discovery, YAML Macros & MCP**: `search_functions` and `get_function_schema` (in lazy `scene_graph` pack) inspect all 300 commands and docstrings via pure stdlib `ast` with zero eager pack imports. `save_macro` / `list_macros` manage strict YAML-only macros under `$NULLMESH_HOME/macros/` (zero arbitrary Python). `nullmesh-mcp` serves 6 compact stdio tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`, `< 1,000` tokens). See `AGENTS.md` (`< 800` tokens) for LLM usage examples.
+- **Progressive Discovery, YAML Macros & MCP**: `search_functions` and `get_function_schema` (in lazy `scene_graph` pack) inspect all 302 commands and docstrings via pure stdlib `ast` with zero eager pack imports. `save_macro` / `list_macros` manage strict YAML-only macros under `$NULLMESH_HOME/macros/` (zero arbitrary Python). `nullmesh-mcp` serves 6 compact stdio tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`, `< 1,000` tokens). See `AGENTS.md` (`< 800` tokens) for LLM usage examples and [INDEX.md](INDEX.md) for the full command table.
 
-## 27 Lazy Domain Packs (`nullmesh/packs/`, 261 Pack Commands)
+## 27 Lazy Domain Packs (`nullmesh/packs/`, 263 Pack Commands)
 
 Each pack is imported **only** when one of its commands is called (zero cross-pack imports; zero `numpy`/`PIL`/`cv2`/`mitsuba` at boot).
 
@@ -96,7 +96,7 @@ Each pack is imported **only** when one of its commands is called (zero cross-pa
 | `camera_post` | 8 | `set_dof`, `add_camera_shake`, `add_bloom`, `add_vignette`, `add_chromatic_aberration`, `add_film_grain`, `apply_lut`, `set_backdrop` |
 | `diagnostics` | 7 | `snapshot_4view`, `check_watertight`, `assert_bounds`, `auto_uv_unwrap`, `bake_ao`, `auto_lod`, `cull_frustum` |
 | `vision` | 8 | `render_depth_map`, `render_normal_map`, `render_id_mask`, `render_clay_pass`, `render_contact_sheet`, `compare_render`, `render_wireframe_pass`, `dump_scene_graph` |
-| `nature` | 11 | `add_terrain`, `scatter_on_surface`, `add_puddles`, `add_moss`, `add_rubble`, `add_vines`, `add_grass_cracks`, `add_rain_streaks`, `add_snow_cover`, `add_dust_layer`, `add_cracks` |
+| `nature` | 12 | `add_terrain`, `scatter_on_surface`, `scatter_asset`, `add_puddles`, `add_moss`, `add_rubble`, `add_vines`, `add_grass_cracks`, `add_rain_streaks`, `add_snow_cover`, `add_dust_layer`, `add_cracks` |
 | `organic` | 10 | `add_tree`, `add_rock`, `add_water_plane`, `add_river_path`, `add_sand_dunes`, `add_crystals`, `add_mushrooms`, `add_coral`, `add_ice_sheet`, `add_starfield` |
 | `physics` | 10 | `add_wind_field`, `add_gravity_well`, `sim_liquid_splash`, `sim_soft_body`, `sim_rope_chain`, `sim_shatter_impact`, `sim_buoyancy`, `sim_pile_drop`, `sim_cloth_tear`, `bake_sim_frame` |
 | `animation` | 4 | `dolly_zoom`, `animate_float`, `drop_physics`, `cloth_drape` |
@@ -105,11 +105,18 @@ Each pack is imported **only** when one of its commands is called (zero cross-pa
 | `pipeline` | 11 | `batch_variants`, `swap_asset`, `randomize_seed`, `bake_lighting`, `compress_glb`, `export_usd`, `export_fbx`, `render_alpha_sticker`, `save_checkpoint`, `diff_scenes`, `load_checkpoint` |
 | `curves` | 10 | `add_polyline`, `add_bezier_curve`, `extrude_profile`, `revolve_profile`, `sweep_along_path`, `loft_profiles`, `offset_profile`, `fillet_corners`, `bisect_mesh`, `bridge_edge_loops` |
 | `mesh_ops` | 10 | `select_faces`, `select_edges`, `select_by_tag`, `recalculate_normals`, `merge_by_distance`, `fill_holes`, `separate_loose_parts`, `join_meshes`, `apply_transforms`, `set_shading` |
-| `assets_uv` | 10 | `import_mesh`, `import_svg`, `apply_image_texture`, `add_decal`, `set_uv_scale`, `triplanar_map`, `bake_normal_map`, `assign_material_slot`, `blend_materials`, `set_vertex_color` |
+| `assets_uv` | 11 | `import_mesh`, `import_svg`, `apply_image_texture`, `add_decal`, `set_uv_scale`, `triplanar_map`, `bake_normal_map`, `assign_material_slot`, `blend_materials`, `set_vertex_color`, `fetch_polyhaven` |
 | `spatial` | 10 | `get_bounds`, `get_volume_area`, `raycast`, `check_floating`, `check_occlusion`, `check_scale_ratio`, `get_camera_coverage`, `get_distance`, `assert_no_overlap`, `get_part_stats` |
 | `scene_graph` | 9 | `set_transform`, `move_relative`, `delete_object`, `rename_object`, `set_visibility`, `set_parent`, `duplicate_object`, `search_functions`, `get_function_schema` |
 | `timeline` | 10 | `set_timeline`, `add_keyframe`, `add_camera`, `switch_camera`, `track_camera_to`, `animate_visibility`, `animate_morph`, `animate_path_follow`, `loop_animation`, `add_motion_blur` |
 | `render_config` | 9 | `set_render_config`, `set_world_environment`, `set_color_management`, `set_shadow_catcher`, `set_holdout_mask`, `add_render_pass`, `export_to_blender`, `export_stl`, `export_obj` |
+
+## Photoreal Cycles Upgrade (`v0.1.1`)
+
+- **CC0 Poly Haven fetcher (`fetch_polyhaven`)**: No-key downloads from Poly Haven's public API cached under `~/.nullmesh/assets/polyhaven/` (or `$NULLMESH_HOME/assets/polyhaven/`), defaulting to `res="2k"` (`"1k"` fast iteration, `"4k"` optional) for laptop shared-RAM safety. Auto-wires HDRIs, PBR texture maps (plus planar XY terrain UVs), and `.blend`/`.gltf` model prototypes.
+- **Terrain-carved puddles & urban wet masks (`add_puddles`)**: Supports `mode="basin"` (organic carved terrain depression, rippled `IOR 1.333` water slab, height-driven shoreline wet mud shader), `mode="organic"` (irregular watertight contours with min-spacing filter), and `mode="mask"` (noise-masked wet roughness/coat that preserves road markings).
+- **Linked collection instancing (`scatter_asset`)**: Scatters external `.blend`/`.glb`/`.gltf` prototypes via BVH raycasts (with `avoid_water`, `exclude_center`/`exclude_radius`, `min_spacing`, slope alignment) into `scene.json["asset_scatters"]` so Blender uses lightweight `COLLECTION` instances without bloating `.glb`.
+- **Upgraded headless Cycles `render.py`**: Fixes vertical brick UV stretching (`SeparateXYZ -> ADD -> CombineXYZ -> Brick`), wires non-HDRI gradient skies + bounded `NullMeshFogDomain` `Volume Scatter` haze/god rays, turns rain streaks thin/translucent (`visible_shadow=False`), and applies laptop-friendly OIDN denoising, adaptive sampling, and bounce limits.
 
 ## Phase 7 Highlights & P6-V Fixes
 

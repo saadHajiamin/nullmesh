@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -1276,3 +1278,331 @@ def set_vertex_color(
             face_materials=fmats,
         )
     return {"type": "set_vertex_color", "target": target, "parts": parts, "mode": mode}
+
+
+# --- Poly Haven CC0 Asset Fetcher (Photoreal Blender Cycles Handoff) ---
+
+_PH_API_BASE = "https://api.polyhaven.com/files"
+_PH_USER_AGENT = "NullMesh/0.1 (https://github.com/saadHajiamin/nullmesh)"
+_PH_VALID_RES = ("1k", "2k", "4k", "8k")
+_PH_RES_FALLBACK = ("2k", "1k", "4k", "8k")
+_PH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+
+
+def _http_get_bytes(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": _PH_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def _safe_cache_path(base_dir: Path, rel_path: str) -> Path:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError(f"invalid relative cache path: {rel_path!r}")
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith("/") or ":" in norm.split("/")[0]:
+        raise ValueError(f"absolute path rejected in Poly Haven include: {rel_path!r}")
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"path traversal rejected in Poly Haven include: {rel_path!r}")
+    resolved_base = base_dir.resolve()
+    dest = (resolved_base / Path(*parts)).resolve()
+    if not dest.is_relative_to(resolved_base):
+        raise ValueError(f"escaped cache directory in Poly Haven include: {rel_path!r}")
+    return dest
+
+
+def _pick_res(res_dict: dict, requested: str) -> str:
+    if requested in res_dict:
+        return requested
+    for cand in _PH_RES_FALLBACK:
+        if cand in res_dict:
+            return cand
+    if res_dict:
+        return next(iter(res_dict))
+    raise ValueError(f"no downloadable resolutions found (requested {requested!r})")
+
+
+def _detect_ph_kind(data: dict) -> str:
+    if "hdri" in data:
+        return "hdri"
+    for key in ("blend", "gltf", "Diffuse"):
+        bucket = data.get(key)
+        if isinstance(bucket, dict):
+            for res_entry in bucket.values():
+                if isinstance(res_entry, dict):
+                    for fmt_entry in res_entry.values():
+                        if isinstance(fmt_entry, dict):
+                            url = str(fmt_entry.get("url") or "")
+                            if "/Models/" in url:
+                                return "model"
+                            if "/Textures/" in url:
+                                return "texture"
+    if ("blend" in data or "gltf" in data) and "Diffuse" not in data:
+        return "model"
+    return "texture"
+
+
+def _download_if_needed(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    payload = _http_get_bytes(url)
+    if not payload:
+        raise ValueError(f"empty response downloaded from {url}")
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp.write_bytes(payload)
+    tmp.replace(dest)
+    return dest
+
+
+@command("lookdev")
+def fetch_polyhaven(
+    ctx,
+    asset_id,
+    kind="auto",
+    res="2k",
+    target=None,
+    name=None,
+    scale=1.0,
+    strength=1.0,
+    rotation_deg=0.0,
+    displacement_strength=0.08,
+    apply=True,
+    format="blend",
+    cache_dir=None,
+):
+    """Fetch a CC0 HDRI, PBR texture set, or 3D model from Poly Haven's public API and cache locally (default `res='2k'`)."""
+    if not isinstance(asset_id, str) or not _PH_ID_RE.match(asset_id.strip()):
+        raise ValueError(f"asset_id must match [A-Za-z0-9_-]{{1,96}}, got {asset_id!r}")
+    aid = asset_id.strip()
+    k_req = str(kind).strip().lower()
+    if k_req not in ("auto", "hdri", "texture", "model"):
+        raise ValueError(f"kind must be 'auto', 'hdri', 'texture', or 'model', got {kind!r}")
+    r_req = str(res).strip().lower()
+    if r_req not in _PH_VALID_RES:
+        raise ValueError(f"res must be one of {', '.join(_PH_VALID_RES)}, got {res!r}")
+    m_fmt = str(format).strip().lower()
+    if m_fmt not in ("blend", "gltf"):
+        raise ValueError(f"format must be 'blend' or 'gltf', got {format!r}")
+    if not isinstance(apply, bool):
+        raise ValueError(f"apply must be a bool, got {apply!r}")
+    sc = _num(scale, "scale", gt=0.0, hi=1000.0)
+    st = _num(strength, "strength", lo=0.0, hi=100.0)
+    rot = _num(rotation_deg, "rotation_deg", lo=-3600.0, hi=3600.0)
+    disp = _num(displacement_strength, "displacement_strength", lo=0.0, hi=2.0)
+
+    if cache_dir is not None:
+        if not isinstance(cache_dir, str) or not cache_dir.strip():
+            raise ValueError(f"cache_dir must be a non-empty path string, got {cache_dir!r}")
+        root = Path(cache_dir).expanduser()
+    else:
+        env_home = os.environ.get("NULLMESH_HOME")
+        root = (Path(env_home) if env_home else Path.home() / ".nullmesh") / "assets" / "polyhaven"
+
+    asset_dir = root / aid / r_req
+    manifest_file = asset_dir / "manifest.json"
+    cached = False
+    info: dict | None = None
+
+    if manifest_file.is_file():
+        cand = json.loads(manifest_file.read_text(encoding="utf-8"))
+        rec_files = cand.get("files") or []
+        rec_kind = cand.get("kind")
+        fmt_ok = rec_kind != "model" or cand.get("format") == m_fmt
+        kind_ok = k_req == "auto" or rec_kind == k_req
+        if (
+            isinstance(cand, dict)
+            and kind_ok
+            and fmt_ok
+            and rec_files
+            and all(Path(fp).is_file() and Path(fp).stat().st_size > 0 for fp in rec_files)
+        ):
+            info = cand
+            cached = True
+
+    if info is None:
+        meta_raw = _http_get_bytes(f"{_PH_API_BASE}/{aid}")
+        data = json.loads(meta_raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"unexpected Poly Haven API payload for '{aid}'")
+        resolved_kind = _detect_ph_kind(data) if k_req == "auto" else k_req
+        files: list[str] = []
+
+        if resolved_kind == "hdri":
+            bucket = data.get("hdri")
+            if not isinstance(bucket, dict) or not bucket:
+                raise ValueError(f"Poly Haven asset '{aid}' has no HDRI files")
+            chosen_res = _pick_res(bucket, r_req)
+            entry = bucket[chosen_res].get("hdr") or bucket[chosen_res].get("exr")
+            if not isinstance(entry, dict) or not entry.get("url"):
+                raise ValueError(f"Poly Haven HDRI '{aid}' missing hdr/exr URL at {chosen_res}")
+            ext = ".hdr" if bucket[chosen_res].get("hdr") else ".exr"
+            dest = _safe_cache_path(asset_dir, f"{aid}_{chosen_res}{ext}")
+            _download_if_needed(str(entry["url"]), dest)
+            files.append(str(dest))
+            info = {
+                "asset_id": aid,
+                "kind": "hdri",
+                "res": chosen_res,
+                "format": ext.lstrip("."),
+                "path": str(dest),
+                "files": files,
+            }
+        elif resolved_kind == "texture":
+            map_specs = (
+                ("albedo", "Diffuse"),
+                ("roughness", "Rough"),
+                ("normal", "nor_gl"),
+                ("displacement", "Displacement"),
+                ("ao", "AO"),
+            )
+            maps: dict[str, str] = {}
+            chosen_res = r_req
+            for out_key, ph_key in map_specs:
+                bucket = data.get(ph_key)
+                if not isinstance(bucket, dict) or not bucket:
+                    continue
+                chosen_res = _pick_res(bucket, r_req)
+                res_entry = bucket[chosen_res]
+                if not isinstance(res_entry, dict):
+                    continue
+                fmt_choice = next((f for f in ("jpg", "png", "exr") if isinstance(res_entry.get(f), dict) and res_entry[f].get("url")), None)
+                if fmt_choice is None:
+                    continue
+                url = str(res_entry[fmt_choice]["url"])
+                fname = Path(url.split("?")[0]).name or f"{aid}_{out_key}_{chosen_res}.{fmt_choice}"
+                dest = _safe_cache_path(asset_dir, fname)
+                _download_if_needed(url, dest)
+                maps[out_key] = str(dest)
+                files.append(str(dest))
+            if not maps:
+                raise ValueError(f"Poly Haven asset '{aid}' has no downloadable PBR texture maps")
+            info = {
+                "asset_id": aid,
+                "kind": "texture",
+                "res": chosen_res,
+                "maps": maps,
+                "files": files,
+            }
+        else:
+            order = ("blend", "gltf") if m_fmt == "blend" else ("gltf", "blend")
+            chosen_fmt = next((f for f in order if isinstance(data.get(f), dict) and data[f]), None)
+            if chosen_fmt is None:
+                raise ValueError(f"Poly Haven asset '{aid}' has no blend or gltf model files")
+            bucket = data[chosen_fmt]
+            chosen_res = _pick_res(bucket, r_req)
+            entry = bucket[chosen_res].get(chosen_fmt)
+            if not isinstance(entry, dict) or not entry.get("url"):
+                raise ValueError(f"Poly Haven model '{aid}' missing {chosen_fmt} URL at {chosen_res}")
+            main_url = str(entry["url"])
+            main_name = Path(main_url.split("?")[0]).name or f"{aid}_{chosen_res}.{chosen_fmt}"
+            main_dest = _safe_cache_path(asset_dir, main_name)
+            _download_if_needed(main_url, main_dest)
+            files.append(str(main_dest))
+            includes = entry.get("include") or {}
+            if isinstance(includes, dict):
+                for rel_inc, inc_meta in includes.items():
+                    if not isinstance(inc_meta, dict) or not inc_meta.get("url"):
+                        continue
+                    inc_dest = _safe_cache_path(asset_dir, str(rel_inc))
+                    _download_if_needed(str(inc_meta["url"]), inc_dest)
+                    files.append(str(inc_dest))
+            info = {
+                "asset_id": aid,
+                "kind": "model",
+                "res": chosen_res,
+                "format": chosen_fmt,
+                "path": str(main_dest),
+                "files": files,
+            }
+
+        asset_dir.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(json.dumps(info, indent=2), encoding="utf-8")
+
+    applied: dict = {"status": False}
+    extra = _load_extra(ctx.scene)
+    resolved_kind = info["kind"]
+    if apply:
+        if resolved_kind == "hdri":
+            hdr_path = str(info["path"])
+            ctx.scene.set_lookdev_ext(json.dumps({
+                "hdri_path": hdr_path,
+                "hdri_strength": st,
+                "hdri_rotation_deg": rot,
+            }))
+            world = dict(extra.get("world") or {})
+            world["hdri_path"] = hdr_path
+            world["hdri_strength"] = st
+            world["hdri_rotation_deg"] = rot
+            extra["world"] = world
+            _save_extra(ctx.scene, extra)
+            applied = {"status": True, "hdri_path": hdr_path, "strength": st, "rotation_deg": rot}
+        elif resolved_kind == "texture" and target is not None:
+            pbr_store = dict(extra.get("pbr_textures") or {})
+            parts = ctx.scene.names(target)
+            for pn in parts:
+                m = ctx.scene.get_mesh(pn)
+                meta = ctx.scene.get_part_meta(pn)
+                if not m["uvs"]:
+                    if "terrain" in (meta.get("tags") or []):
+                        lo, hi = ctx.scene.bounds(pn)
+                        sx = max(hi[0] - lo[0], 1e-6)
+                        sy = max(hi[1] - lo[1], 1e-6)
+                        uvs = [[(p[0] - lo[0]) / sx, (p[1] - lo[1]) / sy] for p in m["positions"]]
+                        fmats = list(m.get("face_materials", [])) if m.get("face_materials") else None
+                        ctx.scene.set_mesh(
+                            pn,
+                            m["positions"],
+                            m["faces"],
+                            uvs=uvs,
+                            vertex_colors=m["vertex_colors"] or None,
+                            vertex_ao=m["vertex_ao"] or None,
+                            edge_wear=m["edge_wear"] or None,
+                            face_materials=fmats,
+                        )
+                    else:
+                        ctx.scene.auto_uv_unwrap(pn, "box", 1.0)
+                pbr_store[pn] = {
+                    "asset_id": aid,
+                    "res": info["res"],
+                    **info["maps"],
+                    "uv_scale": [sc, sc],
+                    "normal_strength": st,
+                    "displacement_strength": disp,
+                }
+            extra["pbr_textures"] = pbr_store
+            _save_extra(ctx.scene, extra)
+            applied = {"status": True, "target": target, "parts": parts, "uv_scale": [sc, sc]}
+        elif resolved_kind == "model":
+            proto_key = str(name).strip() if name is not None else aid
+            if not proto_key:
+                raise ValueError(f"name must be non-empty when provided, got {name!r}")
+            ext_assets = dict(extra.get("external_assets") or {})
+            ext_assets[proto_key] = {
+                "asset_id": aid,
+                "res": info["res"],
+                "format": info["format"],
+                "path": str(info["path"]),
+                "scale": sc,
+            }
+            extra["external_assets"] = ext_assets
+            _save_extra(ctx.scene, extra)
+            applied = {"status": True, "prototype": proto_key, "path": str(info["path"]), "format": info["format"]}
+
+    out = {
+        "type": "fetch_polyhaven",
+        "asset_id": aid,
+        "kind": resolved_kind,
+        "res": info["res"],
+        "cached": cached,
+        "files": info["files"],
+        "applied": applied,
+    }
+    if "path" in info:
+        out["path"] = info["path"]
+    if "maps" in info:
+        out["maps"] = info["maps"]
+    if resolved_kind == "model" and applied.get("status"):
+        out["prototype"] = applied["prototype"]
+    return out
+

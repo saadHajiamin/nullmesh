@@ -214,11 +214,11 @@ def add_rain_particles(
     length=None,
     thickness=None,
     color=(0.75, 0.85, 1.0),
-    opacity=0.45,
+    opacity=0.22,
     seed=42,
     name=None,
 ):
-    """Add slanted rain streak particles tagged as Fx."""
+    """Add thin translucent slanted rain streak particles tagged as Fx and rain."""
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 500):
         raise ValueError(f"count must be an integer between 1 and 500, got {count!r}")
     sd = _req_seed(seed)
@@ -226,8 +226,8 @@ def add_rain_particles(
     center, span = _scene_span(ctx.scene, ctx)
     r_vol = span * 1.25 if radius is None else _num(radius, "radius", gt=0.0)
     h_vol = span * 1.9 if height is None else _num(height, "height", gt=0.0)
-    streak_len = max(h_vol * 0.08, ctx.mm(25)) if length is None else _num(length, "length", gt=0.0)
-    streak_r = max(streak_len * 0.025, ctx.mm(1)) if thickness is None else _num(thickness, "thickness", gt=0.0)
+    streak_len = max(min(h_vol * 0.045, ctx.mm(450)), ctx.mm(25)) if length is None else _num(length, "length", gt=0.0)
+    streak_r = max(min(streak_len * 0.006, ctx.mm(2.5)), ctx.mm(0.4)) if thickness is None else _num(thickness, "thickness", gt=0.0)
     actual_name = _resolve_name(ctx.scene, name, "rain")
     rng = random.Random(sd)
     drops: list[Scene] = []
@@ -245,7 +245,14 @@ def add_rain_particles(
             "all",
         )
         drops.append(drop)
-    _finalize_fx(ctx, drops, actual_name, color, opacity, emissive_strength=0.55)
+    _finalize_fx(ctx, drops, actual_name, color, opacity, emissive_strength=0.18, roughness=0.05)
+    for pn in ctx.scene.names(actual_name):
+        meta = ctx.scene.get_part_meta(pn)
+        tags = list(meta.get("tags", []))
+        for t in ("fx", "rain"):
+            if t not in tags:
+                tags.append(t)
+        ctx.scene.set_part_meta(pn, tags=tags)
 
 
 @command("shape")

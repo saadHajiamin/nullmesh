@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+from pathlib import Path
 
 from .._nullmesh import Scene
 from ..registry import command
@@ -245,34 +246,275 @@ def _check_name_free(scene: Scene, name: str) -> None:
             raise ValueError(f"name '{name}' is already used")
 
 
+def _load_extra(scene: Scene) -> dict:
+    raw = scene.get_extra_json()
+    if not raw:
+        return {}
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def _save_extra(scene: Scene, data: dict) -> None:
+    scene.set_extra_json(json.dumps(data))
+
+
+def _organic_radial_factor(theta: float, seed: int, phase_a: float, phase_b: float) -> float:
+    w1 = 0.14 * math.sin(2.0 * theta + phase_a)
+    w2 = 0.10 * math.sin(3.0 * theta + phase_b)
+    w3 = 0.06 * math.cos(5.0 * theta + (seed % 17) * 0.37)
+    w4 = 0.04 * math.sin(7.0 * theta - (seed % 29) * 0.23)
+    return max(0.62, min(1.18, 0.94 + w1 + w2 + w3 + w4))
+
+
+def _build_organic_prism(radius: float, thickness: float, seed: int, segs: int = 36) -> tuple[list[list[float]], list[list[int]]]:
+    rng = random.Random(seed)
+    pa = rng.uniform(0.0, math.tau)
+    pb = rng.uniform(0.0, math.tau)
+    ring_xy = []
+    for i in range(segs):
+        th = math.tau * i / segs
+        r = radius * _organic_radial_factor(th, seed, pa, pb)
+        ring_xy.append((math.cos(th) * r, math.sin(th) * r))
+    hz = thickness * 0.5
+    positions = [[x, y, -hz] for x, y in ring_xy] + [[x, y, hz] for x, y in ring_xy]
+    bot_c = len(positions)
+    positions.append([0.0, 0.0, -hz])
+    top_c = len(positions)
+    positions.append([0.0, 0.0, hz])
+    faces: list[list[int]] = []
+    for i in range(segs):
+        ni = (i + 1) % segs
+        # Outer side wall (CCW outward)
+        faces.append([i, ni, segs + ni])
+        faces.append([i, segs + ni, segs + i])
+        # Bottom cap (-Z normal)
+        faces.append([bot_c, ni, i])
+        # Top cap (+Z normal)
+        faces.append([top_c, segs + i, segs + ni])
+    return positions, faces
+
+
 @command("shape")
-def add_puddles(ctx, target=None, count=4, radius=None, thickness=None, seed=42, name=None):
-    """Add glossy reflective thin water puddles seated on `target` (or floor z=0)."""
+def add_puddles(
+    ctx,
+    target=None,
+    count=4,
+    radius=None,
+    thickness=None,
+    seed=42,
+    name=None,
+    mode="organic",
+    depth=None,
+    center=(0.0, 0.0),
+    water_level=None,
+    shoreline_wet_width=0.5,
+    ripple_strength=0.02,
+):
+    """Add organic water puddles (`mode='organic'`), terrain-carved pools (`mode='basin'`), or urban wet roughness masks (`mode='mask'`)."""
+    p_mode = str(mode).strip().lower()
+    if p_mode not in ("organic", "basin", "mask"):
+        raise ValueError(f"mode must be 'organic', 'basin', or 'mask', got {mode!r}")
     if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 100):
         raise ValueError(f"count must be an integer between 1 and 100, got {count!r}")
     sd = _req_seed(seed)
+    wet_w = _req_float(shoreline_wet_width, "shoreline_wet_width", 0.01, 10.0)
+    rip = _req_float(ripple_strength, "ripple_strength", 0.0, 1.0)
+
+    if p_mode == "mask":
+        if target is None:
+            raise ValueError("add_puddles(mode='mask') requires a target surface")
+        parts = ctx.scene.names(target)
+        extra = _load_extra(ctx.scene)
+        masks = dict(extra.get("puddle_masks") or {})
+        cov = min(0.85, max(0.18, 0.14 * count))
+        sc = 1.6 if radius is None else max(0.25, min(20.0, 2.0 / _req_float(radius, "radius", 0.0, strict_min=True)))
+        for pn in parts:
+            masks[pn] = {
+                "scale": sc,
+                "coverage": cov,
+                "roughness": 0.02,
+                "darken": 0.55,
+                "coat": 0.95,
+                "seed": sd,
+            }
+            ctx.scene.set_material_ext(pn, json.dumps({"wetness": 0.88}))
+        extra["puddle_masks"] = masks
+        _save_extra(ctx.scene, extra)
+        return {"type": "add_puddles", "mode": "mask", "target": target, "parts": parts, "coverage": cov, "scale": sc}
+
+    if p_mode == "basin":
+        if target is None:
+            raise ValueError("add_puddles(mode='basin') requires a terrain target")
+        if not isinstance(center, (list, tuple)) or len(center) != 2:
+            raise ValueError(f"center must be a 2-number (x, y) sequence, got {center!r}")
+        cx = _req_float(center[0], "center[0]")
+        cy = _req_float(center[1], "center[1]")
+        parts = ctx.scene.names(target)
+        lo_all, hi_all = ctx.scene.bounds(target)
+        span_xy = max(hi_all[0] - lo_all[0], hi_all[1] - lo_all[1], 1.0)
+        rad = max(span_xy * 0.12, 0.5) if radius is None else _req_float(radius, "radius", 0.0, strict_min=True)
+        d = 0.28 if depth is None else _req_float(depth, "depth", 0.01, 20.0)
+        actual_name = _resolve_name(ctx.scene, name, "puddle")
+        rng = random.Random(sd)
+        pa = rng.uniform(0.0, math.tau)
+        pb = rng.uniform(0.0, math.tau)
+
+        annulus_zs: list[float] = []
+        inside_zs: list[float] = []
+        part_meshes = {}
+        for pn in parts:
+            m = ctx.scene.get_mesh(pn)
+            plo, _ = ctx.scene.bounds(pn)
+            part_meshes[pn] = (m, plo[2])
+            for p in m["positions"]:
+                if p[2] <= plo[2] + 1e-4:
+                    continue
+                dx, dy = p[0] - cx, p[1] - cy
+                dist = math.hypot(dx, dy)
+                if dist <= rad * 1.35:
+                    th = math.atan2(dy, dx)
+                    eff_r = rad * _organic_radial_factor(th, sd, pa, pb)
+                    u = dist / max(eff_r, 1e-6)
+                    if 0.85 <= u <= 1.35:
+                        annulus_zs.append(p[2])
+                    elif u < 0.85:
+                        inside_zs.append(p[2])
+        if annulus_zs:
+            annulus_zs.sort()
+            rim_z = annulus_zs[int(0.30 * (len(annulus_zs) - 1))]
+        elif inside_zs:
+            rim_z = sum(inside_zs) / len(inside_zs)
+        else:
+            rim_z = hi_all[2]
+
+        water_z = (rim_z - d * 0.28) if water_level is None else _req_float(water_level, "water_level")
+        extra = _load_extra(ctx.scene)
+        wet_map = dict(extra.get("shoreline_wetness") or {})
+        for pn, (m, base_z) in part_meshes.items():
+            new_pos = []
+            floor_clamp = base_z + 0.08
+            for p in m["positions"]:
+                if p[2] <= base_z + 1e-4:
+                    new_pos.append(list(p))
+                    continue
+                dx, dy = p[0] - cx, p[1] - cy
+                dist = math.hypot(dx, dy)
+                th = math.atan2(dy, dx)
+                eff_r = rad * _organic_radial_factor(th, sd, pa, pb)
+                u = dist / max(eff_r, 1e-6)
+                z_out = p[2]
+                if u < 1.15:
+                    t = min(1.0, u / 1.15)
+                    blend = 1.0 - (t * t * (3.0 - 2.0 * t))
+                    bowl = max(0.0, 1.0 - u * u)
+                    target_z = water_z - d * (0.15 + 0.85 * bowl)
+                    z_out = p[2] + (target_z - p[2]) * blend
+                if 0.85 <= u <= 1.45:
+                    bank_t = 1.0 - abs((u - 1.15) / 0.30)
+                    bank_t = max(0.0, min(1.0, bank_t))
+                    min_bank = water_z + 0.03 * (1.0 - max(0.0, (0.98 - u) / 0.13))
+                    if u >= 0.98:
+                        z_out = max(z_out, water_z + 0.03 * bank_t)
+                    elif u >= 0.90:
+                        z_out = max(z_out, water_z - 0.02 + 0.04 * bank_t)
+                    else:
+                        z_out = max(z_out, min_bank - d * 0.35)
+                new_pos.append([p[0], p[1], max(floor_clamp, z_out)])
+            fmats = list(m.get("face_materials", [])) if m.get("face_materials") else None
+            ctx.scene.set_mesh(
+                pn,
+                new_pos,
+                m["faces"],
+                uvs=m["uvs"] or None,
+                vertex_colors=m["vertex_colors"] or None,
+                vertex_ao=m["vertex_ao"] or None,
+                edge_wear=m["edge_wear"] or None,
+                face_materials=fmats,
+            )
+            wet_map[pn] = {
+                "water_level": water_z,
+                "wet_band": wet_w,
+                "darken": 0.42,
+                "wet_roughness": 0.05,
+            }
+        extra["shoreline_wetness"] = wet_map
+        _save_extra(ctx.scene, extra)
+
+        sheet_th = 0.04
+        w_pos, w_faces = _build_organic_prism(rad * 1.12, sheet_th, sd, segs=36)
+        w_pos = [[p[0] + cx, p[1] + cy, p[2] + (water_z - sheet_th * 0.5)] for p in w_pos]
+        ws = Scene()
+        ws.add_mesh(actual_name, w_pos, w_faces, tags=["puddle", "water"])
+        ws.apply_material(actual_name, "glass", [0.03, 0.055, 0.05], 0.012, 0.0, 1.333, 0.80, 0.84)
+        ws.set_material_ext(
+            actual_name,
+            json.dumps({
+                "shader_mode": "glass",
+                "shader_params": [rip, 0.0, 0.0, 0.0],
+                "clearcoat": 1.0,
+                "clearcoat_roughness": 0.008,
+            }),
+        )
+        ctx.scene.absorb(ws)
+        return {
+            "type": "add_puddles",
+            "mode": "basin",
+            "name": actual_name,
+            "target": target,
+            "basin_center": [cx, cy],
+            "radius": rad,
+            "depth": d,
+            "water_level": water_z,
+            "shoreline_wet_width": wet_w,
+        }
+
+    # Default mode="organic": irregular watertight prisms with min-spacing filter.
     actual_name = _resolve_name(ctx.scene, name, "puddles")
     rng = random.Random(sd)
-    pts, span = _sample_surface(ctx, target, count, max_slope_deg=18.0, rng=rng)
+    cand_count = max(count * 5, 16)
+    pts, span = _sample_surface(ctx, target, cand_count, max_slope_deg=18.0, rng=rng)
     if not pts and target is not None:
-        pts, span = _sample_surface(ctx, target, count, max_slope_deg=45.0, rng=rng)
+        pts, span = _sample_surface(ctx, target, cand_count, max_slope_deg=45.0, rng=rng)
     if not pts:
         raise ValueError(f"could not find flat surface points for puddles on '{target}'")
     rad = max(span * 0.16, 0.15) if radius is None else _req_float(radius, "radius", 0.0, strict_min=True)
-    th = max(rad * 0.03, 0.01) if thickness is None else _req_float(thickness, "thickness", 0.0, strict_min=True)
+    th = max(rad * 0.008, 0.004) if thickness is None else _req_float(thickness, "thickness", 0.0, strict_min=True)
+
+    chosen: list[tuple[float, float, float]] = []
+    for min_mult in (1.55, 1.0, 0.4, 0.0):
+        min_d = rad * min_mult
+        for pt in pts:
+            if pt in chosen:
+                continue
+            if all(math.hypot(pt[0] - c[0], pt[1] - c[1]) >= min_d for c in chosen):
+                chosen.append(pt)
+                if len(chosen) >= count:
+                    break
+        if len(chosen) >= count:
+            break
 
     discs: list[Scene] = []
-    for x, y, hz in pts:
+    for idx, (x, y, hz) in enumerate(chosen):
+        r_i = rad * rng.uniform(0.7, 1.25)
+        w_pos, w_faces = _build_organic_prism(r_i, th, sd + idx * 97, segs=36)
         p = Scene()
-        r_i = rad * rng.uniform(0.7, 1.35)
-        p.add_cylinder(r_i, th, 24)
-        p.scale(rng.uniform(0.85, 1.25), rng.uniform(0.85, 1.25), 1.0, "all")
+        p.add_mesh("p", w_pos, w_faces, tags=["puddle", "water"])
+        p.scale(rng.uniform(0.82, 1.22), rng.uniform(0.82, 1.22), 1.0, "all")
         p.rotate(0.0, 0.0, rng.uniform(0.0, 360.0), "all")
         p.translate(x, y, hz + th * 0.5, "all")
         discs.append(p)
     tmp = Scene()
     tmp.add_group(discs, actual_name, None, "puddles")
-    tmp.apply_material(actual_name, "glass", [0.12, 0.28, 0.42], 0.04, 0.18, 1.333, 0.0, 0.78)
+    tmp.apply_material(actual_name, "glass", [0.06, 0.14, 0.22], 0.015, 0.0, 1.333, 0.82, 0.78)
+    tmp.set_material_ext(
+        actual_name,
+        json.dumps({
+            "shader_mode": "glass",
+            "shader_params": [rip, 0.0, 0.0, 0.0],
+            "clearcoat": 1.0,
+            "clearcoat_roughness": 0.01,
+        }),
+    )
     ctx.scene.absorb(tmp)
 
 
@@ -944,3 +1186,238 @@ def add_cracks(
         "branches": total_branches,
         "segments": total_segs,
     }
+
+
+def _euler_xyz_deg_from_normal_yaw(normal, align_normal: float, yaw_rad: float) -> list[float]:
+    nx = float(normal[0]) * align_normal
+    ny = float(normal[1]) * align_normal
+    nz = (1.0 - align_normal) + float(normal[2]) * align_normal
+    bn = _vnorm((nx, ny, nz), (0.0, 0.0, 1.0))
+    # Rodrigues rotation from (0, 0, 1) to bn, then post-multiply by Rz(yaw_rad).
+    cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
+    dot = max(-1.0, min(1.0, bn[2]))
+    if dot > 1.0 - 1e-8:
+        rx, ry, rz = 0.0, 0.0, yaw_rad
+    elif dot < -1.0 + 1e-8:
+        rx, ry, rz = math.pi, 0.0, -yaw_rad
+    else:
+        vx, vy = -bn[1], bn[0]
+        k = 1.0 / (1.0 + dot)
+        # R_align = I + [v]_x + k * [v]_x^2
+        a00 = 1.0 - k * vy * vy
+        a01 = k * vx * vy
+        a02 = vy
+        a10 = k * vx * vy
+        a11 = 1.0 - k * vx * vx
+        a12 = -vx
+        a20 = -vy
+        a21 = vx
+        a22 = 1.0 - k * (vx * vx + vy * vy)
+        # R = R_align @ Rz(yaw_rad)
+        r00 = a00 * cy + a01 * sy
+        r10 = a10 * cy + a11 * sy
+        r20 = a20 * cy + a21 * sy
+        r21 = -a20 * sy + a21 * cy
+        r22 = a22
+        # XYZ Euler extraction (R = Rz @ Ry @ Rx)
+        sin_y = max(-1.0, min(1.0, -r20))
+        ry = math.asin(sin_y)
+        if abs(sin_y) < 0.99999:
+            rx = math.atan2(r21, r22)
+            rz = math.atan2(r10, r00)
+        else:
+            r01 = -a00 * sy + a01 * cy
+            r11 = -a10 * sy + a11 * cy
+            rx = math.atan2((1.0 if sin_y > 0.0 else -1.0) * r01, r11)
+            rz = 0.0
+    return [math.degrees(rx), math.degrees(ry), math.degrees(rz)]
+
+
+@command("modifier")
+def scatter_asset(
+    ctx,
+    target,
+    asset,
+    count=24,
+    min_scale=0.8,
+    max_scale=1.25,
+    max_slope_deg=30.0,
+    align_normal=0.15,
+    min_spacing=0.0,
+    min_z=None,
+    max_z=None,
+    avoid_water=True,
+    exclude_center=None,
+    exclude_radius=0.0,
+    sink=0.02,
+    seed=42,
+    margin=0.04,
+    name=None,
+):
+    """Record BVH-scattered Blender linked-collection instances of an external `.blend`/`.glb`/`.gltf` asset without bloating `.glb`."""
+    n_count = _req_int(count, "count", 1, 2000)
+    s_min = _req_float(min_scale, "min_scale", 0.0, strict_min=True)
+    s_max = _req_float(max_scale, "max_scale", 0.0, strict_min=True)
+    if s_max < s_min:
+        raise ValueError(f"invalid scale range [{min_scale}, {max_scale}]")
+    slope_max = _req_float(max_slope_deg, "max_slope_deg", 0.0, 90.0)
+    align_n = _req_float(align_normal, "align_normal", 0.0, 1.0)
+    spacing = _req_float(min_spacing, "min_spacing", 0.0)
+    ex_rad = _req_float(exclude_radius, "exclude_radius", 0.0)
+    sink_val = _req_float(sink, "sink")
+    marg = _req_float(margin, "margin", 0.0, 0.49)
+    if marg >= 0.49:
+        raise ValueError(f"margin must be in [0, 0.49), got {margin!r}")
+    if not isinstance(avoid_water, bool):
+        raise ValueError(f"avoid_water must be a bool, got {avoid_water!r}")
+    z_lo = None if min_z is None else _req_float(min_z, "min_z")
+    z_hi = None if max_z is None else _req_float(max_z, "max_z")
+    if z_lo is not None and z_hi is not None and z_hi < z_lo:
+        raise ValueError(f"invalid z range [{z_lo}, {z_hi}]")
+    ex_xy = None
+    if exclude_center is not None:
+        if not isinstance(exclude_center, (list, tuple)) or len(exclude_center) != 2:
+            raise ValueError(f"exclude_center must be a 2-number (x, y) sequence, got {exclude_center!r}")
+        ex_xy = (_req_float(exclude_center[0], "exclude_center[0]"), _req_float(exclude_center[1], "exclude_center[1]"))
+    sd = _req_seed(seed)
+    if not isinstance(asset, str) or not asset.strip():
+        raise ValueError(f"asset must be a registered prototype name or local .blend/.glb/.gltf path, got {asset!r}")
+
+    extra = _load_extra(ctx.scene)
+    ext_assets = dict(extra.get("external_assets") or {})
+    asset_key = asset.strip()
+    if asset_key in ext_assets:
+        proto = ext_assets[asset_key]
+        proto_key = asset_key
+        proto_path = str(proto["path"])
+        proto_fmt = str(proto.get("format") or Path(proto_path).suffix.lstrip(".").lower())
+        proto_scale = float(proto.get("scale", 1.0))
+    else:
+        cand_path = Path(asset_key).expanduser()
+        if cand_path.is_file() and cand_path.suffix.lower() in (".blend", ".glb", ".gltf"):
+            proto_key = cand_path.stem
+            proto_path = str(cand_path.resolve())
+            proto_fmt = cand_path.suffix.lstrip(".").lower()
+            proto_scale = 1.0
+            ext_assets[proto_key] = {
+                "asset_id": proto_key,
+                "res": "custom",
+                "format": proto_fmt,
+                "path": proto_path,
+                "scale": proto_scale,
+            }
+            extra["external_assets"] = ext_assets
+        else:
+            known = ", ".join(sorted(ext_assets)) or "none"
+            raise ValueError(
+                f"unknown external asset {asset!r} (registered: {known}); "
+                "fetch it with fetch_polyhaven(..., kind='model', name=...) or pass an existing .blend/.glb/.gltf path"
+            )
+
+    scatters = list(extra.get("asset_scatters") or [])
+    existing_names = {str(s.get("name", "")) for s in scatters if isinstance(s, dict)}
+    if name is None:
+        base_name = f"{proto_key}_scatter"
+        group_name = base_name
+        idx_u = 2
+        while group_name in existing_names:
+            group_name = f"{base_name}_{idx_u}"
+            idx_u += 1
+    else:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"name must be a non-empty string, got {name!r}")
+        group_name = name.strip()
+
+    target_parts = ctx.scene.names(target)
+    wet_map = extra.get("shoreline_wetness") or {}
+    water_levels: list[float] = []
+    if avoid_water and isinstance(wet_map, dict):
+        matched_wls = [
+            float(wet_map[pn]["water_level"])
+            for pn in target_parts
+            if pn in wet_map and isinstance(wet_map[pn], dict) and "water_level" in wet_map[pn]
+        ]
+        if matched_wls:
+            water_levels = matched_wls
+        else:
+            water_levels = [
+                float(v["water_level"])
+                for v in wet_map.values()
+                if isinstance(v, dict) and "water_level" in v
+            ]
+    water_ceil = (max(water_levels) + 0.03) if water_levels else None
+
+    lo, hi = ctx.scene.bounds(target)
+    mx = (hi[0] - lo[0]) * marg
+    my = (hi[1] - lo[1]) * marg
+    x0, x1 = lo[0] + mx, hi[0] - mx
+    y0, y1 = lo[1] + my, hi[1] - my
+
+    rng = random.Random(sd)
+    attempts = min(max(n_count * 12, 120), 25000)
+    candidates = [(rng.uniform(x0, x1), rng.uniform(y0, y1)) for _ in range(attempts)]
+    hits = ctx.scene.raycast_surface_points(target, candidates)
+
+    instances: list[dict] = []
+    placed_xy: list[tuple[float, float]] = []
+    skipped_water = 0
+    skipped_slope = 0
+    skipped_spacing = 0
+    for (x, y), hit in zip(candidates, hits):
+        if len(instances) >= n_count:
+            break
+        if hit is None:
+            continue
+        hz, n = hit
+        nz = max(-1.0, min(1.0, float(n[2])))
+        if nz <= 0.0:
+            skipped_slope += 1
+            continue
+        if math.degrees(math.acos(nz)) > slope_max:
+            skipped_slope += 1
+            continue
+        if water_ceil is not None and hz <= water_ceil:
+            skipped_water += 1
+            continue
+        if z_lo is not None and hz < z_lo:
+            continue
+        if z_hi is not None and hz > z_hi:
+            continue
+        if ex_xy is not None and ex_rad > 0.0 and math.hypot(x - ex_xy[0], y - ex_xy[1]) < ex_rad:
+            skipped_spacing += 1
+            continue
+        if spacing > 0.0 and any(math.hypot(x - px, y - py) < spacing for px, py in placed_xy):
+            skipped_spacing += 1
+            continue
+        sc = rng.uniform(s_min, s_max) * proto_scale
+        yaw = rng.uniform(0.0, math.tau)
+        rot_deg = _euler_xyz_deg_from_normal_yaw(n, align_n, yaw)
+        instances.append({
+            "position": [round(x, 5), round(y, 5), round(hz - sink_val, 5)],
+            "rotation_deg": [round(v, 3) for v in rot_deg],
+            "scale": [round(sc, 5), round(sc, 5), round(sc, 5)],
+            "variant": len(instances),
+        })
+        placed_xy.append((x, y))
+
+    scatters.append({
+        "name": group_name,
+        "asset": proto_key,
+        "asset_path": proto_path,
+        "format": proto_fmt,
+        "target": target,
+        "instances": instances,
+    })
+    extra["asset_scatters"] = scatters
+    _save_extra(ctx.scene, extra)
+    return {
+        "type": "scatter_asset",
+        "name": group_name,
+        "asset": proto_key,
+        "target": target,
+        "placed": len(instances),
+        "skipped_water": skipped_water,
+        "skipped_slope": skipped_slope,
+        "skipped_spacing": skipped_spacing,
+    }
+

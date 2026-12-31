@@ -20,7 +20,7 @@ from nullmesh.dsl import Session
 
 PACK_EXPECTATIONS = {
     "nature": [
-        "add_terrain", "scatter_on_surface", "add_puddles", "add_moss", "add_rubble",
+        "add_terrain", "scatter_on_surface", "scatter_asset", "add_puddles", "add_moss", "add_rubble",
         "add_vines", "add_grass_cracks", "add_rain_streaks", "add_snow_cover", "add_dust_layer", "add_cracks",
     ],
     "organic": [
@@ -83,7 +83,7 @@ def _read_png_ihdr(path: Path) -> tuple[int, int, int, int]:
 # ---------------------------------------------------------------------------
 
 def test_all_66_commands_module_ownership_and_count(sim_registry):
-    assert len(ALL_66) == 67  # 66 Phase 6 + load_checkpoint (Phase 7)
+    assert len(ALL_66) == 68  # 66 Phase 6 + load_checkpoint (Phase 7) + scatter_asset (v0.1.1)
     for pack, expected in PACK_EXPECTATIONS.items():
         importlib.import_module(f"nullmesh.packs.{pack}")
         actual = {

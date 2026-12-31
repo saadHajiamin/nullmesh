@@ -431,6 +431,7 @@ _NON_REF_POS0_CMDS = frozenset({
     "batch_variants",
     "import_mesh",
     "import_svg",
+    "fetch_polyhaven",
 })
 
 
@@ -1195,7 +1196,7 @@ def search_functions(
     del state  # state command signature; zero scene mutation
     if not isinstance(query, str):
         raise ValueError(f"query must be a string, got {query!r}")
-    lim = _req_int(limit, "limit", 1, 300)
+    lim = _req_int(limit, "limit", 1, 500)
     inc_macros = _req_bool(include_macros, "include_macros")
     q = query.strip().lower()
     q_tokens = [tok for tok in re.split(r"[\s_\-]+", q) if tok]

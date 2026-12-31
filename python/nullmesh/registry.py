@@ -163,9 +163,10 @@ PACKS = {
     "compare_render": "vision",
     "render_wireframe_pass": "vision",
     "dump_scene_graph": "vision",
-    # nature (11)
+    # nature (12)
     "add_terrain": "nature",
     "scatter_on_surface": "nature",
+    "scatter_asset": "nature",
     "add_puddles": "nature",
     "add_moss": "nature",
     "add_rubble": "nature",
@@ -259,7 +260,7 @@ PACKS = {
     "join_meshes": "mesh_ops",
     "apply_transforms": "mesh_ops",
     "set_shading": "mesh_ops",
-    # assets_uv (10)
+    # assets_uv (11)
     "import_mesh": "assets_uv",
     "import_svg": "assets_uv",
     "apply_image_texture": "assets_uv",
@@ -270,6 +271,7 @@ PACKS = {
     "assign_material_slot": "assets_uv",
     "blend_materials": "assets_uv",
     "set_vertex_color": "assets_uv",
+    "fetch_polyhaven": "assets_uv",
     # spatial (10)
     "get_bounds": "spatial",
     "get_volume_area": "spatial",

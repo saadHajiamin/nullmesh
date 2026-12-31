@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "nullmesh"
-version = "0.1.2"
+version = "0.2.0"
 description = "Headless 3D engine and one-liner pipe DSL for AI agents"
 requires-python = ">=3.9"
 dependencies = ["pyyaml>=6"]

@@ -1257,8 +1257,13 @@ def scatter_asset(
     seed=42,
     margin=0.04,
     name=None,
+    ring_center=None,
+    min_radius=0.0,
+    max_radius=None,
+    clump=0.0,
+    clump_radius=1.2,
 ):
-    """Record BVH-scattered Blender linked-collection instances of an external `.blend`/`.glb`/`.gltf` asset without bloating `.glb`."""
+    """Record BVH-scattered Blender linked-collection instances (with optional annulus ring & organic clumping) without bloating `.glb`."""
     n_count = _req_int(count, "count", 1, 2000)
     s_min = _req_float(min_scale, "min_scale", 0.0, strict_min=True)
     s_max = _req_float(max_scale, "max_scale", 0.0, strict_min=True)
@@ -1283,6 +1288,17 @@ def scatter_asset(
         if not isinstance(exclude_center, (list, tuple)) or len(exclude_center) != 2:
             raise ValueError(f"exclude_center must be a 2-number (x, y) sequence, got {exclude_center!r}")
         ex_xy = (_req_float(exclude_center[0], "exclude_center[0]"), _req_float(exclude_center[1], "exclude_center[1]"))
+    min_r = _req_float(min_radius, "min_radius", 0.0)
+    max_r = None if max_radius is None else _req_float(max_radius, "max_radius", 0.0, strict_min=True)
+    if max_r is not None and max_r <= min_r:
+        raise ValueError(f"max_radius ({max_r}) must be greater than min_radius ({min_r})")
+    ring_xy = None
+    if ring_center is not None:
+        if not isinstance(ring_center, (list, tuple)) or len(ring_center) != 2:
+            raise ValueError(f"ring_center must be a 2-number (x, y) sequence, got {ring_center!r}")
+        ring_xy = (_req_float(ring_center[0], "ring_center[0]"), _req_float(ring_center[1], "ring_center[1]"))
+    clump_f = _req_float(clump, "clump", 0.0, 1.0)
+    clump_r = _req_float(clump_radius, "clump_radius", 0.0, strict_min=True)
     sd = _req_seed(seed)
     if not isinstance(asset, str) or not asset.strip():
         raise ValueError(f"asset must be a registered prototype name or local .blend/.glb/.gltf path, got {asset!r}")
@@ -1356,10 +1372,51 @@ def scatter_asset(
     my = (hi[1] - lo[1]) * marg
     x0, x1 = lo[0] + mx, hi[0] - mx
     y0, y1 = lo[1] + my, hi[1] - my
+    if max_r is not None and ring_xy is None:
+        ring_xy = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
 
     rng = random.Random(sd)
     attempts = min(max(n_count * 12, 120), 25000)
-    candidates = [(rng.uniform(x0, x1), rng.uniform(y0, y1)) for _ in range(attempts)]
+
+    def _in_bounds_and_ring(px: float, py: float) -> bool:
+        if not (x0 <= px <= x1 and y0 <= py <= y1):
+            return False
+        if max_r is not None and ring_xy is not None:
+            d = math.hypot(px - ring_xy[0], py - ring_xy[1])
+            if d < min_r or d > max_r:
+                return False
+        return True
+
+    def _draw_base_xy() -> tuple[float, float]:
+        if max_r is not None and ring_xy is not None:
+            ang = rng.uniform(0.0, math.tau)
+            rad = math.sqrt(rng.uniform(min_r * min_r, max_r * max_r))
+            return (
+                min(max(ring_xy[0] + math.cos(ang) * rad, x0), x1),
+                min(max(ring_xy[1] + math.sin(ang) * rad, y0), y1),
+            )
+        return (rng.uniform(x0, x1), rng.uniform(y0, y1))
+
+    anchors: list[tuple[float, float]] = []
+    if clump_f > 0.0:
+        n_clumps = max(2, min(n_count, int(round(max(3, n_count / 6.0)))))
+        for _ in range(n_clumps):
+            anchors.append(_draw_base_xy())
+
+    candidates: list[tuple[float, float]] = []
+    max_draws = attempts * 4
+    draws = 0
+    while len(candidates) < attempts and draws < max_draws:
+        draws += 1
+        if anchors and rng.random() < clump_f:
+            ax, ay = rng.choice(anchors)
+            cx_c = ax + rng.gauss(0.0, clump_r * 0.45)
+            cy_c = ay + rng.gauss(0.0, clump_r * 0.45)
+        else:
+            cx_c, cy_c = _draw_base_xy()
+        if _in_bounds_and_ring(cx_c, cy_c):
+            candidates.append((cx_c, cy_c))
+
     hits = ctx.scene.raycast_surface_points(target, candidates)
 
     instances: list[dict] = []

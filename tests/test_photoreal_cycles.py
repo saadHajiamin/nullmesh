@@ -262,6 +262,46 @@ def test_scatter_asset_filters_and_no_glb_bloat(tmp_path):
     assert len(manifest["asset_scatters"][0]["instances"]) == len(insts)
 
 
+def test_scatter_asset_ring_and_clump(tmp_path):
+    dummy_blend = tmp_path / "fern.blend"
+    dummy_blend.write_bytes(b"BLENDER-v402dummy")
+
+    s = Session()
+    _eval_ok(
+        s,
+        'add_terrain(size=30, depth=30, height=0.8, resolution=40, seed=25, base_thickness=0.5, name="ground") '
+        '| add_puddles(target="ground", mode="basin", radius=2.8, depth=0.35, center=(0.0, -2.5), seed=7, name="puddle")',
+    )
+    r_ring = _eval_ok(
+        s,
+        f'scatter_asset(target="ground", asset={json.dumps(str(dummy_blend))}, count=24, min_scale=0.8, max_scale=1.2, '
+        'avoid_water=False, ring_center=(0.0, -2.5), min_radius=3.2, max_radius=5.0, clump=0.65, clump_radius=0.9, '
+        'sink=0.0, seed=17, name="shore_ferns")',
+    )
+    assert r_ring["outputs"][0]["placed"] == 24
+    extra = json.loads(s.state.scene.get_extra_json())
+    insts = extra["asset_scatters"][0]["instances"]
+    assert len(insts) == 24
+    for item in insts:
+        ax, ay, _ = item["position"]
+        d = math.hypot(ax - 0.0, ay - (-2.5))
+        assert 3.2 - 1e-4 <= d <= 5.0 + 1e-4, f"instance radius {d} outside [3.2, 5.0]"
+
+    # Invalid ring/clump arguments rejected cleanly
+    assert not s.eval(
+        f'scatter_asset(target="ground", asset={json.dumps(str(dummy_blend))}, min_radius=5.0, max_radius=3.0)'
+    )["ok"]
+    assert not s.eval(
+        f'scatter_asset(target="ground", asset={json.dumps(str(dummy_blend))}, clump=1.5)'
+    )["ok"]
+    assert not s.eval(
+        f'scatter_asset(target="ground", asset={json.dumps(str(dummy_blend))}, clump_radius=0.0)'
+    )["ok"]
+    assert not s.eval(
+        f'scatter_asset(target="ground", asset={json.dumps(str(dummy_blend))}, ring_center=(1.0,))'
+    )["ok"]
+
+
 def test_rain_particles_thin_and_translucent():
     s = Session()
     _eval_ok(s, 'box(2, 2, 2, name="b") | add_rain_particles(count=12, slant_deg=0.0, seed=5)')
@@ -311,6 +351,22 @@ def test_upgraded_render_py_ast_and_markers(tmp_path):
         "basin_center",
         "MAXIMUM",
         "wet_coat_roughness",
+        "_apply_shading",
+        "EDGE_SPLIT",
+        "_apply_ground",
+        "NullMeshGround",
+        "ShaderNodeBevel",
+        "Anisotropic Rotation",
+        "ShaderNodeAmbientOcclusion",
+        "Pointiness",
+        "carbon_fiber",
+        "wood_grain",
+        "marble",
+        "_apply_compositor",
+        "CompositorNodeGlare",
+        "FOG_GLOW",
+        "0.015",
+        "clip_start",
     ):
         assert marker in src, f"missing expected marker {marker!r} in render.py"
 

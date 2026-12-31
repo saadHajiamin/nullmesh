@@ -117,6 +117,11 @@ Each pack is imported **only** when one of its commands is called (zero cross-pa
 - **Terrain-carved puddles & urban wet masks (`add_puddles`)**: Supports `mode="basin"` (organic carved terrain depression, rippled `IOR 1.333` water slab, height-driven shoreline wet mud shader), `mode="organic"` (irregular watertight contours with min-spacing filter), and `mode="mask"` (noise-masked wet roughness/coat that preserves road markings).
 - **Linked collection instancing (`scatter_asset`)**: Scatters external `.blend`/`.glb`/`.gltf` prototypes via BVH raycasts (with `avoid_water`, `exclude_center`/`exclude_radius`, `min_spacing`, slope alignment) into `scene.json["asset_scatters"]` so Blender uses lightweight `COLLECTION` instances without bloating `.glb`.
 - **Upgraded headless Cycles `render.py`**: Fixes vertical brick UV stretching (`SeparateXYZ -> ADD -> CombineXYZ -> Brick`), wires non-HDRI gradient skies + bounded `NullMeshFogDomain` `Volume Scatter` haze/god rays, turns rain streaks thin/translucent (`visible_shadow=False`), and applies laptop-friendly OIDN denoising, adaptive sampling, and bounce limits.
+- **Studio & Realism Pass (`v0.2.0`)**:
+  - Auto-smooth shading (`EDGE_SPLIT` at 32° for CAD creases) and Cycles `ShaderNodeBevel` micro-edge rounding on machined parts.
+  - Procedural Cycles PBR shaders (`anisotropic`/`brushed_metal`, `chrome`, `carbon_fiber`, `wood_grain`, `marble`) plus `grime` (AO crevices), `edge_wear` (`Pointiness`), and `rust` overlays.
+  - Native `NullMeshGround` studio floor (`add_ground`), millimeter/macro-calibrated light scaling and camera `clip_start`, and Cycles compositor bloom (`FOG_GLOW`) + vignette.
+  - Shoreline ring/annulus and organic clump placement in `scatter_asset` (`ring_center`, `min_radius`, `max_radius`, `clump`, `clump_radius`).
 
 ## Phase 7 Highlights & P6-V Fixes
 

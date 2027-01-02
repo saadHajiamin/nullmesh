@@ -7,7 +7,7 @@ use crate::mesh::{validate_raw_mesh, MeshData, Part};
 use glam::{DMat4, DQuat, DVec3};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn normalize_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
@@ -69,7 +69,10 @@ fn parse_stl_bytes(bytes: &[u8], scale: f64, base_name: &str) -> Result<(Vec<Par
     let mut warnings = Vec::new();
 
     let mut intern = |x: f32, y: f32, z: f32| -> Result<u32, String> {
-        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        let sx = f64::from(x) * scale;
+        let sy = f64::from(y) * scale;
+        let sz = f64::from(z) * scale;
+        if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
             return Err("STL contains non-finite vertex coordinates".to_string());
         }
         let key = [
@@ -79,7 +82,7 @@ fn parse_stl_bytes(bytes: &[u8], scale: f64, base_name: &str) -> Result<(Vec<Par
         ];
         Ok(*vert_map.entry(key).or_insert_with(|| {
             let id = positions.len() as u32;
-            positions.push(DVec3::new(f64::from(x) * scale, f64::from(y) * scale, f64::from(z) * scale));
+            positions.push(DVec3::new(sx, sy, sz));
             id
         }))
     };
@@ -161,6 +164,7 @@ fn parse_mtl_file(path: &Path, warnings: &mut Vec<String>) -> HashMap<String, Ma
     let mut current_name: Option<String> = None;
     let mut current_mat = Material::default();
     let mut current_metallic_hint = 0.0f32;
+    let mut current_has_pr = false;
 
     let flush = |name: &mut Option<String>, mat: &mut Material, out: &mut HashMap<String, Material>| {
         if let Some(n) = name.take() {
@@ -168,23 +172,75 @@ fn parse_mtl_file(path: &Path, warnings: &mut Vec<String>) -> HashMap<String, Ma
         }
     };
 
+    let strip_mtl_map_opts = |raw_val: &str| -> String {
+        // Skip standard Wavefront MTL texture options (-bm, -s, -o, -t, -clamp, etc.)
+        // while preserving spaces in the trailing texture filename.
+        let mut rest = raw_val.trim();
+        while rest.starts_with('-') {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let flag = parts.next().unwrap_or("");
+            let after_flag = parts.next().unwrap_or("").trim_start();
+            let skip_args = match flag {
+                "-bm" | "-boost" | "-clamp" | "-blendu" | "-blendv" | "-cc" | "-imfchan" | "-texres" => 1,
+                "-mm" => 2,
+                "-o" | "-s" | "-t" => {
+                    // Up to 3 numeric values (u [v [w]]).
+                    let mut rem = after_flag;
+                    let mut consumed = 0usize;
+                    while consumed < 3 {
+                        let mut p = rem.splitn(2, char::is_whitespace);
+                        let tok = p.next().unwrap_or("");
+                        if tok.parse::<f32>().is_ok() {
+                            rem = p.next().unwrap_or("").trim_start();
+                            consumed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rest = rem;
+                    continue;
+                }
+                _ => break,
+            };
+            let mut rem = after_flag;
+            for _ in 0..skip_args {
+                let mut p = rem.splitn(2, char::is_whitespace);
+                let _ = p.next();
+                rem = p.next().unwrap_or("").trim_start();
+            }
+            rest = rem;
+        }
+        rest.trim_matches('"').trim().to_string()
+    };
+
     let resolve_tex = |raw_val: &str, warnings: &mut Vec<String>| -> Option<String> {
-        let trimmed = raw_val.trim();
-        let file_token = trimmed.split_whitespace().last().unwrap_or(trimmed);
+        let file_token = strip_mtl_map_opts(raw_val);
         if file_token.is_empty() {
             return None;
         }
-        let candidate = if Path::new(file_token).is_absolute() {
-            PathBuf::from(file_token)
-        } else {
-            mtl_dir.join(file_token)
-        };
-        if candidate.is_file() {
-            Some(candidate.to_string_lossy().into_owned())
-        } else {
-            warnings.push(format!("MTL texture '{}' not found", candidate.display()));
-            None
+        let rel = Path::new(&file_token);
+        if rel.is_absolute()
+            || rel.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            warnings.push(format!(
+                "MTL texture path '{file_token}' rejected (must stay inside MTL directory)"
+            ));
+            return None;
         }
+        let candidate = mtl_dir.join(rel);
+        if !candidate.is_file() {
+            warnings.push(format!("MTL texture '{}' not found", candidate.display()));
+            return None;
+        }
+        if let (Ok(base), Ok(canon)) = (mtl_dir.canonicalize(), candidate.canonicalize()) {
+            if !canon.starts_with(&base) {
+                warnings.push(format!(
+                    "MTL texture path '{file_token}' escapes MTL directory"
+                ));
+                return None;
+            }
+        }
+        Some(candidate.to_string_lossy().into_owned())
     };
 
     for raw_line in text.lines() {
@@ -202,6 +258,7 @@ fn parse_mtl_file(path: &Path, warnings: &mut Vec<String>) -> HashMap<String, Ma
                 current_mat = Material::default();
                 current_mat.preset = name.to_string();
                 current_metallic_hint = 0.0;
+                current_has_pr = false;
             }
             "Kd" => {
                 if let (Some(r), Some(g), Some(b)) = (
@@ -240,14 +297,17 @@ fn parse_mtl_file(path: &Path, warnings: &mut Vec<String>) -> HashMap<String, Ma
                 if let Some(r) = iter.next().and_then(|s| s.parse::<f32>().ok()) {
                     if r.is_finite() {
                         current_mat.roughness = r.clamp(0.02, 1.0);
+                        current_has_pr = true;
                     }
                 }
             }
             "Ns" => {
-                if let Some(ns) = iter.next().and_then(|s| s.parse::<f32>().ok()) {
-                    if ns.is_finite() && ns >= 0.0 {
-                        let rough = (2.0 / (ns + 2.0)).powf(0.25).clamp(0.02, 1.0);
-                        current_mat.roughness = rough;
+                if !current_has_pr {
+                    if let Some(ns) = iter.next().and_then(|s| s.parse::<f32>().ok()) {
+                        if ns.is_finite() && ns >= 0.0 {
+                            let rough = (2.0 / (ns + 2.0)).powf(0.25).clamp(0.02, 1.0);
+                            current_mat.roughness = rough;
+                        }
                     }
                 }
             }
@@ -398,14 +458,18 @@ fn parse_obj_file(
                 let x: f64 = xs.parse().map_err(|_| format!("bad OBJ vertex '{xs}'"))?;
                 let y: f64 = ys.parse().map_err(|_| format!("bad OBJ vertex '{ys}'"))?;
                 let z: f64 = zs.parse().map_err(|_| format!("bad OBJ vertex '{zs}'"))?;
-                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                let sx = x * scale;
+                let sy = y * scale;
+                let sz = z * scale;
+                if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) {
                     return Err("OBJ contains non-finite vertex coordinates".to_string());
                 }
-                global_pos.push(DVec3::new(x * scale, y * scale, z * scale));
+                global_pos.push(DVec3::new(sx, sy, sz));
             }
             "vt" => {
-                if let (Some(us), Some(vs)) = (iter.next(), iter.next()) {
-                    if let (Ok(u), Ok(v)) = (us.parse::<f32>(), vs.parse::<f32>()) {
+                if let Some(us) = iter.next() {
+                    if let Ok(u) = us.parse::<f32>() {
+                        let v = iter.next().and_then(|vs| vs.parse::<f32>().ok()).unwrap_or(0.0);
                         global_uv.push([
                             if u.is_finite() { u } else { 0.0 },
                             if v.is_finite() { v } else { 0.0 },
@@ -416,12 +480,23 @@ fn parse_obj_file(
             "mtllib" => {
                 let rest = line.strip_prefix("mtllib").unwrap_or("").trim();
                 if !rest.is_empty() {
-                    let mtl_path = if Path::new(rest).is_absolute() {
-                        PathBuf::from(rest)
+                    let rel = Path::new(rest);
+                    if rel.is_absolute()
+                        || rel.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        warnings.push(format!("mtllib path '{rest}' rejected (must stay inside OBJ directory)"));
                     } else {
-                        obj_dir.join(rest)
-                    };
-                    mtl_lib.extend(parse_mtl_file(&mtl_path, &mut warnings));
+                        let mtl_path = obj_dir.join(rel);
+                        let confined = match (obj_dir.canonicalize(), mtl_path.canonicalize()) {
+                            (Ok(base), Ok(canon)) => canon.starts_with(&base),
+                            _ => true,
+                        };
+                        if confined {
+                            mtl_lib.extend(parse_mtl_file(&mtl_path, &mut warnings));
+                        } else {
+                            warnings.push(format!("mtllib path '{rest}' escapes OBJ directory"));
+                        }
+                    }
                 }
             }
             "usemtl" => {
@@ -604,7 +679,7 @@ fn read_accessor_bytes<'a>(
             .checked_mul(stride)
             .and_then(|x| x.checked_add(elem_size))
             .ok_or("GLB accessor span overflow")?;
-        if start + needed > bv_end {
+        if start.checked_add(needed).is_none_or(|end| end > bv_end) {
             return Err(format!("GLB accessor {acc_idx} overflows bufferView"));
         }
     }
@@ -755,13 +830,17 @@ fn gltf_node_local_matrix(node: &Value) -> DMat4 {
         .and_then(|v| v.as_array())
         .filter(|a| a.len() == 4)
         .map(|a| {
-            DQuat::from_xyzw(
+            let q = DQuat::from_xyzw(
                 a[0].as_f64().unwrap_or(0.0),
                 a[1].as_f64().unwrap_or(0.0),
                 a[2].as_f64().unwrap_or(0.0),
                 a[3].as_f64().unwrap_or(1.0),
-            )
-            .normalize()
+            );
+            if q.length_squared() > 1e-12 && q.is_finite() {
+                q.normalize()
+            } else {
+                DQuat::IDENTITY
+            }
         })
         .unwrap_or(DQuat::IDENTITY);
     let s = node
@@ -809,7 +888,7 @@ fn parse_glb_bytes(
         let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
         let ctype = &bytes[off + 4..off + 8];
         off += 8;
-        if off + clen > total_len {
+        if off.checked_add(clen).is_none_or(|end| end > total_len) {
             return Err("truncated GLB chunk".to_string());
         }
         if ctype == b"JSON" && json_chunk.is_none() {
@@ -827,11 +906,18 @@ fn parse_glb_bytes(
 
     if let Some(req) = doc.get("extensionsRequired").and_then(|v| v.as_array()) {
         for ext in req {
-            if ext.as_str() == Some("KHR_draco_mesh_compression") {
-                return Err(
-                    "GLB requires KHR_draco_mesh_compression, which is not supported by the pure-Rust importer; re-export without Draco or use KHR_mesh_quantization"
-                        .to_string(),
-                );
+            if let Some(ext_name) = ext.as_str() {
+                if ext_name == "KHR_draco_mesh_compression" {
+                    return Err(
+                        "GLB requires KHR_draco_mesh_compression, which is not supported by the pure-Rust importer; re-export without Draco or use KHR_mesh_quantization"
+                            .to_string(),
+                    );
+                }
+                if ext_name != "KHR_mesh_quantization" {
+                    return Err(format!(
+                        "GLB requires unsupported extension '{ext_name}'"
+                    ));
+                }
             }
         }
     }
@@ -1403,10 +1489,8 @@ fn parse_step_file(
             n.y += (a.z - b.z) * (a.x + b.x);
             n.z += (a.x - b.x) * (a.y + b.y);
         }
-        let Some(mut normal) = n.try_normalize() else { return };
-        if !same_sense {
-            normal = -normal;
-        }
+        let Some(normal) = n.try_normalize() else { return };
+        let _ = same_sense;
         let ref_up = if normal.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
         let u_ax = ref_up.cross(normal).normalize();
         let v_ax = normal.cross(u_ax).normalize();

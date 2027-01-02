@@ -427,15 +427,40 @@ pub fn terrain_slab(
     if !base_z.is_finite() {
         return Err("terrain base_z must be finite".to_string());
     }
-    let cols = res_x + 1;
-    let rows = res_y + 1;
-    let expected = cols * rows;
+    let cols = res_x
+        .checked_add(1)
+        .ok_or_else(|| "terrain res_x overflow".to_string())?;
+    let rows = res_y
+        .checked_add(1)
+        .ok_or_else(|| "terrain res_y overflow".to_string())?;
+    let expected = cols
+        .checked_mul(rows)
+        .ok_or_else(|| "terrain grid size overflow".to_string())?;
     if heights.len() != expected {
         return Err(format!(
             "terrain heights length {} does not match grid {cols}x{rows} ({expected})",
             heights.len()
         ));
     }
+    let vert_cap = res_x
+        .checked_add(res_y)
+        .and_then(|s| s.checked_mul(2))
+        .and_then(|s| expected.checked_add(s))
+        .and_then(|s| s.checked_add(1))
+        .ok_or_else(|| "terrain vertex count overflow".to_string())?;
+    if vert_cap > u32::MAX as usize {
+        return Err(format!("terrain vertex count {vert_cap} exceeds u32::MAX"));
+    }
+    let face_cap = res_x
+        .checked_mul(res_y)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| {
+            res_x
+                .checked_add(res_y)
+                .and_then(|s| s.checked_mul(6))
+                .and_then(|s| n.checked_add(s))
+        })
+        .ok_or_else(|| "terrain face count overflow".to_string())?;
     for &h in heights {
         if !h.is_finite() {
             return Err("terrain heights must all be finite".to_string());
@@ -450,7 +475,7 @@ pub fn terrain_slab(
     let dx = width / res_x as f64;
     let dy = depth / res_y as f64;
 
-    let mut positions = Vec::with_capacity(expected + 2 * (res_x + res_y) + 1);
+    let mut positions = Vec::with_capacity(vert_cap);
     for j in 0..rows {
         let y = y0 + dy * j as f64;
         for i in 0..cols {
@@ -460,7 +485,7 @@ pub fn terrain_slab(
     }
 
     let top_idx = |i: usize, j: usize| -> u32 { (j * cols + i) as u32 };
-    let mut faces = Vec::with_capacity(res_x * res_y * 2 + 6 * (res_x + res_y));
+    let mut faces = Vec::with_capacity(face_cap);
     for j in 0..res_y {
         for i in 0..res_x {
             let a = top_idx(i, j);
@@ -577,7 +602,7 @@ pub fn count_open_edges(part: &Part) -> usize {
     let (lo, hi) = part.bounds();
     let scale = 1.0 / ((hi - lo).length().max(1e-6) * 1e-8);
     let q = |idx: u32| -> [i64; 3] {
-        let p = part.pos(idx);
+        let p = part.pos(idx) - lo;
         [
             (p.x * scale).round() as i64,
             (p.y * scale).round() as i64,
@@ -1479,15 +1504,18 @@ pub fn merge_by_distance(part: &mut Part, distance: f64) -> Result<serde_json::V
         return Err(format!("part '{}' is empty", part.name));
     }
 
+    let (lo, _) = part.bounds();
+    let origin = if lo.is_finite() { lo } else { DVec3::ZERO };
     let m = part.mesh_mut();
     let cell = distance.max(1e-12);
     let dist_sq = distance * distance;
     let inv = 1.0 / cell;
     let cell_of = |p: DVec3| -> [i64; 3] {
+        let rel = p - origin;
         [
-            (p.x * inv).floor() as i64,
-            (p.y * inv).floor() as i64,
-            (p.z * inv).floor() as i64,
+            (rel.x * inv).floor() as i64,
+            (rel.y * inv).floor() as i64,
+            (rel.z * inv).floor() as i64,
         ]
     };
 
@@ -1511,9 +1539,12 @@ pub fn merge_by_distance(part: &mut Part, distance: f64) -> Result<serde_json::V
         let ck = cell_of(p);
         let mut found: Option<u32> = None;
         'search: for dx in -1..=1 {
+            let Some(nx) = ck[0].checked_add(dx) else { continue };
             for dy in -1..=1 {
+                let Some(ny) = ck[1].checked_add(dy) else { continue };
                 for dz in -1..=1 {
-                    let nk = [ck[0] + dx, ck[1] + dy, ck[2] + dz];
+                    let Some(nz) = ck[2].checked_add(dz) else { continue };
+                    let nk = [nx, ny, nz];
                     if let Some(bucket) = grid.get(&nk) {
                         for &rep in bucket {
                             let rp = sum_pos[rep as usize] / f64::from(counts[rep as usize]);

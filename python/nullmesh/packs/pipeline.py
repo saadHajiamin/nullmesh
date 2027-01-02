@@ -143,6 +143,35 @@ def batch_variants(
             ld = json.loads(v_scene.get_lookdev_json())
             if ld.get("backdrop_mode") == "starfield":
                 v_scene.set_lookdev_ext(json.dumps({"backdrop_seed": max(0, s_int)}))
+            if len(seed_list) > 1:
+                prng = random.Random(s_int)
+                for pname in v_scene.names(target):
+                    mesh = v_scene.get_mesh(pname)
+                    verts = mesh["positions"]
+                    if not verts:
+                        continue
+                    lo = [min(p[k] for p in verts) for k in range(3)]
+                    hi = [max(p[k] for p in verts) for k in range(3)]
+                    diag = max(math.sqrt(sum((hi[k] - lo[k]) ** 2 for k in range(3))), 1e-4)
+                    amp = diag * 0.015
+                    new_pos = [
+                        [
+                            p[0] + prng.uniform(-amp, amp),
+                            p[1] + prng.uniform(-amp, amp),
+                            p[2] + prng.uniform(-amp * 0.35, amp) * (0.0 if abs(p[2] - lo[2]) < 1e-5 else 1.0),
+                        ]
+                        for p in verts
+                    ]
+                    v_scene.set_mesh(
+                        pname,
+                        new_pos,
+                        mesh["faces"],
+                        mesh["uvs"] or None,
+                        mesh["vertex_colors"] or None,
+                        mesh["vertex_ao"] or None,
+                        mesh["edge_wear"] or None,
+                        face_materials=mesh.get("face_materials") or None,
+                    )
             meta_entry["seed"] = s_int
 
         img_file = out_path / f"variant_{idx:02d}.png"
@@ -223,9 +252,20 @@ def swap_asset(
         chosen_mat.pop("preset", None)
     mat_json = json.dumps(chosen_mat)
 
-    ctx.scene.remove_part(tname)
+    existing = set(ctx.scene.names("all"))
+    add_name = tname
+    needs_rename = "." in tname
+    if needs_rename:
+        i = 0
+        while f"swap_tmp_{i}" in existing:
+            i += 1
+        add_name = f"swap_tmp_{i}"
+
+    # Add first before removing old part so dotted names or validation errors never destroy the old part.
+    if not needs_rename:
+        ctx.scene.remove_part(tname)
     ctx.scene.add_mesh(
-        tname,
+        add_name,
         new_pos,
         rep_mesh["faces"],
         rep_mesh["uvs"] or None,
@@ -237,6 +277,18 @@ def swap_asset(
         tags=old_meta.get("tags") or None,
         material=mat_json,
     )
+    if needs_rename:
+        ctx.scene.remove_part(tname)
+        ctx.scene.rename_part(add_name, tname)
+    old_vis = old_meta.get("visibility")
+    if isinstance(old_vis, dict):
+        ctx.scene.set_visibility(
+            tname,
+            viewport=old_vis.get("viewport"),
+            render=old_vis.get("render"),
+            shadow=old_vis.get("shadow"),
+            ray=old_vis.get("ray"),
+        )
     return {
         "type": "swap_asset",
         "target": tname,
@@ -326,6 +378,7 @@ def randomize_seed(
             mesh["vertex_colors"] or None,
             mesh["vertex_ao"] or None,
             mesh["edge_wear"] or None,
+            face_materials=mesh.get("face_materials") or None,
         )
         perturbed.append(pname)
 

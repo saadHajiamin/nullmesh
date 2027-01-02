@@ -105,8 +105,20 @@ def _target(val) -> str:
     return val
 
 
+_OPAQUE_RESET: dict = {
+    "transmission": 0.0,
+    "opacity": 1.0,
+    "clearcoat": 0.0,
+    "subsurface": 0.0,
+    "anisotropy": 0.0,
+    "sheen": 0.0,
+    "additive": False,
+}
+
+
 def _apply(ctx, target: str, payload: dict, name: str, preset: str | None = None) -> dict:
-    ctx.scene.set_material_ext(target, json.dumps(payload))
+    full_payload = {**_OPAQUE_RESET, **payload}
+    ctx.scene.set_material_ext(target, json.dumps(full_payload))
     out = {"type": "material", "material": name, "target": target}
     if preset is not None:
         out["preset"] = preset

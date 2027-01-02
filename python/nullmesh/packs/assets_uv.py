@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -617,12 +618,13 @@ def import_svg(
             for pts, closed in _parse_svg_path(d, segs):
                 raw_loops.append(([_mat_apply(mat, x, y) for x, y in pts], closed))
         elif tag == "rect":
-            x = float(el.attrib.get("x", 0.0))
-            y = float(el.attrib.get("y", 0.0))
-            w = float(el.attrib.get("width", 0.0))
-            h = float(el.attrib.get("height", 0.0))
-            rx = min(float(el.attrib.get("rx", 0.0) or 0.0), w * 0.5)
-            ry = min(float(el.attrib.get("ry", rx) or 0.0), h * 0.5)
+            x = _svg_len_px(el.attrib.get("x")) or 0.0
+            y = _svg_len_px(el.attrib.get("y")) or 0.0
+            w = _svg_len_px(el.attrib.get("width")) or 0.0
+            h = _svg_len_px(el.attrib.get("height")) or 0.0
+            rx = min(_svg_len_px(el.attrib.get("rx")) or 0.0, w * 0.5)
+            ry_raw = _svg_len_px(el.attrib.get("ry"))
+            ry = min(rx if ry_raw is None else ry_raw, h * 0.5)
             if w > 0.0 and h > 0.0:
                 if rx > 1e-6 and ry > 1e-6:
                     pts = []
@@ -640,18 +642,18 @@ def import_svg(
                     pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
                 raw_loops.append(([_mat_apply(mat, px, py) for px, py in pts], True))
         elif tag == "circle":
-            cx = float(el.attrib.get("cx", 0.0))
-            cy = float(el.attrib.get("cy", 0.0))
-            r = float(el.attrib.get("r", 0.0))
+            cx = _svg_len_px(el.attrib.get("cx")) or 0.0
+            cy = _svg_len_px(el.attrib.get("cy")) or 0.0
+            r = _svg_len_px(el.attrib.get("r")) or 0.0
             if r > 0.0:
                 n = max(12, segs * 2)
                 pts = [(cx + math.cos(math.tau * k / n) * r, cy + math.sin(math.tau * k / n) * r) for k in range(n)]
                 raw_loops.append(([_mat_apply(mat, px, py) for px, py in pts], True))
         elif tag == "ellipse":
-            cx = float(el.attrib.get("cx", 0.0))
-            cy = float(el.attrib.get("cy", 0.0))
-            rx = float(el.attrib.get("rx", 0.0))
-            ry = float(el.attrib.get("ry", 0.0))
+            cx = _svg_len_px(el.attrib.get("cx")) or 0.0
+            cy = _svg_len_px(el.attrib.get("cy")) or 0.0
+            rx = _svg_len_px(el.attrib.get("rx")) or 0.0
+            ry = _svg_len_px(el.attrib.get("ry")) or 0.0
             if rx > 0.0 and ry > 0.0:
                 n = max(12, segs * 2)
                 pts = [(cx + math.cos(math.tau * k / n) * rx, cy + math.sin(math.tau * k / n) * ry) for k in range(n)]
@@ -665,10 +667,10 @@ def import_svg(
             if len(pts) >= 2:
                 raw_loops.append(([_mat_apply(mat, px, py) for px, py in pts], False))
         elif tag == "line":
-            x1 = float(el.attrib.get("x1", 0.0))
-            y1 = float(el.attrib.get("y1", 0.0))
-            x2 = float(el.attrib.get("x2", 0.0))
-            y2 = float(el.attrib.get("y2", 0.0))
+            x1 = _svg_len_px(el.attrib.get("x1")) or 0.0
+            y1 = _svg_len_px(el.attrib.get("y1")) or 0.0
+            x2 = _svg_len_px(el.attrib.get("x2")) or 0.0
+            y2 = _svg_len_px(el.attrib.get("y2")) or 0.0
             raw_loops.append(([_mat_apply(mat, x1, y1), _mat_apply(mat, x2, y2)], False))
 
     walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
@@ -760,9 +762,14 @@ def import_svg(
             pname = base_name if len(outers) == 1 else f"{base_name}_{oi + 1}"
             created = tmp.extrude_profile(outlines, ed, slices=1, twist_deg=0.0, scale_top=(1.0, 1.0), name=pname)
             if plane == "xz":
+                tmp.set_part_meta(created, pivot=[0.0, 0.0, 0.0])
                 tmp.rotate(90.0, 0.0, 0.0, created)
+                tmp.set_part_meta(created, clear_pivot=True)
             elif plane == "yz":
-                tmp.rotate(0.0, 90.0, 0.0, created)
+                tmp.set_part_meta(created, pivot=[0.0, 0.0, 0.0])
+                tmp.rotate(90.0, 0.0, 0.0, created)
+                tmp.rotate(0.0, 0.0, 90.0, created)
+                tmp.set_part_meta(created, clear_pivot=True)
             ctx.scene.absorb(tmp)
     elif preview:
         rad = max(max(vb_w, vb_h) * sc * 0.008, ctx.mm(1.5))
@@ -1287,12 +1294,46 @@ _PH_USER_AGENT = "NullMesh/0.1 (https://github.com/saadHajiamin/nullmesh)"
 _PH_VALID_RES = ("1k", "2k", "4k", "8k")
 _PH_RES_FALLBACK = ("2k", "1k", "4k", "8k")
 _PH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+_PH_ALLOWED_HOSTS = ("api.polyhaven.com", "dl.polyhaven.org")
+_PH_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+
+
+def _validate_ph_url(url: str) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"invalid Poly Haven URL: {url!r}")
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme != "https":
+        raise ValueError(f"only https:// URLs are allowed for Poly Haven downloads, got {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"URL credentials are not allowed: {url!r}")
+    host = (parsed.hostname or "").lower()
+    if not (
+        host in _PH_ALLOWED_HOSTS
+        or host.endswith(".polyhaven.com")
+        or host.endswith(".polyhaven.org")
+    ):
+        raise ValueError(f"URL host {host!r} is not an allowed Poly Haven host")
+    return url.strip()
 
 
 def _http_get_bytes(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": _PH_USER_AGENT})
+    safe_url = _validate_ph_url(url)
+    req = urllib.request.Request(safe_url, headers={"User-Agent": _PH_USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read()
+        cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+        if cl and cl.isdigit() and int(cl) > _PH_MAX_DOWNLOAD_BYTES:
+            raise ValueError(f"download exceeds {_PH_MAX_DOWNLOAD_BYTES} byte safety limit: {safe_url}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _PH_MAX_DOWNLOAD_BYTES:
+                raise ValueError(f"download exceeds {_PH_MAX_DOWNLOAD_BYTES} byte safety limit: {safe_url}")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def _safe_cache_path(base_dir: Path, rel_path: str) -> Path:
@@ -1405,20 +1446,23 @@ def fetch_polyhaven(
     info: dict | None = None
 
     if manifest_file.is_file():
-        cand = json.loads(manifest_file.read_text(encoding="utf-8"))
-        rec_files = cand.get("files") or []
-        rec_kind = cand.get("kind")
-        fmt_ok = rec_kind != "model" or cand.get("format") == m_fmt
-        kind_ok = k_req == "auto" or rec_kind == k_req
-        if (
-            isinstance(cand, dict)
-            and kind_ok
-            and fmt_ok
-            and rec_files
-            and all(Path(fp).is_file() and Path(fp).stat().st_size > 0 for fp in rec_files)
-        ):
-            info = cand
-            cached = True
+        try:
+            cand = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            cand = None
+        if isinstance(cand, dict):
+            rec_files = cand.get("files") or []
+            rec_kind = cand.get("kind")
+            fmt_ok = rec_kind != "model" or cand.get("format") == m_fmt
+            kind_ok = k_req == "auto" or rec_kind == k_req
+            if (
+                kind_ok
+                and fmt_ok
+                and rec_files
+                and all(Path(fp).is_file() and Path(fp).stat().st_size > 0 for fp in rec_files)
+            ):
+                info = cand
+                cached = True
 
     if info is None:
         meta_raw = _http_get_bytes(f"{_PH_API_BASE}/{aid}")

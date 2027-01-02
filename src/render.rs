@@ -178,7 +178,9 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-fn draw_label(img: &mut [u8], width: usize, ox: usize, oy: usize, text: &str) {
+fn draw_label(img: &mut [u8], width: usize, size: usize, ox: usize, oy: usize, text: &str) {
+    let max_x = ox + size;
+    let max_y = oy + size;
     for (ci, ch) in text.chars().enumerate() {
         for (row, bits) in glyph(ch).iter().enumerate() {
             for col in 0..5 {
@@ -188,8 +190,12 @@ fn draw_label(img: &mut [u8], width: usize, ox: usize, oy: usize, text: &str) {
                 for (sx, sy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let x = ox + 10 + ci * 12 + col * 2 + sx;
                     let y = oy + 10 + row * 2 + sy;
-                    let i = (y * width + x) * 3;
-                    img[i..i + 3].copy_from_slice(&[150, 158, 175]);
+                    if x < max_x && y < max_y {
+                        let i = (y * width + x) * 3;
+                        if i + 3 <= img.len() {
+                            img[i..i + 3].copy_from_slice(&[150, 158, 175]);
+                        }
+                    }
                 }
             }
         }
@@ -198,13 +204,21 @@ fn draw_label(img: &mut [u8], width: usize, ox: usize, oy: usize, text: &str) {
 
 /// Writes the tiled PNG and returns the percentage of pixels covered by geometry.
 pub fn snapshot(parts: &[Part], size: usize, path: &str) -> Result<f64, String> {
+    if !(16..=4096).contains(&size) {
+        return Err(format!("snapshot tile size must be between 16 and 4096, got {size}"));
+    }
     let views = views();
-    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.world_positions()));
-    let center = if parts.is_empty() { DVec3::ZERO } else { (lo + hi) * 0.5 };
+    let visible_iter = || parts.iter().filter(|p| p.visibility.viewport);
+    let (lo, hi) = bounds(visible_iter().flat_map(|p| p.world_positions()));
+    let center = if lo.is_finite() && hi.is_finite() {
+        (lo + hi) * 0.5
+    } else {
+        DVec3::ZERO
+    };
 
     let mut extent = 1e-9f64;
     for v in &views {
-        for p in parts.iter().flat_map(|p| p.world_positions()) {
+        for p in visible_iter().flat_map(|p| p.world_positions()) {
             let q = p - center;
             extent = extent.max(q.dot(v.right).abs()).max(q.dot(v.up).abs());
         }
@@ -232,9 +246,15 @@ pub fn snapshot(parts: &[Part], size: usize, path: &str) -> Result<f64, String> 
         }
     }
     for (k, v) in views.iter().enumerate() {
-        draw_label(&mut img, width, (k % 2) * size, (k / 2) * size, v.label);
+        draw_label(&mut img, width, size, (k % 2) * size, (k / 2) * size, v.label);
     }
 
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory '{}': {e}", parent.display()))?;
+        }
+    }
     let file = File::create(path).map_err(|e| format!("cannot create '{path}': {e}"))?;
     PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Up)
         .write_image(&img, width as u32, width as u32, ExtendedColorType::Rgb8)

@@ -54,7 +54,7 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     let c_depth = linear_depth(in.uv, px);
     let focus_d = max(d.params.y, 0.05);
     let fstop = max(d.params.z, 0.7);
-    let coc = clamp(abs(c_depth - focus_d) / focus_d * (4.0 / fstop) * d.params.w * 0.35, 0.0, d.params.w);
+    let coc = clamp(abs(c_depth - focus_d) / max(c_depth, 1e-4) * (4.0 / fstop) * d.params.w * 0.35, 0.0, d.params.w);
     if (coc < 0.25) {
         return vec4<f32>(center, 1.0);
     }
@@ -79,8 +79,8 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
         let suv = clamp(in.uv + taps[i] * coc * d.inv_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
         let spx = clamp(vec2<i32>(i32(suv.x * d.inv_size.z), i32(suv.y * d.inv_size.w)), vec2<i32>(0), dims - vec2<i32>(1));
         let s_depth = linear_depth(suv, spx);
-        let s_coc = clamp(abs(s_depth - focus_d) / focus_d * (4.0 / fstop) * d.params.w * 0.35, 0.0, d.params.w);
-        let wt = clamp((s_coc + 0.5) / (coc + 0.5), 0.15, 1.0);
+        let s_coc = clamp(abs(s_depth - focus_d) / max(s_depth, 1e-4) * (4.0 / fstop) * d.params.w * 0.35, 0.0, d.params.w);
+        let wt = select(clamp((s_coc + 0.5) / (coc + 0.5), 0.15, 1.0), 0.0, s_depth < c_depth && s_coc < 0.5);
         acc += textureSampleLevel(hdr_tex, lin_sampler, suv, 0.0).rgb * wt;
         wsum += wt;
     }

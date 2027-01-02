@@ -6,7 +6,6 @@ import json
 import math
 import tempfile
 import time
-from pathlib import Path
 
 from .._nullmesh import linear_rgba_to_srgb_rgb24
 from ..registry import NullMeshError
@@ -22,8 +21,11 @@ def _load_mitsuba():
         raise NullMeshError(
             "Mitsuba 3 is not installed; install optional extra: pip install nullmesh[pathtrace]"
         ) from e
-    if mi.variant() != "scalar_rgb":
-        mi.set_variant("scalar_rgb")
+    try:
+        if mi.variant() != "scalar_rgb":
+            mi.set_variant("scalar_rgb")
+    except (RuntimeError, ValueError, AttributeError) as e:
+        raise NullMeshError(f"failed to initialize Mitsuba scalar_rgb variant: {e}") from e
     return mi
 
 
@@ -118,9 +120,14 @@ def _fog_bounds(payload: dict, eye: list[float]) -> tuple[list[float], list[floa
 
 def _build_scene_dicts(mi, payload: dict, ply_entries: list[dict], width: int, height: int, spp: int):
     cam = payload["camera"]
-    eye = cam.get("position", cam["eye"])
-    target = cam["target"]
+    eye = list(cam.get("position", cam["eye"]))
+    target = list(cam["target"])
+    if _dist(eye, target) < 1e-9:
+        eye = [target[0], target[1] - 1.0, target[2]]
+    cam_dir = _normalize([target[k] - eye[k] for k in range(3)])
     up = _normalize(cam["up"])
+    if abs(cam_dir[0] * up[0] + cam_dir[1] * up[1] + cam_dir[2] * up[2]) > 0.999:
+        up = _safe_up(cam_dir)
     fov_y_deg = max(1.0, min(175.0, float(cam["fov_y_deg"])))
     scene_radius = max(float(payload["scene_radius"]), 1e-4)
     near_clip = max(1e-6, float(cam.get("near", scene_radius * 0.01)))
@@ -190,8 +197,8 @@ def _build_scene_dicts(mi, payload: dict, ply_entries: list[dict], width: int, h
         inten = max(0.0, float(light.get("intensity", 1.0)))
         if inten <= 0.0:
             continue
-        pos = light.get("position", [0.0, 0.0, 5.0])
-        tgt = light.get("target", payload["scene_center"])
+        pos = list(light.get("position", [0.0, 0.0, 5.0]))
+        tgt = list(light.get("target", payload["scene_center"]))
         direction = _normalize(light.get("direction", [0.0, 0.0, -1.0]))
         size = max(1e-4, float(light.get("size", scene_radius)))
         key = f"light_{idx}"
@@ -209,24 +216,36 @@ def _build_scene_dicts(mi, payload: dict, ply_entries: list[dict], width: int, h
                 "intensity": {"type": "rgb", "value": [c * inten * point_scale for c in col]},
             }
         elif kind == "Spot":
-            l_to_world = mi.ScalarTransform4f().look_at(origin=pos, target=tgt, up=_safe_up(direction))
+            if _dist(pos, tgt) < 1e-9:
+                tgt = [pos[k] + direction[k] for k in range(3)]
+            aim_dir = _normalize([tgt[k] - pos[k] for k in range(3)])
+            l_to_world = mi.ScalarTransform4f().look_at(origin=pos, target=tgt, up=_safe_up(aim_dir))
+            cone_deg = max(1.0, min(175.0, float(light.get("cone_angle_deg", 42.0))))
+            soft = max(0.0, min(1.0, float(light.get("spot_softness", 0.4))))
+            cutoff = cone_deg * 0.5
+            beam = max(0.5, cutoff * (1.0 - soft))
             scene_dict[key] = {
                 "type": "spot",
                 "to_world": l_to_world,
                 "intensity": {"type": "rgb", "value": [c * inten * point_scale for c in col]},
-                "cutoff_angle": 42.0,
-                "beam_width": 25.0,
+                "cutoff_angle": cutoff,
+                "beam_width": beam,
             }
         elif kind == "Area":
+            if _dist(pos, tgt) < 1e-9:
+                tgt = [pos[k] + direction[k] for k in range(3)]
+            aim_dir = _normalize([tgt[k] - pos[k] for k in range(3)])
+            aw = max(1e-4, float(light.get("area_width") or size))
+            ah = max(1e-4, float(light.get("area_height") or size))
             d_light = max(_dist(pos, tgt), scene_radius)
-            rad_scale = max(0.5, (d_light / size) ** 2 * 0.5)
-            half_s = size * 0.5
+            rad_scale = max(0.5, (d_light / math.sqrt(aw * ah)) ** 2 * 0.5)
+            shape_type = "disk" if str(light.get("area_shape", "rect")).lower() in ("disc", "disk") else "rectangle"
             area_xf = (
-                mi.ScalarTransform4f().look_at(origin=pos, target=tgt, up=_safe_up(direction))
-                @ mi.ScalarTransform4f().scale([half_s, half_s, 1.0])
+                mi.ScalarTransform4f().look_at(origin=pos, target=tgt, up=_safe_up(aim_dir))
+                @ mi.ScalarTransform4f().scale([aw * 0.5, ah * 0.5, 1.0])
             )
             scene_dict[key] = {
-                "type": "rectangle",
+                "type": shape_type,
                 "to_world": area_xf,
                 "bsdf": {"type": "diffuse", "reflectance": {"type": "rgb", "value": [0.0, 0.0, 0.0]}},
                 "emitter": {
@@ -273,7 +292,15 @@ def _build_scene_dicts(mi, payload: dict, ply_entries: list[dict], width: int, h
         },
     }
 
+    vis_by_name = {}
+    for p in payload.get("parts", []):
+        vis = p.get("visibility")
+        if isinstance(vis, dict):
+            vis_by_name[p.get("name")] = bool(vis.get("render", True))
+
     for idx, entry in enumerate(ply_entries):
+        if not vis_by_name.get(entry.get("name"), True):
+            continue
         mat = entry.get("material", {})
         shape: dict = {
             "type": "ply",
@@ -324,17 +351,20 @@ def _render_core(state, width: int, height: int, spp: int):
     if not payload.get("parts"):
         return mi, None, 0.0, 0
 
-    with tempfile.TemporaryDirectory(prefix="nullmesh_ply_") as tmpdir:
-        ply_entries = json.loads(state.scene.export_part_plys(tmpdir, 1.0))
-        if not ply_entries:
-            return mi, None, 0.0, 0
-        scene_dict, aov_dict = _build_scene_dicts(mi, payload, ply_entries, width, height, spp)
-        coverage = _compute_coverage_pct(mi, aov_dict, width, height)
-        sc = mi.load_dict(scene_dict)
-        _ = sc.sensors()[0].film()
-        img = mi.render(sc)
-        channels = int(img.shape[2])
-        return mi, img, coverage, channels
+    try:
+        with tempfile.TemporaryDirectory(prefix="nullmesh_ply_") as tmpdir:
+            ply_entries = json.loads(state.scene.export_part_plys(tmpdir, 1.0))
+            if not ply_entries:
+                return mi, None, 0.0, 0
+            scene_dict, aov_dict = _build_scene_dicts(mi, payload, ply_entries, width, height, spp)
+            coverage = _compute_coverage_pct(mi, aov_dict, width, height)
+            sc = mi.load_dict(scene_dict)
+            _ = sc.sensors()[0].film()
+            img = mi.render(sc)
+            channels = int(img.shape[2])
+            return mi, img, coverage, channels
+    except RuntimeError as e:
+        raise NullMeshError(f"pathtrace failed: {e}") from e
 
 
 def _dark_rgb24(payload: dict, width: int, height: int) -> bytes:
@@ -385,23 +415,26 @@ class PathtraceBackend:
         spp = _parse_samples(opts.pop("samples", None))
         started = time.perf_counter()
         mi, img, coverage, _channels = _render_core(state, width, height, spp)
-        if img is None:
-            payload = json.loads(state.scene.export_render_payload_json())
-            bg = _clamp_rgb(payload.get("background_color", [0.022, 0.028, 0.042]), 0.0, 1.0)
-            dark = mi.TensorXf([[bg] * width] * height)
-            mi.Bitmap(dark).convert(
-                mi.Bitmap.PixelFormat.RGB,
-                mi.Struct.Type.UInt8,
-                srgb_gamma=True,
-            ).write(out_path)
-            is_blank = True
-        else:
-            mi.Bitmap(img).convert(
-                mi.Bitmap.PixelFormat.RGB,
-                mi.Struct.Type.UInt8,
-                srgb_gamma=True,
-            ).write(out_path)
-            is_blank = coverage == 0.0
+        try:
+            if img is None:
+                payload = json.loads(state.scene.export_render_payload_json())
+                bg = _clamp_rgb(payload.get("background_color", [0.022, 0.028, 0.042]), 0.0, 1.0)
+                dark = mi.TensorXf([[bg] * width] * height)
+                mi.Bitmap(dark).convert(
+                    mi.Bitmap.PixelFormat.RGB,
+                    mi.Struct.Type.UInt8,
+                    srgb_gamma=True,
+                ).write(out_path)
+                is_blank = True
+            else:
+                mi.Bitmap(img).convert(
+                    mi.Bitmap.PixelFormat.RGB,
+                    mi.Struct.Type.UInt8,
+                    srgb_gamma=True,
+                ).write(out_path)
+                is_blank = coverage == 0.0
+        except RuntimeError as e:
+            raise NullMeshError(f"pathtrace failed writing PNG: {e}") from e
         elapsed = round((time.perf_counter() - started) * 1000.0, 1)
         return RenderMetadata(
             type="render",

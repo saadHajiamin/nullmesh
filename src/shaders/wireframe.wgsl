@@ -42,7 +42,7 @@ fn vs_main(v: VertIn, @builtin(vertex_index) vid: u32) -> VertOut {
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let fw = fwidth(in.bary);
+    let fw = max(fwidth(in.bary), vec3<f32>(1e-6));
     let lw = max(wu.line_color.w, 0.5);
     let d = smoothstep(vec3<f32>(0.0), fw * lw, in.bary);
     let edge = 1.0 - min(min(d.x, d.y), d.z);

@@ -186,7 +186,21 @@ def _prune_extra_and_motion(ctx, deleted: set[str]) -> None:
     extra = _load_extra(ctx.scene)
     changed = False
 
-    for map_key in ("visibility", "transforms", "parent_links", "pinned_cloth", "rigs", "poses"):
+    for map_key in (
+        "visibility",
+        "transforms",
+        "parent_links",
+        "pinned_cloth",
+        "rigs",
+        "poses",
+        "seed_nodes",
+        "pbr_textures",
+        "shoreline_wetness",
+        "puddle_masks",
+        "material_slots",
+        "selections",
+        "asset_scatters",
+    ):
         m = extra.get(map_key)
         if isinstance(m, dict):
             removed_keys = [k for k in list(m) if k in deleted or any(k.startswith(f"{d}.") for d in deleted)]
@@ -218,6 +232,12 @@ def _prune_extra_and_motion(ctx, deleted: set[str]) -> None:
                 filtered = [x for x in groups[gname] if x not in deleted]
                 if len(filtered) != len(groups[gname]):
                     groups[gname] = filtered
+                    changed = True
+            elif isinstance(groups[gname], dict) and isinstance(groups[gname].get("members"), list):
+                old_m = groups[gname]["members"]
+                filtered = [x for x in old_m if x not in deleted]
+                if len(filtered) != len(old_m):
+                    groups[gname] = {**groups[gname], "members": filtered}
                     changed = True
 
     morphs = extra.get("morph_targets")
@@ -271,7 +291,22 @@ def _rename_in_extra_and_motion(state, rename_map: dict[str, str], target_prefix
     full_map.setdefault(target_prefix, new_prefix)
 
     extra = _load_extra(state.scene)
-    for map_key in ("visibility", "transforms", "parent_links", "pinned_cloth", "rigs", "poses", "groups", "seed_nodes"):
+    for map_key in (
+        "visibility",
+        "transforms",
+        "parent_links",
+        "pinned_cloth",
+        "rigs",
+        "poses",
+        "groups",
+        "seed_nodes",
+        "pbr_textures",
+        "shoreline_wetness",
+        "puddle_masks",
+        "material_slots",
+        "selections",
+        "asset_scatters",
+    ):
         m = extra.get(map_key)
         if isinstance(m, dict):
             new_m = {}
@@ -279,8 +314,11 @@ def _rename_in_extra_and_motion(state, rename_map: dict[str, str], target_prefix
                 nk = _rename_ref(k, full_map)
                 if map_key == "parent_links" and isinstance(v, dict) and "parent" in v:
                     v = {**v, "parent": _rename_ref(v["parent"], full_map)}
-                if map_key == "groups" and isinstance(v, list):
-                    v = [_rename_ref(x, full_map) for x in v]
+                if map_key == "groups":
+                    if isinstance(v, list):
+                        v = [_rename_ref(x, full_map) for x in v]
+                    elif isinstance(v, dict) and isinstance(v.get("members"), list):
+                        v = {**v, "members": [_rename_ref(x, full_map) for x in v["members"]]}
                 if map_key == "rigs" and isinstance(v, dict) and "joints" in v:
                     v = {
                         **v,

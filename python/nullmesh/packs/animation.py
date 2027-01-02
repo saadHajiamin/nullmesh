@@ -196,6 +196,8 @@ def drop_physics(
             ctx.scene.rotate(rng.uniform(-tilt, tilt), rng.uniform(-tilt, tilt), 0.0, pname)
             nlo, _ = ctx.scene.bounds(pname)
             ctx.scene.translate(0.0, 0.0, rest_z - nlo[2], pname)
+        if support is None:
+            support_candidates.append(pname)
         settled.append({"part": pname, "rest_z": round(rest_z, 5), "delta_z": round(dz, 5), "support": hit_support})
 
     return {"type": "drop_physics", "target": target, "ground_z": gz, "settled": settled}
@@ -390,6 +392,7 @@ def cloth_drape(
         mesh["vertex_colors"] or None,
         mesh["vertex_ao"] or None,
         mesh["edge_wear"] or None,
+        face_materials=mesh.get("face_materials") or None,
     )
     return {
         "type": "cloth_drape",

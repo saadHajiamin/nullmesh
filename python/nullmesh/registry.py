@@ -319,6 +319,8 @@ PACKS = {
 
 def command(kind: str, takes: str | None = None):
     def register(fn):
+        if fn.__name__ in COMMANDS and COMMANDS[fn.__name__].fn is not fn:
+            raise NullMeshError(f"duplicate command registration: '{fn.__name__}'")
         COMMANDS[fn.__name__] = Command(kind, fn, takes)
         return fn
     return register
@@ -338,6 +340,8 @@ class Context:
     """What a command works on: a scene and the unit its numbers are in."""
 
     def __init__(self, units: str = "m", scene: Scene | None = None, progress_cb=None):
+        if units not in METERS:
+            raise NullMeshError(f"unknown units '{units}'; use {', '.join(METERS)}")
         self.units = units
         self.scene = Scene() if scene is None else scene
         self.motion = {

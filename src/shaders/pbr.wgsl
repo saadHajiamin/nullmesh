@@ -514,10 +514,12 @@ fn perturb_normal_uv(
     if (abs(det) > 1e-7) {
         let inv = 1.0 / det;
         let t_raw = (dp_dx * duv_dy.y - dp_dy * duv_dx.y) * inv;
+        let b_raw = (dp_dy * duv_dx.x - dp_dx * duv_dy.x) * inv;
         let t_proj = t_raw - geom_n * dot(t_raw, geom_n);
         if (length(t_proj) > 1e-5) {
             t = normalize(t_proj);
-            b = normalize(cross(geom_n, t));
+            let sign_b = select(-1.0, 1.0, dot(cross(geom_n, t), b_raw) >= 0.0);
+            b = normalize(cross(geom_n, t)) * sign_b;
         } else {
             let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(geom_n.z) > 0.9);
             t = normalize(cross(ref_up, geom_n));
@@ -623,7 +625,7 @@ fn eval_surface(
         let fx = fract(q.x) - 0.5;
         let fy = fract(q.y) - 0.5;
         let warp = select(abs(fy), abs(fx), diag < 2);
-        let ridge = smoothstep(0.45, 0.0, warp);
+        let ridge = 1.0 - smoothstep(0.0, 0.45, warp);
         let weave_col = mix(albedo * 0.45, mix(albedo, secondary, 0.55) * (0.7 + 0.5 * ridge), select(0.35, 1.0, diag < 2));
         albedo = weave_col;
         roughness = clamp(mix(roughness + 0.14, max(roughness - 0.06, 0.04), ridge), 0.04, 1.0);
@@ -688,7 +690,7 @@ fn eval_surface(
         let patch_n = fbm3(p_scaled * 1.6);
         let puddle = smoothstep(0.50, 0.62, patch_n);
         albedo = mix(albedo * (0.85 + 0.3 * grain), albedo * 0.42, puddle);
-        roughness = mix(clamp(0.75 + 0.15 * grain, 0.5, 0.95), 0.05, puddle);
+        roughness = mix(clamp(roughness + (grain - 0.5) * 0.2, 0.04, 1.0), 0.05, puddle);
     } else if (shader_mode == 15) {
         // Solder-mask PCB with copper traces & via pads
         let q = tri_uv * 10.0;
@@ -911,13 +913,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
         s.metallic = mix(s.metallic, sb.metallic, f);
         s.roughness = mix(s.roughness, sb.roughness, f);
         s.emissive = mix(s.emissive, sb.emissive, f);
-        s.normal = normalize(mix(s.normal, sb.normal, f));
+        let n_mix = mix(s.normal, sb.normal, f);
+        s.normal = select(geom_n, normalize(n_mix), dot(n_mix, n_mix) > 1e-8);
+        s.ior = mix(s.ior, sb.ior, f);
+        s.transmission = mix(s.transmission, sb.transmission, f);
         s.clearcoat = mix(s.clearcoat, sb.clearcoat, f);
         s.cc_rough = mix(s.cc_rough, sb.cc_rough, f);
         s.sss = mix(s.sss, sb.sss, f);
         s.sss_color = mix(s.sss_color, sb.sss_color, f);
         s.sss_radius = mix(s.sss_radius, sb.sss_radius, f);
         s.anisotropy = mix(s.anisotropy, sb.anisotropy, f);
+        s.aniso_rot = mix(s.aniso_rot, sb.aniso_rot, f);
         s.sheen = mix(s.sheen, sb.sheen, f);
         s.opacity = mix(s.opacity, sb.opacity, f);
     }
@@ -927,7 +933,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
     }
 
     let n = s.normal;
-    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_v = clamp(dot(n, v), 1e-4, 1.0);
     let albedo = s.albedo;
     let metallic = s.metallic;
     let roughness = s.roughness;
@@ -946,7 +952,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
     let shader_mode = s.shader_mode;
     let shader_scale = s.shader_scale;
 
-    // Build tangent basis for anisotropic GGX.
+    // Build tangent basis for anisotropic GGX in alpha = roughness^2 space.
     let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.9);
     let t0 = normalize(cross(ref_up, n));
     let b0 = cross(n, t0);
@@ -956,8 +962,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
     let bitang = -t0 * sa + b0 * ca;
     let use_aniso = abs(anisotropy) > 0.01 || shader_mode == 3;
     let aniso_k = select(anisotropy, 0.65, shader_mode == 3 && abs(anisotropy) <= 0.01);
-    let ax = clamp(roughness * (1.0 + aniso_k), 0.04, 1.0);
-    let ay = clamp(roughness * (1.0 - aniso_k), 0.04, 1.0);
+    let alpha_base = roughness * roughness;
+    let ax = clamp(alpha_base * (1.0 + aniso_k), 0.0016, 1.0);
+    let ay = clamp(alpha_base * (1.0 - aniso_k), 0.0016, 1.0);
 
     // Dielectric F0 respects physical IOR.
     let f0_dielectric = pow((ior - 1.0) / (ior + 1.0), 2.0);
@@ -993,14 +1000,14 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
         let raw_ndl = dot(n, l_dir);
         let n_dot_l = max(raw_ndl, 0.0);
         var shadow: f32 = 1.0;
-        if (i == shadow_idx && n_dot_l > 0.0) {
+        if (i == shadow_idx && (n_dot_l > 0.0 || sss > 0.01 || shader_mode == 2)) {
             shadow = sample_shadow(in.world_pos, n, l_dir);
         }
         let radiance = l.color_intensity.rgb * (l.color_intensity.w * atten * shadow);
 
-        // Subsurface wrap + backlight transmission honoring sss_radius (P6-V fix).
+        // Subsurface wrap + backlight transmission honoring sss_radius (masked to dielectrics).
         if (sss > 0.01 || shader_mode == 2) {
-            let sss_k = select(sss, max(sss, 0.65), shader_mode == 2);
+            let sss_k = select(sss, max(sss, 0.65), shader_mode == 2) * (1.0 - metallic);
             let r_norm = clamp(sss_radius, 0.01, 10.0);
             let wrap = clamp((0.2 + 0.35 * r_norm) * sss_k, 0.05, 1.5);
             let wrap_ndl = max((raw_ndl + wrap) / (1.0 + wrap), 0.0);
@@ -1014,9 +1021,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
             continue;
         }
 
-        let h = normalize(v + l_dir);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let h_dot_v = max(dot(h, v), 0.0);
+        let h_raw = v + l_dir;
+        if (dot(h_raw, h_raw) < 1e-10) {
+            continue;
+        }
+        let h = normalize(h_raw);
+        let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+        let h_dot_v = clamp(dot(h, v), 0.0, 1.0);
 
         let d = select(
             distribution_ggx(n_dot_h, roughness),
@@ -1027,15 +1038,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
         let f = fresnel_schlick(h_dot_v, f0);
         var spec = (d * g * f) / max(4.0 * n_dot_v * n_dot_l, 1e-4);
 
+        var cc_atten: f32 = 1.0;
         if (clearcoat > 0.01) {
             let dc = distribution_ggx(n_dot_h, cc_rough);
             let gc = geometry_smith(n_dot_v, n_dot_l, cc_rough);
             let fc = fresnel_schlick(h_dot_v, vec3<f32>(0.04));
-            spec += ((dc * gc * fc) / max(4.0 * n_dot_v * n_dot_l, 1e-4)) * clearcoat;
+            cc_atten = 1.0 - clearcoat * fc.x;
+            spec = spec * cc_atten + ((dc * gc * fc) / max(4.0 * n_dot_v * n_dot_l, 1e-4)) * clearcoat;
         }
 
         if (sheen > 0.01) {
-            let inv = 1.0 - max(dot(n, h), 0.0);
+            let inv = clamp(1.0 - n_dot_h, 0.0, 1.0);
             lo_diff += albedo * sheen * pow(inv, 4.0) * 0.65 * radiance * n_dot_l;
         }
 
@@ -1047,7 +1060,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
             lo_diff += albedo * stepped * radiance * 0.9;
             lo_spec += vec3<f32>(spec_step) * radiance * 0.9;
         } else {
-            let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+            let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic) * cc_atten;
             lo_diff += (kd * albedo / PI) * radiance * n_dot_l;
             lo_spec += spec * radiance * n_dot_l;
         }
@@ -1055,10 +1068,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
 
     let hemi = n.z * 0.5 + 0.5;
     let sky_s = max(u.backdrop_a.w, 0.0);
-    let amb_diff = mix(u.ambient.rgb * 0.45, u.ambient.rgb * 1.25, hemi)
-        * (u.ambient.w * sky_s) * albedo * (1.0 - metallic) * baked_ao;
     let r = reflect(-v, n);
     let f_env = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+    var amb_irrad = mix(u.ambient.rgb * 0.45, u.ambient.rgb * 1.25, hemi) * (u.ambient.w * sky_s);
+    if (u.env_params.x > 0.5 || u.env_params.w > 0.5) {
+        amb_irrad = max(amb_irrad, studio_env(n, 0.95, light_count) * 0.45 * sky_s);
+    }
+    let amb_diff = amb_irrad * (vec3<f32>(1.0) - f_env) * albedo * (1.0 - metallic) * baked_ao;
     let env_spec = studio_env(r, roughness, light_count) * f_env * (1.0 - roughness * 0.55) * baked_ao;
     var cc_env = vec3<f32>(0.0);
     if (clearcoat > 0.01) {
@@ -1084,8 +1100,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
 
     // Specialized lookdev modes with P6-V parameter fixes.
     if (shader_mode == 4) {
-        // Hologram scanlines + Fresnel glow honoring material opacity
-        let scan = 0.55 + 0.45 * sin(in.world_pos.z * shader_scale * 60.0);
+        // Hologram scanlines + Fresnel glow honoring material opacity & scanline_freq
+        let h_freq = select(s.shader_params.x, shader_scale * 60.0, s.shader_params.x < 0.01);
+        let scan = 0.55 + 0.45 * sin(in.world_pos.z * h_freq);
         let fres = pow(1.0 - n_dot_v, 2.2);
         let holo = mix(albedo, vec3<f32>(0.35, 0.95, 1.0), 0.5) * (0.45 + fres * 2.2) * scan;
         color = holo + emissive;
@@ -1097,10 +1114,14 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
         }
     } else if (shader_mode == 1 || transmission > 0.05) {
         // Refractive dielectric glass Fresnel + tinted transmission highlight
+        let t_k = select(transmission, max(transmission, 0.9), shader_mode == 1);
         let fres = fresnel_schlick(n_dot_v, vec3<f32>(f0_dielectric)).x;
         let refract_tint = studio_env(refract(-v, n, 1.0 / ior), roughness * 0.5, light_count) * albedo;
-        color = mix(refract_tint, studio_env(r, roughness * 0.35, light_count), clamp(fres * 1.4, 0.08, 0.95)) + lo * 1.2 + emissive;
-        opacity = clamp(mix(min(opacity, 0.45), 0.95, pow(1.0 - n_dot_v, 3.5) + fres * 0.4), 0.08, 0.98);
+        let glass_col = mix(refract_tint, studio_env(r, roughness * 0.35, light_count), clamp(fres * 1.4, 0.08, 0.95))
+            + lo_spec + lo_diff * (1.0 - t_k) + emissive;
+        color = mix(color, glass_col, t_k);
+        let glass_op = clamp(mix(min(opacity, 0.45), 0.95, pow(1.0 - n_dot_v, 3.5) + fres * 0.4), 0.08, 0.98);
+        opacity = mix(opacity, glass_op, t_k);
     }
 
     var alpha = opacity;
@@ -1110,18 +1131,22 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
 
     var out: FragOut;
     out.hdr = vec4<f32>(max(color, vec3<f32>(0.0)), alpha);
-    out.mask = vec4<f32>(is_fg, is_fg, is_fg, is_fg * select(1.0, alpha, s.alpha_cutout > 0.5));
+    out.mask = vec4<f32>(is_fg, is_fg, is_fg, is_fg * alpha);
     return out;
 }
 
 @fragment
 fn fs_additive(in: VertOut, @builtin(front_facing) front_facing: bool) -> FragOut {
+    let aov_mode = i32(u.backdrop_b.w + 0.5);
+    if (aov_mode == 1 || aov_mode == 2 || aov_mode == 3) {
+        discard;
+    }
     var n = normalize(in.world_normal);
     if (!front_facing) {
         n = -n;
     }
     let v = normalize(u.cam_pos.xyz - in.world_pos);
-    let n_dot_v = max(dot(n, v), 0.0);
+    let n_dot_v = clamp(dot(n, v), 0.0, 1.0);
     let mat = materials[in.mat_idx];
     let albedo = mat.base_color_metallic.rgb;
     let emissive = mat.emissive_roughness.rgb;

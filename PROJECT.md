@@ -1,11 +1,11 @@
-# Project: NullMesh (Phases 2B–5)
+# Project: NullMesh (v0.2.0 — 302 Commands, 27 Lazy Packs)
 
 ## Architecture
-- **Hybrid Rust/Python CAD & Rendering Engine** (`/home/antigravity/nullmesh`)
-  - **Rust core (`src/`, PyO3 0.30 + maturin, `abi3-py39`, cdylib `_nullmesh`)**: Manifold CSG geometry, watertight/mass/collision/wall-thickness analysis, Tier-1 CPU 4-view diagnostic rasterizer, Tier-2 headless `wgpu` 31 PBR renderer (zero windowing/GUI deps: `default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"]`), GLB/STL/PLY exporters, PNG encode/decode/RMSE image diffing (`image` crate).
-  - **Python layer (`python/nullmesh/`)**: AST-validated pipe DSL (`dsl.py`), lazy command/pack registry (`registry.py`), semantic face/axis selectors (`selectors.py`), pluggable `RenderBackend` (`render_backend.py`, `backends/`), YAML-only macro registry (`macros.py`), spatial assertion runner (`assertions.py`), detached subprocess job queue (`jobs.py`), motion/video FFmpeg piping (`motion.py`), 6-tool FastMCP stdio server (`mcp_server.py`), lazy domain packs (`packs/{cad,mograph,fx,arch,nature,vision,layout}.py`), and CLI (`cli.py`).
+- **Hybrid Rust/Python CAD & Rendering Engine** (`nullmesh/`)
+  - **Rust core (`src/`, PyO3 0.30 + maturin, `abi3-py39`, cdylib `_nullmesh`)**: Manifold CSG geometry, watertight/mass/collision/wall-thickness analysis, Tier-1 CPU 4-view diagnostic rasterizer, Tier-2 headless `wgpu` 31 PBR renderer (zero windowing/GUI deps: `default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"]`), GLB/USD/FBX/OBJ/STL/PLY/EXR exporters, STL/OBJ/GLB/STEP importers, PNG encode/decode/RMSE image diffing (`image` crate).
+  - **Python layer (`python/nullmesh/`)**: AST-validated pipe DSL (`dsl.py`), lazy command/pack registry (`registry.py`), semantic face/axis selectors (`selectors.py`), pluggable `RenderBackend` (`render_backend.py`, `backends/`), YAML-only macro registry (`macros.py`), spatial assertion runner (`assertions.py`), detached subprocess job queue (`jobs.py`), motion/video FFmpeg piping (`motion.py`), 6-tool FastMCP stdio server (`mcp_server.py`), 27 lazy domain packs (`packs/*.py`), and CLI (`cli.py`).
 - **Locked-In Constraints**:
-  - Zero Blender dependency; zero GUI/windowing dependencies (`winit`, `x11`, `xcb`, `wayland-sys`, `khronos-egl`).
+  - Zero Blender runtime dependency (optional offline Cycles/EEVEE handoff via `export_to_blender()`); zero GUI/windowing dependencies (`winit`, `x11`, `xcb`, `wayland-sys`, `khronos-egl`).
   - Low-compute runtime (CPU + laptop iGPU friendly); keep `numpy` and `pillow` out of dependencies.
   - Step-history persistence (`$NULLMESH_HOME` or `~/.nullmesh/scenes/<id>.json`, `version: 1` flat expanded steps), atomic rollback with actionable JSON errors, `m` default or `units("mm")`, STL always in `mm`.
   - Lazy-loaded domain packs (`nullmesh/packs/*`) strictly matching `registry.PACKS`.
@@ -15,7 +15,7 @@
 
 ## Code Layout
 ```text
-/home/antigravity/nullmesh/
+nullmesh/
 ├── Cargo.toml                  # rust deps (+ wgpu 31 no-gles, pollster, bytemuck)
 ├── pyproject.toml              # maturin config, pyyaml>=6 core dep, optional extras, scripts
 ├── AGENTS.md                   # (M3) <800 tokens LLM guide with 5 concrete examples

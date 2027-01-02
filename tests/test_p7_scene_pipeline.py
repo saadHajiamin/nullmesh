@@ -110,7 +110,7 @@ def test_p6v_mirror_pose_all_axes():
     assert poses["x"] != poses["z"]
     assert poses["y"] != poses["z"]
     # X swaps L/R and flips Y/Z; Y preserves Y and does not swap L/R.
-    assert poses["x"]["left_arm"] == [poses["x"]["left_arm"][0], poses["x"]["left_arm"][1], poses["x"]["left_arm"][2]]
+    assert poses["x"]["left_arm"] == [-48.0, 22.0, -0.0]
     assert poses["y"]["left_arm"] == [-58.0, 18.0, -0.0]
     assert poses["z"]["left_arm"] == [-58.0, -18.0, 0.0]
 

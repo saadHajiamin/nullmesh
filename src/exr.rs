@@ -121,10 +121,20 @@ pub fn write_scanline_exr(
         }
     }
 
+    let max_x = i32::try_from(width - 1)
+        .map_err(|_| format!("EXR width {width} exceeds i32::MAX"))?;
+    let max_y = i32::try_from(height - 1)
+        .map_err(|_| format!("EXR height {height} exceeds i32::MAX"))?;
+
     let mut header = Vec::with_capacity(512);
-    // OpenEXR magic number (20000630) and version field (2 = scanline single-part).
+    // OpenEXR magic number (20000630) and version field (2 = scanline single-part, 0x400 = long names).
+    let version: u32 = if sorted.iter().any(|c| c.name.len() > 31) {
+        2u32 | 0x400
+    } else {
+        2u32
+    };
     header.extend_from_slice(&20000630u32.to_le_bytes());
-    header.extend_from_slice(&2u32.to_le_bytes());
+    header.extend_from_slice(&version.to_le_bytes());
 
     // channels (chlist)
     let mut chlist = Vec::new();
@@ -144,7 +154,7 @@ pub fn write_scanline_exr(
 
     // dataWindow & displayWindow: [0, 0, width - 1, height - 1]
     let mut box2i = Vec::with_capacity(16);
-    for v in [0i32, 0i32, (width - 1) as i32, (height - 1) as i32] {
+    for v in [0i32, 0i32, max_x, max_y] {
         box2i.extend_from_slice(&v.to_le_bytes());
     }
     write_attr(&mut header, "dataWindow", "box2i", &box2i)?;
@@ -168,13 +178,25 @@ pub fn write_scanline_exr(
     // End of header
     header.push(0);
 
-    let row_pixel_bytes: usize = sorted
-        .iter()
-        .map(|ch| width as usize * ch.pixel_type.byte_size())
-        .sum();
-    let row_chunk_bytes = 8usize + row_pixel_bytes;
-    let table_bytes = (height as usize) * 8;
-    let first_chunk_offset = (header.len() + table_bytes) as u64;
+    let mut row_pixel_bytes = 0usize;
+    for ch in &sorted {
+        let ch_row = (width as usize)
+            .checked_mul(ch.pixel_type.byte_size())
+            .ok_or("EXR scanline byte size overflow")?;
+        row_pixel_bytes = row_pixel_bytes
+            .checked_add(ch_row)
+            .ok_or("EXR scanline byte size overflow")?;
+    }
+    let row_chunk_bytes = 8usize
+        .checked_add(row_pixel_bytes)
+        .ok_or("EXR chunk size overflow")?;
+    let table_bytes = (height as usize)
+        .checked_mul(8)
+        .ok_or("EXR offset table overflow")?;
+    let first_chunk_offset = (header
+        .len()
+        .checked_add(table_bytes)
+        .ok_or("EXR header offset overflow")?) as u64;
 
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {

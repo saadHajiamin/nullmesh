@@ -264,7 +264,9 @@ def _apply_world_and_cm(scene, manifest):
         out = nodes.new("ShaderNodeOutputWorld")
     links.new(bg.outputs[0], out.inputs[0])
 
-    col = world_cfg.get("color") or lookdev.get("background_color") or [0.04, 0.04, 0.05]
+    col = world_cfg.get("color") or (
+        lookdev.get("backdrop_color_a") if lookdev.get("backdrop_mode") == "solid" else None
+    ) or lookdev.get("background_color") or [0.04, 0.04, 0.05]
     col_top = world_cfg.get("color_top")
     if col_top is None and lookdev.get("backdrop_mode") == "gradient":
         col_top = lookdev.get("backdrop_color_b")
@@ -302,7 +304,7 @@ def _apply_world_and_cm(scene, manifest):
         bg.inputs[0].default_value = (float(col[0]), float(col[1]), float(col[2]), 1.0)
         bg.inputs[1].default_value = strength
 
-    if world_cfg.get("transparent"):
+    if world_cfg.get("transparent") or lookdev.get("backdrop_mode") == "transparent":
         scene.render.film_transparent = True
 
     cm = manifest.get("color_management") or {}
@@ -323,8 +325,12 @@ def _apply_world_and_cm(scene, manifest):
                 break
             except Exception:
                 continue
-    if cm.get("exposure") is not None:
-        scene.view_settings.exposure = float(cm["exposure"])
+    exp = cm.get("exposure")
+    if exp is None:
+        exp = lookdev.get("exposure")
+    if exp is not None:
+        # NullMesh exposure is a linear gain (1.0 = neutral); Blender expects EV stops (0.0 = neutral).
+        scene.view_settings.exposure = math.log2(max(float(exp), 1e-6))
     if cm.get("gamma") is not None:
         scene.view_settings.gamma = float(cm["gamma"])
 
@@ -501,7 +507,9 @@ def _apply_shading(manifest):
                     poly.use_smooth = True
         pinfo = _lookup_part_entry(info_map, obj.name) or {}
         tags = set(str(t).lower() for t in (pinfo.get("tags") or []))
-        if not (tags & skip_edge_tags):
+        mat_cfg = _lookup_part_entry(manifest.get("materials") or {}, obj.name) or {}
+        has_edge_wear = float(mat_cfg.get("edge_wear", 0.0)) > 0.01
+        if not (tags & skip_edge_tags) and not has_edge_wear:
             if obj.modifiers.get("NM_AutoSmooth") is None:
                 try:
                     mod = obj.modifiers.new(name="NM_AutoSmooth", type="EDGE_SPLIT")
@@ -1235,12 +1243,6 @@ def _group_root_bounds_xy(root_obj):
 _HELPER_TOKENS = (
     "geometry_nodes",
     "geonodes",
-    "twig",
-    "branch",
-    "needle",
-    "trunk",
-    "leaf",
-    "leaves",
     "collider",
     "proxy",
     "preview",
@@ -1517,7 +1519,7 @@ def _apply_lights(scene, manifest, unit_scale):
             ldata.spot_blend = float(linfo.get("spot_softness", 0.25))
         elif bkind == "AREA":
             ldata.energy = intensity * max(dist * dist * 8.0, 0.015)
-            ldata.shape = "DISK" if str(linfo.get("area_shape", "rect")).lower() == "disk" else "RECTANGLE"
+            ldata.shape = "DISK" if str(linfo.get("area_shape", "rect")).lower() in ("disc", "disk") else "RECTANGLE"
             ldata.size = float(linfo.get("area_width", 1.0)) * unit_scale
             if ldata.shape == "RECTANGLE" and hasattr(ldata, "size_y"):
                 ldata.size_y = float(linfo.get("area_height", 1.0)) * unit_scale
@@ -1630,7 +1632,13 @@ def _apply_compositor(scene, manifest):
                 blur.factor_x = 22.0
                 blur.factor_y = 22.0
             except Exception:
-                pass
+                try:
+                    sz = max(16.0, float(scene.render.resolution_x) * 0.22)
+                    if "Size" in blur.inputs:
+                        inp = blur.inputs["Size"]
+                        inp.default_value = (sz, sz) if hasattr(inp.default_value, "__len__") else sz
+                except Exception:
+                    pass
             links.new(em.outputs["Mask"], blur.inputs["Image"])
             try:
                 mx = nodes.new("CompositorNodeMixRGB")
@@ -1735,6 +1743,97 @@ def _apply_timeline_and_cameras(scene, manifest, unit_scale):
         _aim_object(cam_obj, pos, tgt)
         scene.camera = cam_obj
 
+    # Bind camera switch timeline markers.
+    for sw in manifest.get("camera_switches") or []:
+        cname = sw.get("camera")
+        cobj = created_cams.get(cname)
+        if cobj is not None and sw.get("frame") is not None:
+            try:
+                m = scene.timeline_markers.new(f"cam_{cname}", frame=int(round(float(sw["frame"]))))
+                m.camera = cobj
+            except Exception:
+                pass
+
+    # Bind camera_track_target via Blender TRACK_TO constraint.
+    track_cfg = manifest.get("camera_track_target")
+    if isinstance(track_cfg, dict) and track_cfg.get("target"):
+        t_name = str(track_cfg["target"])
+        tobj = bpy.data.objects.get(t_name) or bpy.data.objects.get(t_name.replace(".", "_"))
+        cam_target_obj = created_cams.get(track_cfg.get("camera")) or scene.camera
+        if tobj is not None and cam_target_obj is not None:
+            try:
+                con = cam_target_obj.constraints.new(type="TRACK_TO")
+                con.target = tobj
+                con.track_axis = "TRACK_NEGATIVE_Z"
+                con.up_axis = "UP_Y"
+            except Exception:
+                pass
+
+    # Keyframe object visibility_tracks (hide_render / hide_viewport).
+    for vt in manifest.get("visibility_tracks") or []:
+        t_name = str(vt.get("target", ""))
+        tobj = bpy.data.objects.get(t_name) or bpy.data.objects.get(t_name.replace(".", "_"))
+        if tobj is None:
+            continue
+        vis_val = bool(vt.get("visible", True))
+        fr = int(round(float(vt.get("frame", scene.frame_start))))
+        try:
+            tobj.hide_render = not vis_val
+            tobj.hide_viewport = not vis_val
+            tobj.keyframe_insert(data_path="hide_render", frame=fr)
+            tobj.keyframe_insert(data_path="hide_viewport", frame=fr)
+        except Exception:
+            pass
+
+    # Keyframe explicit transform/camera keyframes.
+    for kf in manifest.get("keyframes") or []:
+        t_name = str(kf.get("target", ""))
+        prop = str(kf.get("property", ""))
+        val = kf.get("value")
+        fr = int(round(float(kf.get("frame", scene.frame_start))))
+        if prop.startswith("camera."):
+            cobj = created_cams.get(t_name) or scene.camera
+            if cobj is None:
+                continue
+            cfield = prop.split(".", 1)[1]
+            try:
+                if cfield == "position" and isinstance(val, (list, tuple)) and len(val) == 3:
+                    cobj.location = Vector((float(val[0]), float(val[1]), float(val[2]))) * unit_scale
+                    cobj.keyframe_insert(data_path="location", frame=fr)
+                elif cfield == "focal_length_mm" and cobj.data is not None:
+                    cobj.data.lens = float(val)
+                    cobj.data.keyframe_insert(data_path="lens", frame=fr)
+                elif cfield == "focus_distance" and cobj.data is not None:
+                    cobj.data.dof.use_dof = True
+                    cobj.data.dof.focus_distance = float(val) * unit_scale
+                    cobj.data.dof.keyframe_insert(data_path="focus_distance", frame=fr)
+                elif cfield == "aperture_fstop" and cobj.data is not None:
+                    cobj.data.dof.use_dof = True
+                    cobj.data.dof.aperture_fstop = float(val)
+                    cobj.data.dof.keyframe_insert(data_path="aperture_fstop", frame=fr)
+            except Exception:
+                pass
+            continue
+        tobj = bpy.data.objects.get(t_name) or bpy.data.objects.get(t_name.replace(".", "_"))
+        if tobj is None:
+            continue
+        try:
+            if prop in ("position", "location") and isinstance(val, (list, tuple)) and len(val) == 3:
+                tobj.location = Vector((float(val[0]), float(val[1]), float(val[2]))) * unit_scale
+                tobj.keyframe_insert(data_path="location", frame=fr)
+            elif prop == "rotation" and isinstance(val, (list, tuple)) and len(val) == 3:
+                tobj.rotation_euler = (math.radians(float(val[0])), math.radians(float(val[1])), math.radians(float(val[2])))
+                tobj.keyframe_insert(data_path="rotation_euler", frame=fr)
+            elif prop == "scale":
+                if isinstance(val, (list, tuple)) and len(val) == 3:
+                    tobj.scale = (float(val[0]), float(val[1]), float(val[2]))
+                else:
+                    s_val = float(val)
+                    tobj.scale = (s_val, s_val, s_val)
+                tobj.keyframe_insert(data_path="scale", frame=fr)
+        except Exception:
+            pass
+
 
 def main():
     manifest_path, manifest, out_override, samples_override, engine_override = _parse_args()
@@ -1759,7 +1858,9 @@ def main():
     blend_path = bundle_dir / "scene.blend"
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
 
-    render_out = out_override or manifest.get("render_out") or str(bundle_dir / "render.png")
+    rc_fmt = str((manifest.get("render_config") or {}).get("format", "png")).lower()
+    default_name = "render.exr" if rc_fmt == "exr" else ("render.jpg" if rc_fmt == "jpg" else "render.png")
+    render_out = out_override or manifest.get("render_out") or str(bundle_dir / default_name)
     scene.render.filepath = str(render_out)
     if manifest.get("animation"):
         bpy.ops.render.render(animation=True)
@@ -1831,8 +1932,10 @@ def _filtered_scene(scene, target: str):
     return cloned
 
 
-def _write_3mf(path: Path, scene, scale_factor: float) -> dict:
+def _write_3mf(path: Path, scene, scale_factor: float, units: str = "mm") -> dict:
     """Write a valid 3MF Core Specification 1.2 archive using stdlib `zipfile`."""
+    unit_map = {"mm": "millimeter", "cm": "centimeter", "m": "meter"}
+    unit_attr = unit_map.get(units, "millimeter")
     parts = list(scene.names("all"))
     objects_xml: list[str] = []
     items_xml: list[str] = []
@@ -1858,11 +1961,11 @@ def _write_3mf(path: Path, scene, scale_factor: float) -> dict:
         safe_name = xml_escape(pname, {'"': "&quot;"})
         objects_xml.append(
             f'    <object id="{obj_id}" name="{safe_name}" type="model">\n'
-            f'      <mesh>\n'
-            f'        <vertices>\n' + "\n".join(v_lines) + "\n        </vertices>\n"
-            f'        <triangles>\n' + "\n".join(t_lines) + "\n        </triangles>\n"
-            f'      </mesh>\n'
-            f'    </object>'
+            '      <mesh>\n'
+            '        <vertices>\n' + "\n".join(v_lines) + "\n        </vertices>\n"
+            '        <triangles>\n' + "\n".join(t_lines) + "\n        </triangles>\n"
+            '      </mesh>\n'
+            '    </object>'
         )
         items_xml.append(f'    <item objectid="{obj_id}"/>')
 
@@ -1882,7 +1985,7 @@ def _write_3mf(path: Path, scene, scale_factor: float) -> dict:
     )
     model_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<model unit="millimeter" xml:lang="en-US" '
+        f'<model unit="{unit_attr}" xml:lang="en-US" '
         'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
         '  <resources>\n' + "\n".join(objects_xml) + "\n  </resources>\n"
         '  <build>\n' + "\n".join(items_xml) + "\n  </build>\n"
@@ -2434,7 +2537,7 @@ def export_stl(
         work_scene.write_stl(str(out_path), scale_factor)
         stats = {"parts": len(work_scene)}
     else:
-        stats = _write_3mf(out_path, work_scene, scale_factor)
+        stats = _write_3mf(out_path, work_scene, scale_factor, units=units)
 
     return {
         "type": "export_stl",

@@ -232,14 +232,17 @@ def add_sun_sky(
     center, radius = _scene_center_and_radius(ctx.scene)
     dist = max(radius * 6.0, 10.0)
     sun_pos = [center[i] + sun_dir[i] * dist for i in range(3)]
+    # Smoothly fade direct sun to 0 below the horizon so night scenes don't light from underground.
+    horizon_fade = max(0.0, min(1.0, (el + 2.0) / 6.0)) if el < 4.0 else 1.0
+    eff_inten = inten * horizon_fade
     ctx.scene.add_custom_light(json.dumps({
         "kind": "directional",
         "position": sun_pos,
         "target": center,
         "position_is_relative": False,
-        "intensity": inten,
+        "intensity": eff_inten,
         "color": sun_color,
-        "cast_shadows": True,
+        "cast_shadows": el > 0.0,
     }))
 
 
@@ -519,7 +522,7 @@ def add_rim_highlight(
         back = [0.0, 1.0, 0.0]
     back = _normalize(back)
     world_up = [0.0, 0.0, 1.0]
-    right = _normalize(_cross(world_up, back))
+    right = _normalize(_cross(back, world_up))
 
     if side_key == "right":
         horiz = _normalize([back[i] * 0.78 + right[i] * 0.62 for i in range(3)])

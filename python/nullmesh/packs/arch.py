@@ -468,26 +468,61 @@ def _sweep_profile_arc(profile_yz: list[tuple[float, float]], length: float, cur
             faces.append([a, c, b])
             faces.append([a, d, c])
 
-    # Cap start and end cross-sections via centroid fan.
-    sc = len(positions)
-    s_avg_a = sum(p[0] for p in profile_yz) / n_p
-    s_avg_z = sum(p[1] for p in profile_yz) / n_p
-    positions.append([0.0, s_avg_a, s_avg_z])
-    for j in range(n_p):
-        nj = (j + 1) % n_p
-        faces.append([sc, nj, j])
+    # Triangulate 2D (across, z) profile via ear clipping so concave profiles (e.g. curbed roads)
+    # never produce overhanging centroid-fan caps.
+    def _ear_clip_profile(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+        m = len(poly)
+        if m < 3:
+            return []
+        area2 = sum(
+            poly[i][0] * poly[(i + 1) % m][1] - poly[(i + 1) % m][0] * poly[i][1]
+            for i in range(m)
+        )
+        idxs = list(range(m)) if area2 >= 0.0 else list(reversed(range(m)))
+        tris: list[tuple[int, int, int]] = []
+        guard = m * m
+        while len(idxs) > 3 and guard > 0:
+            guard -= 1
+            clipped = False
+            k = len(idxs)
+            for i in range(k):
+                ia, ib, ic = idxs[(i - 1) % k], idxs[i], idxs[(i + 1) % k]
+                ax, ay = poly[ia]
+                bx, by = poly[ib]
+                cx, cy = poly[ic]
+                cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                if cross <= 1e-12:
+                    continue
+                inside = False
+                for j in idxs:
+                    if j in (ia, ib, ic):
+                        continue
+                    px, py = poly[j]
+                    c1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+                    c2 = (cx - bx) * (py - by) - (cy - by) * (px - bx)
+                    c3 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx)
+                    if c1 >= -1e-12 and c2 >= -1e-12 and c3 >= -1e-12:
+                        inside = True
+                        break
+                if not inside:
+                    tris.append((ia, ib, ic))
+                    idxs.pop(i)
+                    clipped = True
+                    break
+            if not clipped:
+                break
+        if len(idxs) == 3:
+            tris.append((idxs[0], idxs[1], idxs[2]))
+        if area2 < 0.0:
+            tris = [(a, c, b) for (a, b, c) in tris]
+        return tris
 
-    ec = len(positions)
-    theta = ang_tot
-    cx = radius * math.sin(abs(theta))
-    cy = sign * radius * (1.0 - math.cos(abs(theta)))
-    nx = -sign * math.sin(abs(theta))
-    ny = math.cos(abs(theta))
-    positions.append([cx + s_avg_a * nx, cy + s_avg_a * ny, s_avg_z])
+    cap_tris = _ear_clip_profile(profile_yz)
+    for a, b, c in cap_tris:
+        faces.append([a, c, b])
     last = segments * n_p
-    for j in range(n_p):
-        nj = (j + 1) % n_p
-        faces.append([ec, last + j, last + nj])
+    for a, b, c in cap_tris:
+        faces.append([last + a, last + b, last + c])
     return positions, faces
 
 
@@ -769,7 +804,7 @@ def add_roof(
     else:
         # Solid hemispherical dome seated on a low circular drum ring.
         r = min(w, d) * 0.5
-        drum_h = max(0.15 * s, h * 0.14)
+        drum_h = min(h * 0.4, max(0.15 * s, h * 0.14))
         drum = Scene()
         drum.add_cylinder(r, drum_h, 40)
         drum.translate(0.0, 0.0, drum_h * 0.5, "all")
@@ -784,7 +819,7 @@ def add_roof(
         apex_idx = len(d_pos)
         d_pos.append([0.0, 0.0, h])
         bot_idx = len(d_pos)
-        d_pos.append([0.0, 0.0, drum_h - 0.01 * s])
+        d_pos.append([0.0, 0.0, max(0.0, drum_h - 0.01 * s)])
         d_faces = []
         for i in range(rings - 1):
             r0, r1 = i * dome_segs, (i + 1) * dome_segs
@@ -847,7 +882,7 @@ def add_column(
         pts = []
         for i in range(n_pts):
             a = math.tau * i / n_pts
-            groove = max(0.0, math.sin(a * flutes * 0.5)) ** 1.6
+            groove = max(0.0, math.sin(a * flutes)) ** 1.6
             rad = r - flute_d * groove
             pts.append((rad * math.cos(a), rad * math.sin(a)))
         col.add_prism([pts], shaft_h)
@@ -1054,7 +1089,13 @@ def add_fence(
                 pk = Scene()
                 pk.add_prism([pts], pick_t)
                 pk.rotate(90.0, 0.0, 0.0, "all")
-                pk.translate(px_k, t * 0.6, 0.0, "all")
+                plo, phi = pk.bounds("all")
+                pk.translate(
+                    px_k - 0.5 * (plo[0] + phi[0]),
+                    t * 0.6 - 0.5 * (plo[1] + phi[1]),
+                    -plo[2],
+                    "all",
+                )
                 parts.append(pk)
                 labels.append(f"picket_{p_idx}")
     elif style == "chain_link":

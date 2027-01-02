@@ -203,12 +203,22 @@ def _point_in_tri_2d(p, a, b, c) -> bool:
 
 def _ear_clip_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
     """Ear-clipping triangulation for a simple CCW 2D polygon returning vertex index triples."""
-    pts = _clean_loop_2d(poly)
+    # Filter consecutive duplicate vertices while preserving indices into the caller's `poly`.
+    kept: list[int] = []
+    for idx, p in enumerate(poly):
+        if not kept or math.hypot(p[0] - poly[kept[-1]][0], p[1] - poly[kept[-1]][1]) > 1e-9:
+            kept.append(idx)
+    if len(kept) >= 2 and math.hypot(
+        poly[kept[0]][0] - poly[kept[-1]][0],
+        poly[kept[0]][1] - poly[kept[-1]][1],
+    ) <= 1e-9:
+        kept.pop()
+    pts = [poly[i] for i in kept]
     n = len(pts)
     if n < 3:
         return []
     flipped = _signed_area_2d(pts) < 0.0
-    idxs = list(reversed(range(n))) if flipped else list(range(n))
+    idxs = list(reversed(kept)) if flipped else list(kept)
     tris: list[tuple[int, int, int]] = []
     guard = n * n + 8
     while len(idxs) > 3 and guard > 0:
@@ -219,7 +229,7 @@ def _ear_clip_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
             ip = idxs[(i - 1) % m]
             ic = idxs[i]
             in_ = idxs[(i + 1) % m]
-            a, b, c = pts[ip], pts[ic], pts[in_]
+            a, b, c = poly[ip], poly[ic], poly[in_]
             cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
             if cross <= 1e-12:
                 continue
@@ -228,7 +238,7 @@ def _ear_clip_2d(poly: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
                 ij = idxs[j]
                 if ij in (ip, ic, in_):
                     continue
-                pj = pts[ij]
+                pj = poly[ij]
                 # Skip duplicate bridge-seam coordinates sharing a corner with (a, b, c).
                 if (
                     (abs(pj[0] - a[0]) <= 1e-12 and abs(pj[1] - a[1]) <= 1e-12)
@@ -457,7 +467,12 @@ def _auto_curve_radius(pts: list[tuple[float, float, float]], ctx) -> float:
     return max(diag * 0.008, ctx.mm(2.0))
 
 
-def _resolve_curve_entry(scene: Scene, spec, label: str = "profile") -> tuple[list[tuple[float, float, float]], bool, list[list[tuple[float, float, float]]]]:
+def _resolve_curve_entry(
+    scene: Scene,
+    spec,
+    label: str = "profile",
+    default_closed: bool = True,
+) -> tuple[list[tuple[float, float, float]], bool, list[list[tuple[float, float, float]]]]:
     """Return `(points_3d, closed, holes_3d)` from a curve name in `extra_json` or point list."""
     if isinstance(spec, str):
         extra = _load_extra(scene)
@@ -471,7 +486,7 @@ def _resolve_curve_entry(scene: Scene, spec, label: str = "profile") -> tuple[li
         return pts, bool(entry.get("closed", False)), holes
     if isinstance(spec, (list, tuple)):
         pts = [_pt_to_3d(p, f"{label}[{i}]") for i, p in enumerate(spec)]
-        return pts, True, []
+        return pts, default_closed, []
     raise ValueError(f"{label} must be a curve name or list of points, got {type(spec).__name__}")
 
 
@@ -645,17 +660,19 @@ def add_bezier_curve(
             c1 = _vadd(p0, _vmul(_vsub(p1, p0), 1.0 / 3.0))
             c2 = _vadd(p0, _vmul(_vsub(p1, p0), 2.0 / 3.0))
             cubics.append((p0, c1, c2, p1))
-        elif n == 3:
+            if closed:
+                cubics.append((p1, c2, c1, p0))
+        elif n == 3 and not closed:
             # Degree-elevate quadratic Bézier to cubic.
             p0, q, p2 = ctrl_in
             c1 = _vadd(_vmul(p0, 1.0 / 3.0), _vmul(q, 2.0 / 3.0))
             c2 = _vadd(_vmul(p2, 1.0 / 3.0), _vmul(q, 2.0 / 3.0))
             cubics.append((p0, c1, c2, p2))
-        elif (n - 1) % 3 == 0:
+        elif not closed and (n - 1) % 3 == 0:
             for i in range(0, n - 1, 3):
                 cubics.append((ctrl_in[i], ctrl_in[i + 1], ctrl_in[i + 2], ctrl_in[i + 3]))
         else:
-            # Smooth Catmull-Rom-to-cubic fallback for arbitrary control polygon lengths.
+            # Smooth Catmull-Rom-to-cubic spline for arbitrary or closed control polygons.
             span_count = n if closed else n - 1
             for i in range(span_count):
                 p0 = ctrl_in[(i - 1) % n] if closed else ctrl_in[max(0, i - 1)]
@@ -752,16 +769,17 @@ def extrude_profile(
     # Build Z profile stations: bottom chamfer, mid rings, top chamfer.
     max_r = max(math.hypot(p[0] - cx, p[1] - cy) for p in outer2)
     bev_scale = max(0.05, 1.0 - bev / max(max_r, 1e-6))
-    stations: list[tuple[float, float, float, float]] = [
-        (0.0, bev_scale, bev_scale, 0.0),
-        (bev, 1.0, 1.0, twist * (bev / h)),
+    # Each station stores (z, taper_x, taper_y, bevel_factor, twist_deg) so holes don't shrink inward on bevel.
+    stations: list[tuple[float, float, float, float, float]] = [
+        (0.0, 1.0, 1.0, bev_scale, 0.0),
+        (bev, 1.0, 1.0, 1.0, twist * (bev / h)),
     ]
     for si in range(1, segs):
         t = si / segs
         z = bev + (h - 2.0 * bev) * t
-        stations.append((z, 1.0 + (sx_end - 1.0) * t, 1.0 + (sy_end - 1.0) * t, twist * t))
-    stations.append((h - bev, sx_end, sy_end, twist * ((h - bev) / h)))
-    stations.append((h, sx_end * bev_scale, sy_end * bev_scale, twist))
+        stations.append((z, 1.0 + (sx_end - 1.0) * t, 1.0 + (sy_end - 1.0) * t, 1.0, twist * (z / h)))
+    stations.append((h - bev, sx_end, sy_end, 1.0, twist * ((h - bev) / h)))
+    stations.append((h, sx_end, sy_end, bev_scale, twist))
 
     # Sort holes identically to _bridge_holes_2d so base_verts2 indices align with side-wall rings.
     hole_loops_sorted = sorted(
@@ -782,11 +800,14 @@ def extrude_profile(
 
     bot_idx_map: list[int] = []
     top_idx_map: list[int] = []
-    for loop in all_loops:
+    for li, loop in enumerate(all_loops):
+        is_hole = li > 0
         n_l = len(loop)
         rings = []
-        for z, sx, sy, ang_d in stations:
+        for z, tx, ty, bf, ang_d in stations:
             rstart = len(positions)
+            eff_bf = 1.0 if is_hole else bf
+            sx, sy = tx * eff_bf, ty * eff_bf
             for px, py in loop:
                 positions.append(xform(px, py, z, sx, sy, ang_d))
             rings.append(rstart)
@@ -870,7 +891,7 @@ def sweep_along_path(
     if len(prof2) < 3:
         raise ValueError("sweep_along_path profile requires at least 3 distinct vertices")
 
-    path3, path_closed, _ = _resolve_curve_entry(ctx.scene, path, "path")
+    path3, path_closed, _ = _resolve_curve_entry(ctx.scene, path, "path", default_closed=False)
     path3 = _clean_loop_3d(path3)
     if len(path3) < (3 if path_closed else 2):
         raise ValueError("sweep_along_path path has too few distinct points")

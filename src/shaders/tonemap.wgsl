@@ -184,10 +184,12 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
         bloom = textureSample(bloom_tex, lin_sampler, in.uv).rgb;
     }
 
-    // White balance neutral at 6500 K.
+    // White balance neutral at 6500 K (linearize sRGB Tanner-Helland approximation).
     var wb = vec3<f32>(1.0);
     if (abs(tp.white_balance_k - 6500.0) > 1.0) {
-        wb = kelvin_rgb(6500.0) / max(kelvin_rgb(tp.white_balance_k), vec3<f32>(0.05));
+        let ref_lin = pow(max(kelvin_rgb(6500.0), vec3<f32>(0.001)), vec3<f32>(2.2));
+        let cur_lin = pow(max(kelvin_rgb(tp.white_balance_k), vec3<f32>(0.05)), vec3<f32>(2.2));
+        wb = ref_lin / cur_lin;
     }
 
     let combined = max((hdr + bloom * tp.bloom_strength) * tp.exposure * wb, vec3<f32>(0.0));
@@ -215,7 +217,6 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     }
 
     mapped = mapped * tp.color_grade.rgb;
-    mapped = apply_lut(mapped, i32(tp.lut_id + 0.5));
 
     if (tp.vignette_strength > 0.001) {
         let r = length((in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.35, 1.35));
@@ -228,6 +229,9 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     }
 
     var srgb = select(linear_to_srgb(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0))), clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vt_id == 3);
+    if (vt_id != 3) {
+        srgb = apply_lut(srgb, i32(tp.lut_id + 0.5));
+    }
     if (tp.film_grain > 0.001) {
         let n = grain_hash(in.clip_pos.xy + vec2<f32>(tp.resolution.z * 1.7, tp.resolution.z * 3.1));
         srgb += vec3<f32>(n * tp.film_grain * 0.08);

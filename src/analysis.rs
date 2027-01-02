@@ -32,18 +32,9 @@ fn is_solid(part: &Part) -> bool {
     part.material.role == PartRole::Solid
 }
 
-/// Directed-edge twin check matching `mesh::is_watertight`.
+/// Directed-edge twin check matching `mesh::is_watertight` (handles UV-split seams).
 fn is_watertight(part: &Part) -> bool {
-    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-    for &[a, b, c] in &part.mesh.faces {
-        for edge in [(a, b), (b, c), (c, a)] {
-            *edges.entry(edge).or_default() += 1;
-        }
-    }
-    !edges.is_empty()
-        && edges
-            .iter()
-            .all(|(&(a, b), &count)| count == 1 && edges.get(&(b, a)) == Some(&1))
+    crate::mesh::is_watertight(part)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,7 +65,7 @@ pub fn check_collisions(parts: &[Part]) -> Vec<CollisionPair> {
             }
             let j = solids[b_idx];
             let shared = csg::shared_volume(&parts[i], &parts[j]);
-            let min_vol = volumes[a_idx].min(volumes[b_idx]).max(0.0);
+            let min_vol = volumes[a_idx].abs().min(volumes[b_idx].abs());
             if shared > 0.0 && shared > min_vol * COLLISION_VOL_FRAC {
                 pairs.push(CollisionPair {
                     a: parts[i].name.clone(),
@@ -1379,7 +1370,9 @@ pub fn bake_lighting(
                 for l in &lights {
                     let (l_dir, max_t, atten) = match l.kind {
                         LightKind::Directional => {
-                            let d = -DVec3::from_array(l.direction).normalize();
+                            let d = -DVec3::from_array(l.direction)
+                                .try_normalize()
+                                .unwrap_or(DVec3::NEG_Z);
                             (d, diag * 20.0, 1.0f32)
                         }
                         _ => {
@@ -1390,7 +1383,10 @@ pub fn bake_lighting(
                             let soft = f64::from(l.size).max(radius * 0.5);
                             let mut a = ((radius * radius * 6.0) / (dist * dist + soft * soft)) as f32;
                             if l.kind == LightKind::Spot {
-                                let cos_ang = (-d).dot(DVec3::from_array(l.direction).normalize());
+                                let ldir = DVec3::from_array(l.direction)
+                                    .try_normalize()
+                                    .unwrap_or(DVec3::NEG_Z);
+                                let cos_ang = (-d).dot(ldir);
                                 let cos_out = (f64::from(l.cone_angle_deg) * 0.5).to_radians().cos();
                                 let cos_in = (f64::from(l.cone_angle_deg) * 0.5 * (1.0 - f64::from(l.spot_softness))).to_radians().cos();
                                 let t = ((cos_ang - cos_out) / (cos_in - cos_out).max(1e-4)).clamp(0.0, 1.0);
@@ -1502,13 +1498,13 @@ pub fn cull_frustum(
                 for sz in [lo.z, hi.z] {
                     let clip = vp * glam::Vec4::new(sx as f32, sy as f32, sz as f32, 1.0);
                     let w = clip.w;
-                    let bound = (1.0 + m) * w.max(0.0);
+                    let bound = (1.0 + m) * w;
                     if clip.x >= -bound { all_left = false; }
                     if clip.x <= bound { all_right = false; }
                     if clip.y >= -bound { all_bottom = false; }
                     if clip.y <= bound { all_top = false; }
-                    if clip.z >= -m * w.max(0.0) { all_near = false; }
-                    if clip.z <= (1.0 + m) * w.max(0.0) { all_far = false; }
+                    if clip.z >= -m * w { all_near = false; }
+                    if clip.z <= (1.0 + m) * w { all_far = false; }
                 }
             }
         }
@@ -1679,7 +1675,7 @@ pub fn check_occlusion_json(
         let mut best_t = max_t;
         let mut hit_name: Option<&str> = None;
         for (bi, bvh) in &blockers {
-            if let Some((t, _)) = bvh.cast_closest(eye, dir, best_t) {
+            if let Some((t, _, _, _)) = bvh.cast_closest_full(eye, dir, eps, best_t) {
                 if t > eps && t < best_t {
                     best_t = t;
                     hit_name = Some(parts[*bi].name.as_str());
@@ -2047,8 +2043,9 @@ pub fn bake_normal_map(
                 let ref_up = if face_n.z.abs() > 0.9 { DVec3::X } else { DVec3::Z };
                 ref_up.cross(face_n).normalize_or_zero()
             });
+            let handedness = if det < 0.0 { -1.0 } else { 1.0 };
             let t_ortho = (t - face_n * t.dot(face_n)).try_normalize().unwrap_or(DVec3::X);
-            let b_ortho = face_n.cross(t_ortho).normalize_or_zero();
+            let b_ortho = (face_n.cross(t_ortho) * handedness).normalize_or_zero();
 
             let y0 = uv_px[0][1].min(uv_px[1][1]).min(uv_px[2][1]).floor().max(0.0) as usize;
             let y1 = (uv_px[0][1].max(uv_px[1][1]).max(uv_px[2][1]).ceil().max(0.0) as usize)
@@ -2130,7 +2127,9 @@ pub fn bake_normal_map(
 
                     let enc_n = if sp_low == "tangent" {
                         let t_o = (lt.t - n_low * lt.t.dot(n_low)).try_normalize().unwrap_or(lt.t);
-                        let b_o = n_low.cross(t_o).try_normalize().unwrap_or(lt.b);
+                        let b_raw = n_low.cross(t_o);
+                        let b_sign = if b_raw.dot(lt.b) < 0.0 { -1.0 } else { 1.0 };
+                        let b_o = (b_raw * b_sign).try_normalize().unwrap_or(lt.b);
                         DVec3::new(hit_n.dot(t_o), hit_n.dot(b_o), hit_n.dot(n_low))
                             .try_normalize()
                             .unwrap_or(DVec3::Z)

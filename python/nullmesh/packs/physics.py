@@ -597,7 +597,7 @@ def sim_shatter_impact(
     extra = _load_extra(ctx.scene)
     rng = random.Random(sd)
 
-    chunk_names = ctx.scene.fracture_voronoi(target, n_chunks, sd, 0.01, False)
+    chunk_names = ctx.scene.fracture_voronoi(target, n_chunks, sd & 0xFFFFFFFFFFFFFFFF, 0.01, False)
     chunk_records = []
     for cname in chunk_names:
         mass_info = json.loads(ctx.scene.part_mass_json(cname))
@@ -835,22 +835,31 @@ def sim_cloth_tear(
         normal = [1.0 if i == ax else 0.0 for i in range(3)]
         halves = ctx.scene.slice_part_plane(pname, normal, cut_val, f"{pname}_tear_a", f"{pname}_tear_b")
         if len(halves) == 2:
-            d_neg = [0.0, 0.0, 0.0]
-            d_neg[ax] = -g_sep * 0.5
-            d_pos = [0.0, 0.0, 0.0]
-            d_pos[ax] = g_sep * 0.5
-            ctx.scene.translate(*d_neg, halves[0])
-            ctx.scene.translate(*d_pos, halves[1])
+            lo0, hi0 = ctx.scene.bounds(halves[0])
+            lo1, hi1 = ctx.scene.bounds(halves[1])
+            c0 = 0.5 * (lo0[ax] + hi0[ax])
+            c1 = 0.5 * (lo1[ax] + hi1[ax])
+            d0 = [0.0, 0.0, 0.0]
+            d1 = [0.0, 0.0, 0.0]
+            if c0 >= c1:
+                d0[ax] = g_sep * 0.5
+                d1[ax] = -g_sep * 0.5
+            else:
+                d0[ax] = -g_sep * 0.5
+                d1[ax] = g_sep * 0.5
+            ctx.scene.translate(*d0, halves[0])
+            ctx.scene.translate(*d1, halves[1])
             extra.setdefault("sim_state", []).append(
                 {"kind": "cloth_tear", "parts": halves, "cut_axis": cut_axis, "baked": False}
             )
             _save_extra(ctx.scene, extra)
         return {"type": "sim_cloth_tear", "parts": halves, "cut_axis": cut_axis, "cut_pos": cut_val}
 
-    def build_half(tri_list, sgn: float, suffix: str) -> str:
+    def build_half(tri_list, sgn: float, suffix: str) -> tuple[str, list[int]]:
         remap: dict[int, int] = {}
         new_pos: list = []
         new_faces: list = []
+        new_pinned: list[int] = []
         span = max(hi[ax] - lo[ax], 1e-4)
         for f in tri_list:
             nf = []
@@ -864,6 +873,8 @@ def sim_cloth_tear(
                         p[2] -= drp * edge_w
                         p[0] += wind[0] * 0.03 * edge_w
                         p[1] += wind[1] * 0.03 * edge_w
+                    else:
+                        new_pinned.append(len(new_pos))
                     remap[old_i] = len(new_pos)
                     new_pos.append(p)
                 nf.append(remap[old_i])
@@ -873,12 +884,18 @@ def sim_cloth_tear(
         if mat_d.get("preset") == "default":
             mat_d.pop("preset", None)
         ctx.scene.add_mesh(hname, new_pos, new_faces, tags=["physics", "cloth_tear"], material=json.dumps(mat_d))
-        return hname
+        return hname, new_pinned
 
-    name_a = build_half(tris_a, -1.0, "tear_a")
-    name_b = build_half(tris_b, 1.0, "tear_b")
+    name_a, pinned_a = build_half(tris_a, -1.0, "tear_a")
+    name_b, pinned_b = build_half(tris_b, 1.0, "tear_b")
     ctx.scene.remove_part(pname)
     extra = _load_extra(ctx.scene)
+    if pname in extra.get("pinned_cloth", {}):
+        extra["pinned_cloth"].pop(pname, None)
+        if pinned_a:
+            extra["pinned_cloth"][name_a] = pinned_a
+        if pinned_b:
+            extra["pinned_cloth"][name_b] = pinned_b
     extra.setdefault("sim_state", []).append(
         {"kind": "cloth_tear", "parts": [name_a, name_b], "cut_axis": cut_axis, "baked": False}
     )
@@ -915,8 +932,20 @@ def bake_sim_frame(
             continue
         kind = entry.get("kind")
         if target is not None:
-            names = [entry.get("part")] if entry.get("part") else list(entry.get("parts", []))
-            if not any(n and (n == target or n.startswith(f"{target}.")) for n in names):
+            names: list[str] = []
+            if isinstance(entry.get("target"), str):
+                names.append(entry["target"])
+            if isinstance(entry.get("part"), str):
+                names.append(entry["part"])
+            for item in entry.get("parts", []):
+                if isinstance(item, str):
+                    names.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("part"), str):
+                    names.append(item["part"])
+            for ch in entry.get("chunks", []):
+                if isinstance(ch, dict) and isinstance(ch.get("part"), str):
+                    names.append(ch["part"])
+            if not any(n == target or n.startswith(f"{target}.") for n in names):
                 continue
 
         if fr > 0 and (step_t > 0.0 or phase > 0.0):

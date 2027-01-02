@@ -124,6 +124,10 @@ def add_glass(
         "opacity": op_f,
         "metallic": 0.0,
         "clearcoat": cc_f,
+        "subsurface": 0.0,
+        "anisotropy": 0.0,
+        "sheen": 0.0,
+        "additive": False,
     }
     if color is not None:
         payload["base_color"] = _vec3(color, "color")
@@ -159,6 +163,12 @@ def add_subsurface(
         "base_color": base_c,
         "roughness": rough_f,
         "metallic": 0.0,
+        "transmission": 0.0,
+        "opacity": 1.0,
+        "clearcoat": 0.0,
+        "anisotropy": 0.0,
+        "sheen": 0.0,
+        "additive": False,
     }
     _patch(ctx, tgt, payload)
     return {"type": "shader", "shader": "subsurface", "preset": key, "target": tgt, "strength": sss_f}
@@ -186,6 +196,12 @@ def add_anisotropic(
         "anisotropy_rotation": rot_f,
         "metallic": metal_f,
         "roughness": rough_f,
+        "transmission": 0.0,
+        "opacity": 1.0,
+        "clearcoat": 0.0,
+        "subsurface": 0.0,
+        "sheen": 0.0,
+        "additive": False,
     }
     if color is not None:
         payload["base_color"] = _vec3(color, "color")
@@ -226,6 +242,11 @@ def add_hologram(
         "emissive_strength": em_f,
         "opacity": op_f,
         "additive": add_b,
+        "transmission": 0.0,
+        "clearcoat": 0.0,
+        "subsurface": 0.0,
+        "anisotropy": 0.0,
+        "sheen": 0.0,
         "shader_scale": shader_scale,
         "shader_params": params,
     }
@@ -260,6 +281,13 @@ def add_toon_shader(
         "outline_color": outline_c,
         "roughness": rough_f,
         "metallic": 0.0,
+        "transmission": 0.0,
+        "opacity": 1.0,
+        "clearcoat": 0.0,
+        "subsurface": 0.0,
+        "anisotropy": 0.0,
+        "sheen": 0.0,
+        "additive": False,
     }
     if color is not None:
         payload["base_color"] = _vec3(color, "color")

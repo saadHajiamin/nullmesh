@@ -350,22 +350,81 @@ def _apply_pose_dict(scene: Scene, target: str, angles: dict[str, list[float]]) 
     extra = _load_extra(scene)
     rig = extra.get("rigs", {}).get(target)
     rest_map = rig.get("rest_positions", {}) if isinstance(rig, dict) else {}
+    joint_pivots: dict[str, list[float]] = {}
+    joint_parents: dict[str, str | None] = {}
+    if isinstance(rig, dict):
+        for j in rig.get("joints", []):
+            jname = j.get("name")
+            if isinstance(jname, str):
+                if isinstance(j.get("position"), list) and len(j["position"]) == 3:
+                    joint_pivots[jname] = [float(c) for c in j["position"]]
+                par = j.get("parent")
+                joint_parents[jname] = par.split(".")[-1] if isinstance(par, str) else None
+
     matched = scene.names(target)
+    # Build current root offset from pelvis (if translated after mannequin creation)
+    root_shift = [0.0, 0.0, 0.0]
+    pelvis_name = next((n for n in matched if n.split(".")[-1] == "pelvis"), None)
+    if pelvis_name and "pelvis" in rest_map and rest_map["pelvis"]:
+        cur_p = scene.get_mesh(pelvis_name)["positions"]
+        if cur_p:
+            root_shift = [cur_p[0][k] - rest_map["pelvis"][0][k] for k in range(3)]
+
+    def _chain_to_root(short: str) -> list[str]:
+        chain = [short]
+        seen = {short}
+        cur = joint_parents.get(short)
+        while cur and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = joint_parents.get(cur)
+        chain.reverse()
+        return chain
+
+    def _xform_point_chain(pt: list[float], chain: list[str]) -> list[float]:
+        # Apply child-to-root rotations around each joint's rest pivot, then apply root shift.
+        p = [float(pt[0]), float(pt[1]), float(pt[2])]
+        for joint in reversed(chain):
+            ang = angles.get(joint)
+            if not ang or (ang[0] == 0.0 and ang[1] == 0.0 and ang[2] == 0.0):
+                continue
+            piv = joint_pivots.get(joint)
+            if piv is None:
+                continue
+            rel = [p[0] - piv[0], p[1] - piv[1], p[2] - piv[2]]
+            rot = _rot_euler_xyz(rel, ang)
+            p = [rot[0] + piv[0], rot[1] + piv[1], rot[2] + piv[2]]
+        return [p[0] + root_shift[0], p[1] + root_shift[1], p[2] + root_shift[2]]
+
     updated = []
     for pname in matched:
         short = pname.split(".")[-1]
         if short not in angles:
             continue
-        ang = angles[short]
         meta = scene.get_part_meta(pname)
-        pivot = meta.get("pivot")
-        if pivot is None:
-            lo, hi = scene.bounds(pname)
-            pivot = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, hi[2]]
+        rest_piv = joint_pivots.get(short)
+        if rest_piv is None:
+            piv = meta.get("pivot")
+            if piv is None:
+                lo, hi = scene.bounds(pname)
+                piv = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, hi[2]]
+            joint_pivots[short] = list(piv)
         base_pos = rest_map.get(short)
         if base_pos is None:
             base_pos = scene.get_mesh(pname)["positions"]
-        _apply_part_euler_pivot(scene, pname, base_pos, pivot, ang)
+        chain = _chain_to_root(short)
+        mesh = scene.get_mesh(pname)
+        new_pos = [_xform_point_chain(p, chain) for p in base_pos]
+        scene.set_mesh(
+            pname,
+            new_pos,
+            mesh["faces"],
+            mesh["uvs"] or None,
+            mesh["vertex_colors"] or None,
+            mesh["vertex_ao"] or None,
+            mesh["edge_wear"] or None,
+            face_materials=mesh.get("face_materials") or None,
+        )
         updated.append(pname)
     extra.setdefault("poses", {})[target] = {k: list(v) for k, v in angles.items()}
     _save_extra(scene, extra)
@@ -421,6 +480,7 @@ def look_at(ctx, target, point=(0.0, -5.0, 1.5), forward_axis="-y"):
             mesh["vertex_colors"] or None,
             mesh["vertex_ao"] or None,
             mesh["edge_wear"] or None,
+            face_materials=mesh.get("face_materials") or None,
         )
     return {"type": "look_at", "target": target, "point": tgt_pt, "direction": aim_u, "parts": matched}
 
@@ -506,13 +566,78 @@ def add_ik_chain(
                 break
 
     end_err = _vlen(_vsub(pts[-1], goal_pt))
-    # Move referenced limb parts along solved segments if they exist in scene.
+    # Deform auto_rig skinned meshes via Linear Blend Skinning, or transform referenced limb parts.
     existing = set(ctx.scene.names("all")) if len(ctx.scene) > 0 else set()
-    for i, pref in enumerate(part_refs):
-        if pref and pref in existing:
-            delta = _vsub(pts[i], orig_pts[i])
-            if _vlen(delta) > 1e-7:
-                ctx.scene.translate(delta[0], delta[1], delta[2], pref)
+    if isinstance(rig, dict) and rig.get("kind") == "auto_rig" and rig.get("weights"):
+        n_bones = len(pts) - 1
+        bone_rest_dirs = [_vnorm(_vsub(orig_pts[bi + 1], orig_pts[bi])) for bi in range(n_bones)]
+        bone_new_dirs = [_vnorm(_vsub(pts[bi + 1], pts[bi])) for bi in range(n_bones)]
+        weights_map = rig["weights"]
+        for pname, p_weights in weights_map.items():
+            if pname not in existing:
+                continue
+            mesh = ctx.scene.get_mesh(pname)
+            verts = mesh["positions"]
+            if len(verts) != len(p_weights):
+                continue
+            new_pos = []
+            for v, wdict in zip(verts, p_weights):
+                acc = [0.0, 0.0, 0.0]
+                w_sum = 0.0
+                for bname, w in wdict.items():
+                    try:
+                        bi = int(bname.split("_")[-1])
+                    except ValueError:
+                        continue
+                    if not (0 <= bi < n_bones):
+                        continue
+                    rel = _vsub(v, orig_pts[bi])
+                    rot = _rot_between(rel, bone_rest_dirs[bi], bone_new_dirs[bi])
+                    bp = _vadd(pts[bi], rot)
+                    acc[0] += bp[0] * w
+                    acc[1] += bp[1] * w
+                    acc[2] += bp[2] * w
+                    w_sum += w
+                if w_sum > 1e-8:
+                    new_pos.append([acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum])
+                else:
+                    new_pos.append(list(v))
+            ctx.scene.set_mesh(
+                pname,
+                new_pos,
+                mesh["faces"],
+                mesh["uvs"] or None,
+                mesh["vertex_colors"] or None,
+                mesh["vertex_ao"] or None,
+                mesh["edge_wear"] or None,
+                face_materials=mesh.get("face_materials") or None,
+            )
+    else:
+        for i, pref in enumerate(part_refs):
+            if pref and pref in existing:
+                if i + 1 < len(pts):
+                    old_d = _vsub(orig_pts[i + 1], orig_pts[i])
+                    new_d = _vsub(pts[i + 1], pts[i])
+                    if _vlen(old_d) > 1e-7 and _vlen(new_d) > 1e-7:
+                        mesh = ctx.scene.get_mesh(pref)
+                        new_pos = [
+                            _vadd(pts[i], _rot_between(_vsub(p, orig_pts[i]), old_d, new_d))
+                            for p in mesh["positions"]
+                        ]
+                        ctx.scene.set_mesh(
+                            pref,
+                            new_pos,
+                            mesh["faces"],
+                            mesh["uvs"] or None,
+                            mesh["vertex_colors"] or None,
+                            mesh["vertex_ao"] or None,
+                            mesh["edge_wear"] or None,
+                            face_materials=mesh.get("face_materials") or None,
+                        )
+                        continue
+                delta = _vsub(pts[i], orig_pts[i])
+                if _vlen(delta) > 1e-7:
+                    ctx.scene.translate(delta[0], delta[1], delta[2], pref)
 
     extra.setdefault("rigs", {}).setdefault(target, {"kind": "ik_chain", "joints": [], "bones": []})
     extra["rigs"][target]["joints"] = [

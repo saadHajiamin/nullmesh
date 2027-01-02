@@ -289,13 +289,22 @@ def check_scale_ratio(state, target, reference, expected_ratio=None, axis="max",
     if isinstance(reference, (int, float)) and not isinstance(reference, bool):
         r_sz_m = _num(reference, "reference", gt=0.0)
         ref_label = f"{r_sz_m}m"
-    elif isinstance(reference, str) and reference.lower() in _REF_SIZES_M:
-        r_sz_m = _REF_SIZES_M[reference.lower()]
-        ref_label = reference.lower()
     elif isinstance(reference, str):
-        r_lo, r_hi = state.scene.bounds(reference)
-        r_sz_m = _extent_along(r_lo, r_hi, axis) * u2m
-        ref_label = reference
+        existing_names = set(state.scene.names("all")) if len(state.scene) > 0 else set()
+        matches_scene = reference in existing_names or any(
+            pn.startswith(f"{reference}.") for pn in existing_names
+        )
+        if matches_scene:
+            r_lo, r_hi = state.scene.bounds(reference)
+            r_sz_m = _extent_along(r_lo, r_hi, axis) * u2m
+            ref_label = reference
+        elif reference.lower() in _REF_SIZES_M:
+            r_sz_m = _REF_SIZES_M[reference.lower()]
+            ref_label = reference.lower()
+        else:
+            r_lo, r_hi = state.scene.bounds(reference)
+            r_sz_m = _extent_along(r_lo, r_hi, axis) * u2m
+            ref_label = reference
     else:
         raise ValueError(f"reference must be a part name, preset, or positive float (meters), got {reference!r}")
 
@@ -409,7 +418,7 @@ def assert_no_overlap(state, targets=None, tolerance=0.0, ignore_fx=True):
     offending = []
     for pair in pairs:
         pa, pb = pair["a"], pair["b"]
-        if any(_matches_target(pa, s) for s in selectors) and any(_matches_target(pb, s) for s in selectors):
+        if pa in checked and pb in checked:
             if float(pair.get("shared_volume", 0.0)) > tol:
                 offending.append(pair)
 

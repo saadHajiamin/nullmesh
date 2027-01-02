@@ -772,7 +772,7 @@ def add_glitch_slice(
     rng = random.Random(sd)
 
     created: list[str] = []
-    current = pname
+    current: str | None = pname
     for si in range(1, n):
         cut_val = lo[ax] + span * (si / n)
         neg_name = _unique_name(ctx.scene, f"{pname}_glitch_{si}")
@@ -782,11 +782,10 @@ def add_glitch_slice(
             created.append(neg_name)
         if pos_name in halves:
             current = pos_name
-        elif halves:
-            current = halves[0]
         else:
+            current = None
             break
-    if current in set(ctx.scene.names("all")):
+    if current is not None and current in set(ctx.scene.names("all")) and current not in created:
         created.append(current)
 
     offsets = []

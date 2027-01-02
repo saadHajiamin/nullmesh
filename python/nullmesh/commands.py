@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from ._nullmesh import Scene
@@ -14,9 +15,10 @@ def _vec3(value, label: str):
     if value is None:
         return None
     if not isinstance(value, (list, tuple)) or len(value) != 3 or any(
-        isinstance(v, bool) or not isinstance(v, (int, float)) for v in value
+        isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+        for v in value
     ):
-        raise ValueError(f"{label} must be a 3-number tuple/list, got {value!r}")
+        raise ValueError(f"{label} must be a 3-number finite tuple/list, got {value!r}")
     return [float(value[0]), float(value[1]), float(value[2])]
 
 
@@ -269,7 +271,7 @@ def units(state, unit):
 @command("state")
 def undo(state, n=1):
     """Undo the last `n` geometry or lookdev steps from history."""
-    if not (isinstance(n, int) and 1 <= n <= len(state.steps)):
+    if isinstance(n, bool) or not (isinstance(n, int) and 1 <= n <= len(state.steps)):
         raise ValueError(f"cannot undo {n!r} step(s); history has {len(state.steps)}")
     state.load(state.steps[:-n])
 
@@ -287,10 +289,11 @@ def history(state):
 
 
 def _prepare(path, *suffixes):
-    if not isinstance(path, str) or Path(path).suffix.lower() not in suffixes:
-        raise ValueError(f"output path must end in {' or '.join(suffixes)}, got {path!r}")
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    return Path(path).suffix.lower()
+    from .dsl import resolve_output_path
+
+    p = resolve_output_path(path, suffixes)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p.suffix.lower()
 
 
 @command("state")

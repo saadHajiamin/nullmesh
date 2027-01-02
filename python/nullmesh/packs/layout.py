@@ -611,7 +611,7 @@ def group_objects(ctx, targets, name="group", origin=None):
     for pn in members:
         ctx.scene.set_part_meta(pn, parent=gname)
 
-    extra = json.loads(ctx.scene.get_extra_json())
+    extra = json.loads(ctx.scene.get_extra_json() or "{}")
     groups = extra.setdefault("groups", {})
     groups[gname] = {"members": members, "origin": pivot}
     ctx.scene.set_extra_json(json.dumps(extra))

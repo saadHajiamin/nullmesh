@@ -16,7 +16,7 @@ use mesh::{Part, Transform};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Largest accepted size or offset; keeps the math finite.
@@ -225,6 +225,10 @@ impl Scene {
                     }
                     if scale.element_product() < 0.0 {
                         m.faces.iter_mut().for_each(|f| f.swap(1, 2));
+                    }
+                    if let Some(ref mut piv) = copy.pivot {
+                        let pv = DVec3::from_array(*piv) * scale + offset;
+                        *piv = pv.to_array();
                     }
                 }
                 made.push(copy);
@@ -495,6 +499,24 @@ impl Scene {
             self.parts[idx].pivot = None;
         }
         if let Some(par) = parent {
+            if par == self.parts[idx].name {
+                return Err(err(format!("part '{}' cannot be its own parent", self.parts[idx].name)));
+            }
+            let mut cursor = par.as_str();
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(self.parts[idx].name.as_str());
+            while let Some(p) = self.parts.iter().find(|p| p.name == cursor) {
+                if !visited.insert(p.name.as_str()) {
+                    return Err(err(format!(
+                        "parenting '{}' to '{par}' would create a cycle",
+                        self.parts[idx].name
+                    )));
+                }
+                match p.parent.as_deref() {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
             self.parts[idx].parent = Some(par);
         } else if clear_parent {
             self.parts[idx].parent = None;
@@ -529,6 +551,11 @@ impl Scene {
             copy.instance_offset[0] += v.x;
             copy.instance_offset[1] += v.y;
             copy.instance_offset[2] += v.z;
+            if let Some(ref mut piv) = copy.pivot {
+                piv[0] += v.x;
+                piv[1] += v.y;
+                piv[2] += v.z;
+            }
         }
         let meta = part_meta_dict(py, &copy)?;
         self.parts.push(copy);
@@ -713,6 +740,10 @@ impl Scene {
             let m = self.parts[i].mesh_mut();
             m.positions.iter_mut().for_each(|p| *p = *p * scale + offset);
             m.faces.iter_mut().for_each(|f| f.swap(1, 2));
+            if let Some(ref mut piv) = self.parts[i].pivot {
+                let pv = DVec3::from_array(*piv) * scale + offset;
+                *piv = pv.to_array();
+            }
         }
         Ok(())
     }
@@ -862,7 +893,12 @@ impl Scene {
         let mut names = Vec::with_capacity(made.len());
         for (ci, p) in made.iter_mut().enumerate() {
             let desired = format!("{}_chunk_{ci}", part.name);
-            let unique = self.new_name(Some(desired), "chunk").unwrap_or_else(|_| {
+            let unique = if !names.contains(&desired) {
+                self.new_name(Some(desired), "chunk").ok()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
                 (1..)
                     .map(|k| format!("{}_chunk_{k}", part.name))
                     .find(|n| !self.parts.iter().any(|x| x.name == *n) && !names.contains(n))

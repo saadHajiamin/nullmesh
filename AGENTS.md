@@ -1,6 +1,6 @@
 # NullMesh Agent Guide
 
-Headless Z-up scene-authoring engine (300 cmds, 27 lazy packs): build, set up, validate & preview scenes here, then hand off final production renders to Blender via `export_to_blender()`. Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back.
+Headless Z-up scene-authoring engine (302 cmds, 27 lazy packs): build, set up, validate & preview scenes here, then hand off final production renders to Blender via `export_to_blender()`. Use `nullmesh` CLI or 6 MCP tools (`eval`, `inspect`, `snapshot`, `export`, `list_macros`, `save_macro`). Output is JSON; failures roll back.
 
 ## Rules
 - **Discovery**: call `search_functions("query")` / `get_function_schema("cmd")` in pipes or MCP `eval` (pure AST, zero pack imports).

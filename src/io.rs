@@ -124,25 +124,58 @@ fn pack_glb_container(document: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
-fn wire_node_hierarchy(parts: &[Part], nodes: &mut [Value]) -> Vec<usize> {
+fn write_file_ensuring_parent(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory for '{path}': {e}"))?;
+        }
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write '{path}': {e}"))
+}
+
+fn build_acyclic_parent_map(parts: &[Part]) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
     let name_to_idx: HashMap<&str, usize> = parts
         .iter()
         .enumerate()
         .map(|(i, p)| (p.name.as_str(), i))
         .collect();
-    let mut children_map: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut roots = Vec::new();
+    let mut parent_of: Vec<Option<usize>> = vec![None; parts.len()];
     for (i, p) in parts.iter().enumerate() {
         if let Some(ref parent_name) = p.parent {
             if let Some(&pi) = name_to_idx.get(parent_name.as_str()) {
                 if pi != i {
-                    children_map.entry(pi).or_default().push(i);
-                    continue;
+                    parent_of[i] = Some(pi);
                 }
             }
         }
-        roots.push(i);
     }
+    // Break any cycle defensively so every part stays reachable from a root.
+    for i in 0..parts.len() {
+        let mut seen = HashSet::new();
+        let mut cur = i;
+        while let Some(p) = parent_of[cur] {
+            if !seen.insert(cur) || p == i {
+                parent_of[cur] = None;
+                break;
+            }
+            cur = p;
+        }
+    }
+    let mut children_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, par) in parent_of.into_iter().enumerate() {
+        if let Some(pi) = par {
+            children_map.entry(pi).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    (children_map, roots)
+}
+
+fn wire_node_hierarchy(parts: &[Part], nodes: &mut [Value]) -> Vec<usize> {
+    let (children_map, roots) = build_acyclic_parent_map(parts);
     for (pi, kids) in children_map {
         nodes[pi]["children"] = json!(kids);
     }
@@ -188,6 +221,9 @@ fn gltf_material_from(m: &crate::lookdev::Material, name: String) -> Value {
 }
 
 fn build_glb_bytes(parts: &[Part], factor: f64) -> Result<Vec<u8>, String> {
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(format!("GLB scale factor must be positive finite, got {factor:?}"));
+    }
     let mut bin = Vec::new();
     let (mut views, mut accessors, mut meshes, mut materials, mut nodes) =
         (vec![], vec![], vec![], vec![], vec![]);
@@ -276,7 +312,7 @@ fn build_glb_bytes(parts: &[Part], factor: f64) -> Result<Vec<u8>, String> {
 
 pub fn write_glb(parts: &[Part], path: &str, factor: f64) -> Result<(), String> {
     let bytes = build_glb_bytes(parts, factor)?;
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write '{path}': {e}"))
+    write_file_ensuring_parent(path, &bytes)
 }
 
 fn draco_encoder_available() -> bool {
@@ -375,8 +411,17 @@ pub fn write_compressed_glb(
                         .clamp(-32767.0, 32767.0) as i16
                 });
                 let gn = to_gltf(nrms[k].as_dvec3());
+                // Leaf node applies non-uniform scale = half; glTF viewers transform normals by
+                // (S^-1)^T, so pre-multiply by half and renormalize to preserve world normals.
+                let sn = [gn[0] * half[0], gn[1] * half[1], gn[2] * half[2]];
+                let sn_len = (sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]).sqrt();
+                let ln = if sn_len > 1e-12 {
+                    [sn[0] / sn_len, sn[1] / sn_len, sn[2] / sn_len]
+                } else {
+                    gn
+                };
                 let qn = [0, 1, 2].map(|c| {
-                    (gn[c].clamp(-1.0, 1.0) * 32767.0)
+                    (ln[c].clamp(-1.0, 1.0) * 32767.0)
                         .round()
                         .clamp(-32767.0, 32767.0) as i16
                 });
@@ -540,7 +585,7 @@ pub fn write_compressed_glb(
     });
     let compressed = pack_glb_container(&document, bin)?;
     let compressed_bytes = compressed.len();
-    std::fs::write(path, compressed).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    write_file_ensuring_parent(path, &compressed)?;
     let ratio = if raw_bytes > 0 {
         (compressed_bytes as f64 / raw_bytes as f64 * 10000.0).round() / 10000.0
     } else {
@@ -630,24 +675,7 @@ pub fn write_usd(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
     }
     let _ = writeln!(out, "    }}\n");
 
-    let name_to_idx: HashMap<&str, usize> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect();
-    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut roots = Vec::new();
-    for (i, p) in parts.iter().enumerate() {
-        if let Some(ref pn) = p.parent {
-            if let Some(&pi) = name_to_idx.get(pn.as_str()) {
-                if pi != i {
-                    children.entry(pi).or_default().push(i);
-                    continue;
-                }
-            }
-        }
-        roots.push(i);
-    }
+    let (children, roots) = build_acyclic_parent_map(parts);
 
     let mut total_verts = 0usize;
     let mut total_faces = 0usize;
@@ -749,7 +777,7 @@ pub fn write_usd(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
     let _ = writeln!(out, "}}");
 
     let bytes = out.len();
-    std::fs::write(path, out.as_bytes()).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    write_file_ensuring_parent(path, out.as_bytes())?;
     serde_json::to_string(&json!({
         "type": "usd",
         "path": path,
@@ -760,6 +788,12 @@ pub fn write_usd(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
         "face_count": total_faces,
     }))
     .map_err(|e| e.to_string())
+}
+
+fn fbx_safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c == '"' || c == '\r' || c == '\n' || c == '\0' { '_' } else { c })
+        .collect()
 }
 
 /// Writes a genuine FBX 7.4 ASCII scene file with geometry, normals, UVs, materials, and hierarchy.
@@ -779,6 +813,12 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
     let _ = writeln!(out, "\tProperties70:  {{");
     let _ = writeln!(out, "\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",2");
     let _ = writeln!(out, "\t\tP: \"UpAxisSign\", \"int\", \"Integer\", \"\",1");
+    let _ = writeln!(out, "\t\tP: \"FrontAxis\", \"int\", \"Integer\", \"\",1");
+    let _ = writeln!(out, "\t\tP: \"FrontAxisSign\", \"int\", \"Integer\", \"\",-1");
+    let _ = writeln!(out, "\t\tP: \"CoordAxis\", \"int\", \"Integer\", \"\",0");
+    let _ = writeln!(out, "\t\tP: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1");
+    let _ = writeln!(out, "\t\tP: \"OriginalUpAxis\", \"int\", \"Integer\", \"\",2");
+    let _ = writeln!(out, "\t\tP: \"OriginalUpAxisSign\", \"int\", \"Integer\", \"\",1");
     let _ = writeln!(out, "\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100");
     let _ = writeln!(out, "\t}}");
     let _ = writeln!(out, "}}");
@@ -794,11 +834,6 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
 
     let mut total_verts = 0usize;
     let mut total_faces = 0usize;
-    let name_to_idx: HashMap<&str, usize> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect();
 
     for (pi, part) in parts.iter().enumerate() {
         let geom_id = 1000 + pi as u64 * 3;
@@ -827,7 +862,8 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
             .flat_map(|n| [format!("{:.5}", n.x), format!("{:.5}", n.y), format!("{:.5}", n.z)])
             .collect();
 
-        let _ = writeln!(out, "\tGeometry: {geom_id}, \"Geometry::{}\", \"Mesh\" {{", part.name);
+        let safe_name = fbx_safe_name(&part.name);
+        let _ = writeln!(out, "\tGeometry: {geom_id}, \"Geometry::{safe_name}\", \"Mesh\" {{");
         let _ = writeln!(out, "\t\tVertices: *{} {{ a: {} }}", verts.len(), verts.join(","));
         let _ = writeln!(
             out,
@@ -875,7 +911,7 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
         let _ = writeln!(out, "\t\t}}");
         let _ = writeln!(out, "\t}}");
 
-        let _ = writeln!(out, "\tModel: {model_id}, \"Model::{}\", \"Mesh\" {{", part.name);
+        let _ = writeln!(out, "\tModel: {model_id}, \"Model::{safe_name}\", \"Mesh\" {{");
         let _ = writeln!(out, "\t\tVersion: 232");
         let _ = writeln!(out, "\t\tProperties70: {{");
         let _ = writeln!(out, "\t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,0,0");
@@ -887,7 +923,7 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
         let _ = writeln!(out, "\t}}");
 
         let m = &part.material;
-        let _ = writeln!(out, "\tMaterial: {mat_id}, \"Material::{}_mat\", \"\" {{", part.name);
+        let _ = writeln!(out, "\tMaterial: {mat_id}, \"Material::{safe_name}_mat\", \"\" {{");
         let _ = writeln!(out, "\t\tVersion: 102");
         let _ = writeln!(out, "\t\tShadingModel: \"phong\"");
         let _ = writeln!(out, "\t\tProperties70: {{");
@@ -914,16 +950,19 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
     }
     let _ = writeln!(out, "}}");
 
+    let (fbx_children, _) = build_acyclic_parent_map(parts);
+    let mut fbx_parent_of: Vec<Option<usize>> = vec![None; parts.len()];
+    for (pi, kids) in fbx_children {
+        for kid in kids {
+            fbx_parent_of[kid] = Some(pi);
+        }
+    }
     let _ = writeln!(out, "Connections:  {{");
-    for (pi, part) in parts.iter().enumerate() {
+    for (pi, _) in parts.iter().enumerate() {
         let geom_id = 1000 + pi as u64 * 3;
         let model_id = geom_id + 1;
         let mat_id = geom_id + 2;
-        let parent_id = part
-            .parent
-            .as_deref()
-            .and_then(|pn| name_to_idx.get(pn).copied())
-            .filter(|&pidx| pidx != pi)
+        let parent_id = fbx_parent_of[pi]
             .map(|pidx| 1000 + pidx as u64 * 3 + 1)
             .unwrap_or(0);
         let _ = writeln!(out, "\tC: \"OO\",{model_id},{parent_id}");
@@ -933,7 +972,7 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
     let _ = writeln!(out, "}}");
 
     let bytes = out.len();
-    std::fs::write(path, out.as_bytes()).map_err(|e| format!("cannot write '{path}': {e}"))?;
+    write_file_ensuring_parent(path, out.as_bytes())?;
     serde_json::to_string(&json!({
         "type": "fbx",
         "path": path,
@@ -947,6 +986,9 @@ pub fn write_fbx(parts: &[Part], path: &str, factor: f64) -> Result<String, Stri
 }
 
 pub fn write_stl(parts: &[Part], path: &str, factor: f64) -> Result<(), String> {
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(format!("STL scale factor must be positive finite, got {factor:?}"));
+    }
     let count: usize = parts.iter().map(Part::face_count).sum();
     let count = u32::try_from(count).map_err(|_| "too many triangles for STL".to_string())?;
     let mut out = vec![0u8; 80];
@@ -961,7 +1003,7 @@ pub fn write_stl(parts: &[Part], path: &str, factor: f64) -> Result<(), String> 
             out.extend_from_slice(&[0, 0]);
         }
     }
-    std::fs::write(path, out).map_err(|e| format!("cannot write '{path}': {e}"))
+    write_file_ensuring_parent(path, &out)
 }
 
 /// Writes a Wavefront `.obj` mesh (and optional sibling `.mtl` file) honoring
@@ -1087,7 +1129,7 @@ pub fn write_obj(parts: &[Part], path: &str, factor: f64, write_mtl: bool) -> Re
             } else {
                 0
             };
-            if active_slot != Some(slot) {
+            if write_mtl && active_slot != Some(slot) {
                 let _ = writeln!(obj, "usemtl mat_{pi}_{slot}_{p_id}");
                 active_slot = Some(slot);
             }
@@ -1190,6 +1232,9 @@ fn sanitize_filename(name: &str) -> String {
 
 /// Write one part as a little-endian binary triangle PLY in Z-up coordinates.
 pub fn write_part_ply(part: &Part, path: &str, factor: f64) -> Result<(), String> {
+    if !(factor.is_finite() && factor > 0.0) {
+        return Err(format!("PLY scale factor must be positive finite, got {factor:?}"));
+    }
     let face_count = part.face_count();
     let vert_count = face_count * 3;
     let normals =
@@ -1228,7 +1273,7 @@ pub fn write_part_ply(part: &Part, path: &str, factor: f64) -> Result<(), String
         out.extend_from_slice(&(base + 1).to_le_bytes());
         out.extend_from_slice(&(base + 2).to_le_bytes());
     }
-    std::fs::write(path, out).map_err(|e| format!("cannot write '{path}': {e}"))
+    write_file_ensuring_parent(path, &out)
 }
 
 pub fn export_part_plys(parts: &[Part], dir: &str, factor: f64) -> Result<String, String> {

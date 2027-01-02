@@ -57,6 +57,10 @@ def enclosure(ctx, pcb_w, pcb_h, wall=None, height=None, clearance=None, lid=Tru
         fit, lip = ctx.mm(0.2), min(ctx.mm(3), height / 2)
         plate = _box(outer_w, outer_d, wall, height + wall / 2)
         lip_w, lip_d = inner_w - 2 * fit, inner_d - 2 * fit
+        if lip_w <= 0.0 or lip_d <= 0.0:
+            raise ValueError(
+                f"enclosure inner cavity ({inner_w:.4g} x {inner_d:.4g}) is too small for a lid lip"
+            )
         ring = _box(lip_w, lip_d, lip, height - lip / 2)
         if min(lip_w, lip_d) > 2 * wall:
             hole = _box(lip_w - 2 * wall, lip_d - 2 * wall, lip, height - lip / 2)
@@ -561,9 +565,11 @@ def add_screw_hole(
     cutter.translate(0.0, 0.0, -(hole_d - pad) * 0.5, "all")
 
     if style == "countersunk":
-        cs_h = ((hd - d) * 0.5) / math.tan(math.radians(ha * 0.5))
+        half_ang = math.radians(ha * 0.5)
+        cs_h = ((hd - d) * 0.5) / math.tan(half_ang)
+        top_r = hd * 0.5 + pad * math.tan(half_ang)
         cone = Scene()
-        cone.add_cone(d * 0.5, cs_h + pad, hd * 0.5, 32)
+        cone.add_cone(d * 0.5, cs_h + pad, top_r, 32)
         cone.translate(0.0, 0.0, -cs_h * 0.5 + pad * 0.5, "all")
         cutter.boolean("union", "all", cone)
     elif style == "counterbored":
@@ -573,7 +579,9 @@ def add_screw_hole(
         cb.translate(0.0, 0.0, -cb_h * 0.5 + pad * 0.5, "all")
         cutter.boolean("union", "all", cb)
 
-    # Rotate local +Z outward to target face normal.
+    # Rotate local +Z outward around entry origin (0, 0, 0) to target face normal.
+    for pn in cutter.names("all"):
+        cutter.set_part_meta(pn, pivot=[0.0, 0.0, 0.0])
     if face == "bottom":
         cutter.rotate(180.0, 0.0, 0.0, "all")
     elif face == "right":
@@ -886,6 +894,10 @@ def add_snap_clip(
     if base:
         bw = t * 2.5
         bh = min(t * 1.4, ln * 0.25)
+        if shoulder_z <= bh:
+            raise ValueError(
+                f"hook_height ({hh}) leaves no cantilever beam above base height ({bh:.4g})"
+            )
         outline = [
             (-t * 0.5, 0.0),
             (bw, 0.0),

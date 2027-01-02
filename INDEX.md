@@ -1,4 +1,4 @@
-# NullMesh Command Index (v0.1.1)
+# NullMesh Command Index (v0.2.0)
 
 **302 registered commands** = **39 core** (`nullmesh/commands.py`) + **263 lazy pack** across **27 packs** (`nullmesh/packs/*.py`).
 
@@ -43,7 +43,7 @@
 | `timeline` | 10 | `set_timeline`, `add_keyframe`, `add_camera`, `switch_camera`, `track_camera_to`, `animate_visibility`, `animate_morph`, `animate_path_follow`, `loop_animation`, `add_motion_blur` |
 | `render_config` | 9 | `set_render_config`, `set_world_environment`, `set_color_management`, `set_shadow_catcher`, `set_holdout_mask`, `add_render_pass`, `export_to_blender`, `export_stl`, `export_obj` |
 
-## Photoreal Blender Cycles Workflow (`v0.1.1`)
+## Photoreal Blender Cycles Workflow (`v0.2.0`)
 
 - `fetch_polyhaven(asset_id, kind="auto", res="2k", target=None, name=None)` — downloads CC0 HDRIs, PBR textures (`res="1k"|"2k"|"4k"`, default `"2k"`), and `.blend`/`.gltf` models into `$NULLMESH_HOME/assets/polyhaven/` (default `~/.nullmesh/assets/polyhaven/`).
 - `add_puddles(target=..., mode="organic"|"basin"|"mask")` — `"basin"` carves an organic terrain depression with rippled `IOR 1.333` water and height-driven shoreline mud wetness; `"mask"` paints noise-masked wet roughness/coat onto flat roads without covering markings.

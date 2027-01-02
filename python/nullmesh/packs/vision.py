@@ -232,7 +232,10 @@ def render_contact_sheet(
 
     started = time.perf_counter()
     if len(state.scene) > 0:
-        lo, hi = state.scene.bounds("all")
+        try:
+            lo, hi = state.scene.solid_bounds()
+        except ValueError:
+            lo, hi = state.scene.bounds("all")
         base_target = [(lo[i] + hi[i]) * 0.5 for i in range(3)]
         dx, dy, dz = hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
         radius = max(math.sqrt(dx * dx + dy * dy + dz * dz) * 0.5, 0.25)
@@ -332,12 +335,12 @@ def render_wireframe_pass(
     r_int = _int(res, "res", 16, 4096)
     w_opt = None if width is None else _int(width, "width", 16, 4096)
     h_opt = None if height is None else _int(height, "height", 16, 4096)
-    resolve_dims(r_int, w_opt, h_opt)
+    w, h = resolve_dims(r_int, w_opt, h_opt)
     col = _vec3(line_color, "line_color", lo=0.0, hi=1.0)
     lw = _num(line_width, "line_width", lo=0.2, hi=20.0)
     sh = _bool(shaded, "shaded")
     raw = state.scene.render_wireframe_pass(
-        out, r_int, w_opt, h_opt, (col[0], col[1], col[2]), lw, sh
+        out, r_int, w, h, (col[0], col[1], col[2]), lw, sh
     )
     return json.loads(raw)
 
@@ -402,7 +405,7 @@ def dump_scene_graph(state, target="all"):
     fog = ld.get("fog", {})
     ground = ld.get("ground", {})
     lights = ld.get("lights", [])
-    extra = json.loads(state.scene.get_extra_json())
+    extra = json.loads(state.scene.get_extra_json() or "{}")
 
     return {
         "type": "scene_graph",

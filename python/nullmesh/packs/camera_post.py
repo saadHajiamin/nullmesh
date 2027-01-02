@@ -73,8 +73,12 @@ def set_dof(ctx, focus_target=None, focus_distance=None, aperture_fstop=2.8, ena
         if len(ctx.scene) > 0:
             ctx.scene.names(focus_target)  # raises if missing
         payload["focus_target"] = focus_target
+        if focus_distance is None:
+            payload["focus_distance"] = None
     if focus_distance is not None:
         payload["focus_distance"] = _num(focus_distance, "focus_distance", gt=0.0)
+        if focus_target is None:
+            payload["focus_target"] = None
     ctx.scene.set_camera_ext(json.dumps(payload))
 
 

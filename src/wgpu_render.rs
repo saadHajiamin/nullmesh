@@ -228,22 +228,7 @@ fn f32_to_f16(val: f32) -> u16 {
     if !val.is_finite() {
         return if val.is_sign_positive() { 0x7bff } else { 0x0000 };
     }
-    let clamped = val.clamp(0.0, 65504.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = bits & 0x007f_ffff;
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (1 - exp);
-        sign | ((m + 0x1000) >> 13) as u16
-    } else if exp >= 31 {
-        sign | 0x7bff
-    } else {
-        sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
-    }
+    crate::exr::f32_to_half_bits(val.clamp(0.0, 65504.0))
 }
 
 fn rgbe_to_linear_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
@@ -252,9 +237,9 @@ fn rgbe_to_linear_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
     }
     let f = 2.0_f32.powi(i32::from(e) - 128 - 8);
     [
-        (f32::from(r) * f).clamp(0.0, 64.0),
-        (f32::from(g) * f).clamp(0.0, 64.0),
-        (f32::from(b) * f).clamp(0.0, 64.0),
+        (f32::from(r) * f).clamp(0.0, 65504.0),
+        (f32::from(g) * f).clamp(0.0, 65504.0),
+        (f32::from(b) * f).clamp(0.0, 65504.0),
     ]
 }
 
@@ -417,8 +402,15 @@ fn load_env_image_f16(path: &str) -> Result<(u32, u32, Vec<u16>, u64), String> {
         .map_err(|e| format!("cannot decode environment image '{path}': {e}"))?
         .to_rgb8();
     let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("environment image '{path}' dimensions {w}x{h} out of supported 1..=8192 range"));
+    }
     let raw = img.as_raw();
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let cap = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("environment image '{path}' dimensions overflow"))?;
+    let mut out = Vec::with_capacity(cap);
     for px in raw.as_chunks::<3>().0 {
         out.push(f32_to_f16(srgb_u8_to_linear(px[0])));
         out.push(f32_to_f16(srgb_u8_to_linear(px[1])));
@@ -622,30 +614,40 @@ fn init_gpu() -> Result<Mutex<GpuContext>, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     adapters.sort_by_key(|a| adapter_rank(a.get_info().device_type));
-    let adapter = adapters
-        .into_iter()
-        .next()
-        .ok_or_else(|| "no wgpu adapter found (need Vulkan/Metal/DX12 or llvmpipe)".to_string())?;
+    if adapters.is_empty() {
+        return Err("no wgpu adapter found (need Vulkan/Metal/DX12 or llvmpipe)".to_string());
+    }
 
-    let info = adapter.get_info();
-    let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
-    let adapter_name = if info.driver_info.is_empty() {
-        info.name.clone()
-    } else {
-        format!("{} ({})", info.name, info.driver_info)
-    };
+    let mut chosen: Option<(wgpu::Device, wgpu::Queue, String, bool)> = None;
+    let mut last_err = String::new();
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+        let adapter_name = if info.driver_info.is_empty() {
+            info.name.clone()
+        } else {
+            format!("{} ({})", info.name, info.driver_info)
+        };
+        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("nullmesh_wgpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            default_queue: Default::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            trace: wgpu::Trace::Off,
+        })) {
+            Ok((device, queue)) => {
+                chosen = Some((device, queue, adapter_name, is_cpu));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("failed to create wgpu device on '{adapter_name}': {e}");
+            }
+        }
+    }
+    let (device, queue, adapter_name, is_cpu) = chosen.ok_or(last_err)?;
     let shadow_res = if is_cpu { 1024 } else { 2048 };
-
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("nullmesh_wgpu"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
-        default_queue: Default::default(),
-        memory_hints: wgpu::MemoryHints::default(),
-        experimental_features: wgpu::ExperimentalFeatures::default(),
-        trace: wgpu::Trace::Off,
-    }))
-    .map_err(|e| format!("failed to create wgpu device on '{adapter_name}': {e}"))?;
 
     let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("nullmesh_linear"),
@@ -1852,19 +1854,25 @@ fn render_pbr_core(
     } else {
         serde_json::from_str(opts_json).map_err(|e| format!("invalid opts_json: {e}"))?
     };
-    let exposure = opts
-        .get("exposure")
-        .and_then(|v| v.as_f64())
-        .map(|v| v as f32)
-        .unwrap_or(lookdev.exposure);
+    let exposure = if let Some(v) = opts.get("exposure").and_then(|v| v.as_f64()) {
+        if !(v.is_finite() && (0.01..=100.0).contains(&v)) {
+            return Err(format!("opts exposure must be finite in 0.01..=100.0, got {v:?}"));
+        }
+        v as f32
+    } else {
+        lookdev.exposure
+    };
     let bloom_strength = if let Some(v) = opts.get("bloom_strength").and_then(|v| v.as_f64()) {
+        if !(v.is_finite() && (0.0..=10.0).contains(&v)) {
+            return Err(format!("opts bloom_strength must be finite in 0.0..=10.0, got {v:?}"));
+        }
         v as f32
     } else if lookdev.bloom_enabled {
         lookdev.bloom_strength
     } else {
         0.0
     };
-    let bloom_enabled_f = if lookdev.bloom_enabled && bloom_strength > 0.0001 {
+    let bloom_enabled_f = if bloom_strength > 0.0001 {
         1.0
     } else {
         0.0
@@ -1937,10 +1945,10 @@ fn render_pbr_core(
     let inv_view_proj = view_proj.inverse();
     let inv_proj = proj.inverse();
 
-    let shadow_light_idx = lights.iter().position(|l| l.cast_shadows);
+    let shadow_light_idx = lights.iter().take(MAX_LIGHTS).position(|l| l.cast_shadows);
     let (has_shadow, light_vp) = if let Some(idx) = shadow_light_idx {
         let l = &lights[idx];
-        let ldir = DVec3::from_array(l.direction).normalize();
+        let ldir = DVec3::from_array(l.direction).try_normalize().unwrap_or(DVec3::NEG_Z);
         let l_eye = scene_center - ldir * (scene_radius * 4.5);
         let l_up = if ldir.z.abs() > 0.99 { DVec3::Y } else { DVec3::Z };
         let l_view = glam::camera::rh::view::look_at_mat4(
@@ -1981,7 +1989,11 @@ fn render_pbr_core(
     let device = &ctx.device;
     let queue = &ctx.queue;
     let env_view = if has_hdri {
-        &ctx.cached_env.as_ref().unwrap().view
+        if let Some(ref env) = ctx.cached_env {
+            &env.view
+        } else {
+            &ctx.dummy_env_view
+        }
     } else {
         &ctx.dummy_env_view
     };
@@ -3574,6 +3586,9 @@ pub fn render_depth_map(
             (n as f32, f as f32)
         }
         (Some(n), None) => {
+            if !(n.is_finite() && n >= 0.0) {
+                return Err(format!("depth near must be finite and >= 0, got {n:?}"));
+            }
             let f = if max_d.is_finite() && max_d as f64 > n {
                 max_d as f64 * 1.02
             } else {
@@ -3582,6 +3597,9 @@ pub fn render_depth_map(
             (n as f32, f as f32)
         }
         (None, Some(f)) => {
+            if !(f.is_finite() && f > 0.0) {
+                return Err(format!("depth far must be finite and > 0, got {f:?}"));
+            }
             let n = if min_d.is_finite() && (min_d as f64) < f {
                 min_d as f64 * 0.98
             } else {
@@ -3889,19 +3907,27 @@ pub fn render_id_mask(
     let mut legend = serde_json::Map::new();
     const GOLDEN: f64 = 0.618_033_988_749_895;
 
-    let has_solid = parts.iter().any(|p| p.material.role == PartRole::Solid);
+    let has_solid = parts.iter().any(|p| p.visibility.render && p.material.role == PartRole::Solid);
     for (i, part) in parts.iter().enumerate() {
         let mut h = (i as f64 * GOLDEN).rem_euclid(1.0);
         let mut s = 0.78 - 0.14 * ((i / 12) % 3) as f64;
         let v = 0.92 - 0.12 * ((i / 36) % 3) as f64;
         let mut rgb = hsv_to_rgb8(h, s, v);
+        let mut probes = 0u32;
         while !used.insert(rgb) {
-            h = (h + 0.037).rem_euclid(1.0);
-            s = (s * 0.95).max(0.35);
-            rgb = hsv_to_rgb8(h, s, v);
+            probes += 1;
+            if probes <= 64 {
+                h = (h + 0.037).rem_euclid(1.0);
+                s = (s * 0.95).max(0.35);
+                rgb = hsv_to_rgb8(h, s, v);
+            } else {
+                let id = ((i as u32).wrapping_add(probes).wrapping_mul(2_654_435_761)) & 0x00ff_ffff;
+                let nz = if id == 0 { 1 } else { id };
+                rgb = [((nz >> 16) & 0xff) as u8, ((nz >> 8) & 0xff) as u8, (nz & 0xff) as u8];
+            }
         }
         palette.push(rgb);
-        if !has_solid || part.material.role == PartRole::Solid {
+        if part.visibility.render && (!has_solid || part.material.role == PartRole::Solid) {
             legend.insert(
                 part.name.clone(),
                 serde_json::Value::String(format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])),
@@ -3954,6 +3980,7 @@ pub fn render_clay_pass(
             if p.material.role == PartRole::Solid {
                 p.material = clay_mat.clone();
                 p.material_slots.clear();
+                p.mesh_mut().vertex_colors.clear();
             }
             p
         })
@@ -4022,6 +4049,8 @@ pub fn render_contact_sheet(
         let mut view_ld = lookdev.clone();
         view_ld.camera.position = Some(eye.to_array());
         view_ld.camera.target = Some(target.to_array());
+        view_ld.camera.shake_offset = [0.0, 0.0, 0.0];
+        view_ld.camera.shake_rot_deg = [0.0, 0.0, 0.0];
         let (tile_rgb, fg, _, adapter) =
             render_realtime_inner(parts, &view_ld, tile_w, tile_h, "{}")?;
         total_fg += fg;

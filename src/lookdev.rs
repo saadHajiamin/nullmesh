@@ -1825,10 +1825,20 @@ impl Lookdev {
 }
 
 pub fn scene_bounds(parts: &[Part]) -> (DVec3, DVec3, DVec3, f64) {
-    if parts.is_empty() {
+    let any_visible = parts.iter().any(|p| p.visibility.render && !p.mesh.positions.is_empty());
+    let (lo, hi) = if any_visible {
+        bounds(
+            parts
+                .iter()
+                .filter(|p| p.visibility.render)
+                .flat_map(|p| p.world_positions()),
+        )
+    } else {
+        bounds(parts.iter().flat_map(|p| p.world_positions()))
+    };
+    if !lo.is_finite() || !hi.is_finite() {
         return (DVec3::splat(-0.5), DVec3::splat(0.5), DVec3::ZERO, 0.866_025_4);
     }
-    let (lo, hi) = bounds(parts.iter().flat_map(|p| p.world_positions()));
     let center = (lo + hi) * 0.5;
     let radius = ((hi - lo).length() * 0.5).max(1e-5);
     (lo, hi, center, radius)
@@ -1935,7 +1945,12 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     let (lo, hi) = if focus_parts.is_empty() {
         (scene_lo, scene_hi)
     } else {
-        bounds(focus_parts.iter().flat_map(|p| p.world_positions()))
+        let (flo, fhi) = bounds(focus_parts.iter().flat_map(|p| p.world_positions()));
+        if flo.is_finite() && fhi.is_finite() {
+            (flo, fhi)
+        } else {
+            (scene_lo, scene_hi)
+        }
     };
     let mut target = cam
         .target
@@ -1948,12 +1963,12 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     let fov_y = vertical_fov_rad(cam.focal_length_mm);
     let frame_fov_y = vertical_fov_rad(cam.frame_focal_mm);
 
-    let (mut eye, up) = if let Some(pos) = cam.position {
+    let (mut eye, mut up) = if let Some(pos) = cam.position {
         let eye = DVec3::from_array(pos);
         let back = (eye - target).try_normalize().unwrap_or(default_back);
         let up_in = DVec3::from_array(cam.up).try_normalize().unwrap_or(DVec3::Z);
         let up = if back.dot(up_in).abs() > 0.999 {
-            DVec3::Y
+            if back.y.abs() > 0.9 { DVec3::Z } else { DVec3::Y }
         } else {
             up_in
         };
@@ -1961,7 +1976,7 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
     } else {
         let back = default_back.normalize();
         let up_ref = if back.dot(default_up).abs() > 0.999 {
-            DVec3::Y
+            if back.y.abs() > 0.9 { DVec3::Z } else { DVec3::Y }
         } else {
             default_up.normalize()
         };
@@ -2004,6 +2019,13 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
             shake_rot.x.to_radians(),
         );
         target = eye + q * (target - eye);
+        let new_back = (eye - target).try_normalize().unwrap_or(default_back);
+        let rot_up = (q * up).try_normalize().unwrap_or(up);
+        up = if new_back.dot(rot_up).abs() > 0.999 {
+            if new_back.y.abs() > 0.9 { DVec3::Z } else { DVec3::Y }
+        } else {
+            rot_up
+        };
     }
 
     let focus_distance = if let Some(d) = cam.focus_distance {
@@ -2019,8 +2041,12 @@ pub fn resolve_camera(cam: &Camera, parts: &[Part], aspect: f64) -> ResolvedCame
             .collect();
         if !matched.is_empty() {
             let (flo, fhi) = bounds(matched.iter().flat_map(|p| p.world_positions()));
-            let fc = (flo + fhi) * 0.5;
-            (fc - eye).length().max(1e-4)
+            if flo.is_finite() && fhi.is_finite() {
+                let fc = (flo + fhi) * 0.5;
+                (fc - eye).length().max(1e-4)
+            } else {
+                (target - eye).length().max(1e-4)
+            }
         } else {
             (target - eye).length().max(1e-4)
         }

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
 import keyword
 import math
 import os
 import re
 import tempfile
+import tokenize
 from pathlib import Path
 
 import yaml
@@ -25,6 +27,7 @@ ALLOWED_TOP_KEYS = {"version", "name", "description", "params", "pipeline"}
 ALLOWED_PARAM_KEYS = {"type", "default", "min", "max"}
 ALLOWED_PARAM_TYPES = {"str", "int", "float", "bool", "vec3"}
 MAX_EXPANSION_DEPTH = 8
+MAX_EXPANDED_STAGES = 1024
 
 
 def macros_dir() -> Path:
@@ -241,8 +244,115 @@ def validate_macro(data, expected_stem: str | None = None) -> dict:
     }
 
 
+def _substitute_stage_tokens(stage: str, name: str, resolved: dict) -> str:
+    """Replace `{ident}` placeholders at token boundaries only (never inside string literals)."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(stage).readline))
+    except (tokenize.TokenError, IndentationError) as e:
+        raise NullMeshError(f"invalid syntax in macro '{name}' pipeline: {e}") from None
+
+    # Build character offsets per 1-based line number for exact slicing.
+    lines = stage.splitlines(keepends=True)
+    line_offsets = [0]
+    for ln in lines:
+        line_offsets.append(line_offsets[-1] + len(ln))
+
+    def to_offset(pos: tuple[int, int]) -> int:
+        row, col = pos
+        if row - 1 < len(line_offsets):
+            return line_offsets[row - 1] + col
+        return len(stage)
+
+    replacements: list[tuple[int, int, str]] = []
+    i = 0
+    n = len(tokens)
+    dict_brace_depths: list[int] = []
+    brace_depth = 0
+
+    while i < n:
+        tok = tokens[i]
+        if tok.type == tokenize.STRING:
+            # Reject `{param}` placed inside quoted strings to prevent quote-breakout injection.
+            for m in PLACEHOLDER_RE.finditer(tok.string):
+                ident = m.group(1)
+                if ident is not None and ident in resolved:
+                    raise NullMeshError(
+                        f"placeholder '{{{ident}}}' in macro '{name}' cannot appear inside a string literal; pass {{{ident}}} unquoted"
+                    )
+            i += 1
+            continue
+
+        if tok.type == tokenize.OP and tok.string == "{":
+            # Case 1: exact `{ident}` placeholder token sequence.
+            if (
+                i + 2 < n
+                and tokens[i + 1].type == tokenize.NAME
+                and tokens[i + 2].type == tokenize.OP
+                and tokens[i + 2].string == "}"
+            ):
+                ident = tokens[i + 1].string
+                if not NAME_RE.fullmatch(ident):
+                    raise NullMeshError(
+                        f"invalid placeholder '{{{ident}}}' in macro '{name}'; only simple parameter names are allowed"
+                    )
+                if ident not in resolved:
+                    raise NullMeshError(f"unknown parameter '{ident}' referenced in macro '{name}'")
+                replacements.append((to_offset(tok.start), to_offset(tokens[i + 2].end), repr(resolved[ident])))
+                i += 3
+                continue
+
+            # Case 2: allow genuine dict literals (`{}` or `{k: v, ...}`), reject set/expression braces.
+            if i + 1 < n and tokens[i + 1].type == tokenize.OP and tokens[i + 1].string == "}":
+                i += 2
+                continue
+            has_colon_at_depth = False
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                tj = tokens[j]
+                if tj.type == tokenize.OP:
+                    if tj.string in ("{", "[", "("):
+                        depth += 1
+                    elif tj.string in ("}", "]", ")"):
+                        depth -= 1
+                    elif tj.string == ":" and depth == 1:
+                        has_colon_at_depth = True
+                j += 1
+            if depth != 0:
+                raise NullMeshError(f"invalid unmatched brace in macro '{name}' pipeline")
+            if not has_colon_at_depth:
+                raise NullMeshError(
+                    f"invalid placeholder in macro '{name}'; only simple parameter names are allowed"
+                )
+            brace_depth += 1
+            dict_brace_depths.append(brace_depth)
+            i += 1
+            continue
+
+        if tok.type == tokenize.OP and tok.string == "}":
+            if dict_brace_depths and dict_brace_depths[-1] == brace_depth:
+                dict_brace_depths.pop()
+                brace_depth -= 1
+                i += 1
+                continue
+            raise NullMeshError(f"invalid unmatched brace in macro '{name}' pipeline")
+
+        i += 1
+
+    if not replacements:
+        return stage
+    out_parts: list[str] = []
+    cursor = 0
+    for start_off, end_off, rep in replacements:
+        out_parts.append(stage[cursor:start_off])
+        out_parts.append(rep)
+        cursor = end_off
+    out_parts.append(stage[cursor:])
+    return "".join(out_parts)
+
+
 def substitute_pipeline(macro: dict, values: dict) -> list[str]:
-    """Safely replace `{ident}` placeholders with `repr(validated_value)` only."""
+    """Safely replace `{ident}` placeholders with `repr(validated_value)` at token boundaries only."""
     name = macro["name"]
     params = macro["params"]
     resolved = {}
@@ -250,19 +360,7 @@ def substitute_pipeline(macro: dict, values: dict) -> list[str]:
         raw_val = values[pname] if pname in values else spec["default"]
         resolved[pname] = validate_param_value(pname, spec, raw_val, macro_name=name)
 
-    def repl(match: re.Match) -> str:
-        ident = match.group(1)
-        if ident is None:
-            raise NullMeshError(f"invalid unmatched brace in macro '{name}' pipeline")
-        if not NAME_RE.fullmatch(ident):
-            raise NullMeshError(
-                f"invalid placeholder '{{{ident}}}' in macro '{name}'; only simple parameter names are allowed"
-            )
-        if ident not in resolved:
-            raise NullMeshError(f"unknown parameter '{ident}' referenced in macro '{name}'")
-        return repr(resolved[ident])
-
-    return [PLACEHOLDER_RE.sub(repl, stage) for stage in macro["pipeline"]]
+    return [_substitute_stage_tokens(stage, name, resolved) for stage in macro["pipeline"]]
 
 
 def bind_macro_args(macro: dict, call: ast.Call) -> dict:
@@ -357,9 +455,9 @@ def _validate_expanded_macro(macro: dict, stage_idx: int | None = None) -> None:
         calls.extend(dsl.parse(s))
     flat = dsl.expand_calls(calls, seen=frozenset({macro["name"]}), stage_override=stage_idx)
     for call, st in flat:
+        dsl.check(call, st)
         if call.func.id == "save_macro":
             raise dsl.PipelineError("save_macro() cannot be called inside a macro pipeline", st, "save_macro")
-        dsl.check(call, st)
 
 
 def save_macro(name: str, pipeline, params: dict | None = None, description: str = "") -> dict:
@@ -374,16 +472,25 @@ def save_macro(name: str, pipeline, params: dict | None = None, description: str
     _validate_expanded_macro(macro)
 
     target = macros_dir() / f"{macro['name']}.yaml"
+    tmp_path: str | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         dumped = yaml.safe_dump(macro, sort_keys=False, allow_unicode=True)
         with tempfile.NamedTemporaryFile(
             "w", dir=target.parent, suffix=".tmp", delete=False, encoding="utf-8"
         ) as tmp:
+            tmp_path = tmp.name
             tmp.write(dumped)
-        os.replace(tmp.name, target)
+        os.replace(tmp_path, target)
+        tmp_path = None
     except (OSError, yaml.YAMLError) as e:
         raise NullMeshError(f"cannot save macro '{macro['name']}': {e}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     return {
         "type": "macro_saved",

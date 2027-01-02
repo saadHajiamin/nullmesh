@@ -3,6 +3,8 @@ defined after booleans and rotations."""
 
 from __future__ import annotations
 
+import math
+
 FACES = {  # name -> (axis, direction)
     "top": (2, 1), "bottom": (2, -1),
     "right": (0, 1), "left": (0, -1),
@@ -46,13 +48,19 @@ def place(face, pos, target, tool, sits_on: bool):
 
     free = [i for i in range(3) if i != axis]
     if pos not in (None, "center"):
-        if not (isinstance(pos, (list, tuple)) and len(pos) == len(free)
-                and all(isinstance(v, (int, float)) for v in pos)):
+        if not (
+            isinstance(pos, (list, tuple))
+            and len(pos) == len(free)
+            and all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                for v in pos
+            )
+        ):
             raise ValueError(
                 f'pos must be "center" or an offset [{", ".join("xyz"[i] for i in free)}], '
                 f"got {pos!r}")
         for i, value in zip(free, pos):
-            anchor[i] += value
+            anchor[i] += float(value)
 
     tool_lo, tool_hi = tool
     goal = list(anchor)

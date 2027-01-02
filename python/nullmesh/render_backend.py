@@ -58,25 +58,33 @@ def register_backend(mode: str, backend: RenderBackend) -> None:
 
 
 def _prepare_png(out_path: str) -> None:
-    if not isinstance(out_path, str) or Path(out_path).suffix.lower() != ".png":
-        raise NullMeshError(f"output path must end in .png, got {out_path!r}")
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    from .dsl import resolve_output_path
+
+    p = resolve_output_path(out_path, (".png",))
+    p.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _validate_snapshot_res(res) -> int:
+    if isinstance(res, bool) or not isinstance(res, int) or not (128 <= res <= 2048):
+        raise NullMeshError(f"snapshot res must be an integer between 128 and 2048, got {res!r}")
+    return res
 
 
 class SnapshotBackend:
     """Tier 1: Rust CPU 4-view orthographic diagnostic rasterizer (2*res x 2*res)."""
 
     def render(self, state, mode: str, res: int, out_path: str, **opts) -> RenderMetadata:
+        res_i = _validate_snapshot_res(res)
         _prepare_png(out_path)
         start = time.perf_counter()
-        coverage = state.scene.snapshot(out_path, res)
+        coverage = state.scene.snapshot(out_path, res_i)
         elapsed = (time.perf_counter() - start) * 1000
         return RenderMetadata(
             type="snapshot",
             mode=mode,
             path=out_path,
-            width=res * 2,
-            height=res * 2,
+            width=res_i * 2,
+            height=res_i * 2,
             is_blank=(coverage == 0),
             alpha_coverage_pct=round(coverage, 3),
             ms=round(elapsed, 1),
@@ -85,7 +93,11 @@ class SnapshotBackend:
         )
 
 
-def resolve_dims(res: int, explicit_w=None, explicit_h=None, even: bool = False) -> tuple[int, int]:
+def resolve_dims(res: int | None, explicit_w=None, explicit_h=None, even: bool = False) -> tuple[int, int]:
+    if explicit_w is not None and (isinstance(explicit_w, bool) or not isinstance(explicit_w, int)):
+        raise NullMeshError(f"width must be an integer, got {explicit_w!r}")
+    if explicit_h is not None and (isinstance(explicit_h, bool) or not isinstance(explicit_h, int)):
+        raise NullMeshError(f"height must be an integer, got {explicit_h!r}")
     if explicit_w is None and explicit_h is None:
         if not isinstance(res, int) or isinstance(res, bool) or res < 16 or res > 4096:
             raise NullMeshError(f"res must be an integer between 16 and 4096, got {res!r}")
@@ -93,15 +105,22 @@ def resolve_dims(res: int, explicit_w=None, explicit_h=None, even: bool = False)
         width = round(height * 16 / 9)
         if width % 2:
             width += 1
+    elif explicit_w is not None and explicit_h is None:
+        width = explicit_w
+        if res is None:
+            height = round(width * 9 / 16)
+            if height % 2:
+                height += 1
+        else:
+            if not isinstance(res, int) or isinstance(res, bool):
+                raise NullMeshError(f"res must be an integer, got {res!r}")
+            height = res
+    elif explicit_w is None and explicit_h is not None:
+        height = explicit_h
+        width = round(height * 16 / 9)
     else:
-        height = res if explicit_h is None else explicit_h
-        width = round(height * 16 / 9) if explicit_w is None else explicit_w
-        if (
-            not (isinstance(width, int) and isinstance(height, int))
-            or isinstance(width, bool)
-            or isinstance(height, bool)
-        ):
-            raise NullMeshError(f"width and height must be integers, got {width!r}x{height!r}")
+        width = explicit_w
+        height = explicit_h
     if width < 16 or height < 16 or width > 4096 or height > 4096:
         raise NullMeshError(f"dimensions must be between 16 and 4096, got {width}x{height}")
     if even:
@@ -149,7 +168,10 @@ class RealtimeBackend:
         if explicit_w is None and explicit_h is None and res is None:
             explicit_w = rc.get("width")
             explicit_h = rc.get("height")
-            eff_res = rc.get("res", 1080)
+            rc_res = rc.get("res")
+            eff_res = (1080 if explicit_w is None else None) if rc_res is None else rc_res
+        elif explicit_w is not None and explicit_h is None and res is None:
+            eff_res = None
         else:
             eff_res = 1080 if res is None else res
         if samples is None and "samples" in rc:
@@ -182,16 +204,18 @@ def render(state, mode: str | None, res: int | None, out_path: str, **opts) -> R
     eff_mode = _engine_to_mode(rc.get("engine")) if mode is None else mode
     if res is None:
         if eff_mode == "snapshot":
-            eff_res = int(rc.get("res", 512))
+            rc_res = rc.get("res")
+            eff_res = 512 if rc_res is None else rc_res
         else:
             if opts.get("width") is None and opts.get("height") is None:
                 if rc.get("width") is not None:
                     opts["width"] = rc["width"]
                 if rc.get("height") is not None:
                     opts["height"] = rc["height"]
-                eff_res = rc.get("res", 1080)
+                rc_res = rc.get("res")
+                eff_res = (1080 if opts.get("width") is None else None) if rc_res is None else rc_res
             else:
-                eff_res = 1080
+                eff_res = None
     else:
         eff_res = res
     if eff_mode == "pathtrace" and opts.get("samples") is None and "samples" in rc:
@@ -206,5 +230,5 @@ def render(state, mode: str | None, res: int | None, out_path: str, **opts) -> R
         avail = ", ".join(sorted(set(BACKENDS) | {"pathtrace"}))
         raise NullMeshError(f"unknown render mode {eff_mode!r}; available: {avail}")
     if eff_mode == "snapshot":
-        return backend.render(state, eff_mode, int(512 if eff_res is None else eff_res), out_path, **opts)
+        return backend.render(state, eff_mode, _validate_snapshot_res(512 if eff_res is None else eff_res), out_path, **opts)
     return backend.render(state, eff_mode, eff_res, out_path, **opts)

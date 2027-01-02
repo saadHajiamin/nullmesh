@@ -18,15 +18,22 @@ pub fn to_manifold(part: &Part) -> Result<Manifold, String> {
         Err(first_err) => {
             // UV seam unwrapping splits vertex indices at identical 3D positions; weld before failing.
             let (lo, hi) = part.bounds();
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(format!("part '{}' contains non-finite vertex coordinates", part.name));
+            }
             let scale = 1.0 / ((hi - lo).length().max(1e-6) * 1e-8);
             let mut map: HashMap<[i64; 3], u64> = HashMap::with_capacity(part.vert_count());
             let mut remap: Vec<u64> = Vec::with_capacity(part.vert_count());
             let mut w_verts: Vec<f64> = Vec::new();
             for p in part.world_positions() {
+                if !p.is_finite() {
+                    return Err(format!("part '{}' contains non-finite vertex coordinates", part.name));
+                }
+                let rel = p - lo;
                 let key = [
-                    (p.x * scale).round() as i64,
-                    (p.y * scale).round() as i64,
-                    (p.z * scale).round() as i64,
+                    (rel.x * scale).round() as i64,
+                    (rel.y * scale).round() as i64,
+                    (rel.z * scale).round() as i64,
                 ];
                 let id = *map.entry(key).or_insert_with(|| {
                     let nid = (w_verts.len() / 3) as u64;
@@ -37,9 +44,13 @@ pub fn to_manifold(part: &Part) -> Result<Manifold, String> {
             }
             let mut w_tris: Vec<u64> = Vec::with_capacity(tris.len());
             for &[a, b, c] in &part.mesh.faces {
-                let ra = remap[a as usize];
-                let rb = remap[b as usize];
-                let rc = remap[c as usize];
+                let (Some(&ra), Some(&rb), Some(&rc)) = (
+                    remap.get(a as usize),
+                    remap.get(b as usize),
+                    remap.get(c as usize),
+                ) else {
+                    return Err(format!("part '{}' has out-of-range face vertex index", part.name));
+                };
                 if ra != rb && rb != rc && rc != ra {
                     w_tris.extend_from_slice(&[ra, rb, rc]);
                 }
@@ -266,9 +277,19 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
     let convex = solid.hull().volume() - volume <= volume * 1e-6;
     let too_thick = || format!("wall {t} is too thick for '{name}'");
 
+    let mut norm_open: Vec<DVec3> = Vec::with_capacity(open.len());
+    for &o in open {
+        if !o.is_finite() {
+            return Err("shell open direction must be finite".to_string());
+        }
+        let Some(no) = o.try_normalize() else {
+            return Err("shell open direction cannot be zero".to_string());
+        };
+        norm_open.push(no);
+    }
     let cavity = if convex {
         let planes = planes(part);
-        if open.iter().any(|o| !planes.iter().any(|(n, _)| n.dot(*o) > 1.0 - 1e-6)) {
+        if norm_open.iter().any(|o| !planes.iter().any(|(n, _)| n.dot(*o) > 1.0 - 1e-6)) {
             return Err(format!("'{name}' has no flat face on that side to open"));
         }
         let inner: Vec<(DVec3, f64)> = planes.iter().map(|&(n, d)| (n, d - t)).collect();
@@ -285,7 +306,7 @@ pub fn shell(part: &Part, t: f64, open: &[DVec3]) -> Result<Part, String> {
         if cavity.is_empty() || cavity.volume() <= volume * NEGLIGIBLE {
             return Err(too_thick());
         }
-        for &side in open {
+        for &side in &norm_open {
             let mut points: Vec<DVec3> = from_manifold(&cavity, name.clone())?
                 .world_positions()
                 .collect();
@@ -517,6 +538,7 @@ pub fn decimate_mesh(
         let mut hi_t = diag * 0.25;
         let mut best = solid.simplify(lo_t);
         let mut best_tol = lo_t;
+        let mut best_diff = best.num_tri().abs_diff(target_faces);
         for _ in 0..16 {
             let mid = (lo_t * hi_t).sqrt();
             let cand = solid.simplify(mid);
@@ -525,14 +547,18 @@ pub fn decimate_mesh(
                 continue;
             }
             let nf = cand.num_tri();
-            best = cand;
-            best_tol = mid;
+            let diff = nf.abs_diff(target_faces);
+            if diff < best_diff {
+                best = cand;
+                best_tol = mid;
+                best_diff = diff;
+            }
             if nf <= target_faces {
                 hi_t = mid;
             } else {
                 lo_t = mid;
             }
-            if nf.abs_diff(target_faces) <= (target_faces / 20).max(2) {
+            if diff <= (target_faces / 20).max(2) {
                 break;
             }
         }
@@ -570,15 +596,16 @@ fn value_noise3(p: DVec3, seed: u64) -> f64 {
     let f = p - i;
     let u = f * f * (DVec3::splat(3.0) - 2.0 * f);
     let (ix, iy, iz) = (i.x as i32, i.y as i32, i.z as i32);
+    let (ix1, iy1, iz1) = (ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1));
     let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
     let n000 = hash3(ix, iy, iz, seed);
-    let n100 = hash3(ix + 1, iy, iz, seed);
-    let n010 = hash3(ix, iy + 1, iz, seed);
-    let n110 = hash3(ix + 1, iy + 1, iz, seed);
-    let n001 = hash3(ix, iy, iz + 1, seed);
-    let n101 = hash3(ix + 1, iy, iz + 1, seed);
-    let n011 = hash3(ix, iy + 1, iz + 1, seed);
-    let n111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+    let n100 = hash3(ix1, iy, iz, seed);
+    let n010 = hash3(ix, iy1, iz, seed);
+    let n110 = hash3(ix1, iy1, iz, seed);
+    let n001 = hash3(ix, iy, iz1, seed);
+    let n101 = hash3(ix1, iy, iz1, seed);
+    let n011 = hash3(ix, iy1, iz1, seed);
+    let n111 = hash3(ix1, iy1, iz1, seed);
     let nx00 = lerp(n000, n100, u.x);
     let nx10 = lerp(n010, n110, u.x);
     let nx01 = lerp(n001, n101, u.x);
@@ -1043,6 +1070,13 @@ pub fn offset_profile(
 
     if outlines.is_empty() || outlines.iter().all(|o| o.len() < 3) {
         return Err("offset_profile requires at least one closed outline with >= 3 points".to_string());
+    }
+    for ring in outlines {
+        for &[x, y] in ring {
+            if !(x.is_finite() && y.is_finite()) {
+                return Err("offset_profile outline contains non-finite coordinates".to_string());
+            }
+        }
     }
     if !delta.is_finite() {
         return Err(format!("offset delta must be finite, got {delta:?}"));

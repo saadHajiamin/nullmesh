@@ -7,6 +7,7 @@ parsing. Nothing is ever eval'd: arguments are literals or nested shape pipeline
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import difflib
 import inspect
@@ -28,7 +29,54 @@ EXPORT_CMDS = frozenset({
     "export_stl",
     "export_obj",
     "export_to_blender",
+    "export_blueprint",
 })
+
+
+def resolve_output_path(path: str, suffixes: tuple[str, ...] | None = None) -> Path:
+    """Validate an output path and enforce optional NULLMESH_OUTPUT_ROOT confinement."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise NullMeshError(f"output path must be a non-empty string without NUL bytes, got {path!r}")
+    p = Path(path)
+    if suffixes is not None and p.suffix.lower() not in suffixes:
+        allowed = " or ".join(suffixes)
+        raise NullMeshError(f"output path must end in {allowed}, got {path!r}")
+    raw_root = os.environ.get("NULLMESH_OUTPUT_ROOT", "").strip()
+    if raw_root:
+        root = Path(raw_root).expanduser().resolve()
+        resolved = p.expanduser().resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            raise NullMeshError(
+                f"output path '{path}' escapes allowed NULLMESH_OUTPUT_ROOT '{root}'"
+            ) from None
+    return p
+
+
+@contextlib.contextmanager
+def _advisory_lock(lock_path: Path):
+    """Cross-platform advisory file lock for scene/job metadata updates."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 class PipelineError(NullMeshError):
@@ -134,21 +182,23 @@ def check(call, stage, position=None):
         elif position is not None or not isinstance(getattr(node, "value", None), str):
             fail("a tool is a shape such as cylinder(1, 5), or the name of a part")
 
-    first_tool = 0 if implicit else 1
-    for i, arg in enumerate(call.args):
-        if takes == "shapes":
-            if not is_shape(arg):
-                fail('group() takes shapes, e.g. group(box(1,1,1), name="g")')
-            check_shape(arg)
-        elif takes == "tools" and i >= first_tool:
-            check_tool(arg)
+    for param_name, bound_val in bound.arguments.items():
+        if param_name == params[0].name:
+            continue
+        if implicit and param_name == params[1].name and bound_val is None:
+            continue
+        if takes == "shapes" and param_name == "shapes":
+            for arg in bound_val:
+                if not is_shape(arg):
+                    fail('group() takes shapes, e.g. group(box(1,1,1), name="g")')
+                check_shape(arg)
+        elif takes == "tools" and param_name == "tools":
+            for arg in bound_val:
+                check_tool(arg)
+        elif takes == "tools" and param_name in ("tool", "shape"):
+            check_tool(bound_val)
         else:
-            _literal(arg, fail)
-    for keyword in call.keywords:
-        if takes == "tools" and keyword.arg in ("tool", "shape"):
-            check_tool(keyword.value)
-        else:
-            _literal(keyword.value, fail)
+            _literal(bound_val, fail)
 
 
 def _literal(node, fail):
@@ -200,7 +250,8 @@ class State(Context):
         self.load(steps)
 
     def load(self, steps):
-        super().__init__()
+        prev_cb = getattr(self, "progress_cb", None)
+        super().__init__(progress_cb=prev_cb)
         self.steps = []
         for source in steps:
             (call,) = parse(source)
@@ -229,7 +280,7 @@ def nullmesh_home() -> Path:
 
 
 def scene_path(scene_id: str) -> Path:
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id):
+    if not isinstance(scene_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id):
         raise PipelineError("scene id must be 1-64 letters, digits, _ or -")
     return nullmesh_home() / "scenes" / f"{scene_id}.json"
 
@@ -248,33 +299,57 @@ def load_state(path: Path) -> State:
 
 def save_steps(path: Path, steps: list):
     """Atomic write, so an interrupted run cannot leave half a file."""
+    tmp_path: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
                 "w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8") as tmp:
+            tmp_path = tmp.name
             json.dump({"version": 1, "steps": steps}, tmp, indent=1)
-        os.replace(tmp.name, path)
+        os.replace(tmp_path, path)
+        tmp_path = None
     except OSError as e:
         raise PipelineError(f"cannot save scene: {e}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def expand_calls(
     calls: list,
     seen: frozenset[str] = frozenset(),
     stage_override: int | None = None,
+    _budget: list[int] | None = None,
 ) -> list[tuple[ast.Call, int]]:
     """Expand YAML macro calls into flat primitive `(call, stage)` pairs."""
     from . import macros
     from .registry import PACKS
 
+    if _budget is None:
+        _budget = [macros.MAX_EXPANDED_STAGES]
     out: list[tuple[ast.Call, int]] = []
     for idx, call in enumerate(calls, 1):
         stage = idx if stage_override is None else stage_override
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+            _budget[0] -= 1
+            if _budget[0] < 0:
+                raise PipelineError(
+                    f"macro expansion stage limit exceeded ({macros.MAX_EXPANDED_STAGES})", stage, None
+                )
             out.append((call, stage))
             continue
         name = call.func.id
+        if seen and name == "save_macro":
+            raise PipelineError("save_macro() cannot be called inside a macro pipeline", stage, name)
         if name in COMMANDS or name in PACKS:
+            _budget[0] -= 1
+            if _budget[0] < 0:
+                raise PipelineError(
+                    f"macro expansion stage limit exceeded ({macros.MAX_EXPANDED_STAGES})", stage, name
+                )
             out.append((call, stage))
             continue
         if name in seen:
@@ -284,6 +359,11 @@ def expand_calls(
         except NullMeshError as e:
             raise PipelineError(str(e), stage, name) from None
         if macro is None:
+            _budget[0] -= 1
+            if _budget[0] < 0:
+                raise PipelineError(
+                    f"macro expansion stage limit exceeded ({macros.MAX_EXPANDED_STAGES})", stage, name
+                )
             out.append((call, stage))
             continue
         if len(seen) >= macros.MAX_EXPANSION_DEPTH:
@@ -303,7 +383,7 @@ def expand_calls(
                 raise PipelineError(
                     f"macro '{name}' expanded to invalid syntax: {e}", stage, name
                 ) from None
-        out.extend(expand_calls(sub_calls, seen=seen | {name}, stage_override=stage))
+        out.extend(expand_calls(sub_calls, seen=seen | {name}, stage_override=stage, _budget=_budget))
     return out
 
 
@@ -342,78 +422,94 @@ class Session:
 
         try:
             path = None if self.scene_id is None else scene_path(self.scene_id)
-            work = load_state(path) if path else self.state.copy()
-            before = list(work.steps)
-            expanded = expand_calls(parse(pipeline))
-            for call, stage in expanded:
-                check(call, stage)
+            lock_ctx = (
+                _advisory_lock(path.with_suffix(".lock"))
+                if path is not None
+                else contextlib.nullcontext()
+            )
+            with lock_ctx:
+                work = load_state(path) if path else self.state.copy()
+                before = list(work.steps)
+                expanded = expand_calls(parse(pipeline))
+                for call, stage in expanded:
+                    check(call, stage)
 
-            if detach:
-                from . import jobs
+                if detach:
+                    from . import jobs
 
-                raw_assertions = (
-                    [assertions] if isinstance(assertions, str) else list(assertions)
-                    if assertions is not None
-                    else None
-                )
-                return jobs.submit_job(
-                    scene_id=self.scene_id,
-                    steps=before,
-                    pipeline=pipeline,
-                    assertions=raw_assertions,
-                    units=work.units,
-                    expanded_pipeline=[ast.unparse(call) for call, _ in expanded],
-                )
+                    raw_assertions = (
+                        [assertions] if isinstance(assertions, str) else list(assertions)
+                        if assertions is not None
+                        else None
+                    )
+                    try:
+                        return jobs.submit_job(
+                            scene_id=self.scene_id,
+                            steps=before,
+                            pipeline=pipeline,
+                            assertions=raw_assertions,
+                            units=work.units,
+                            expanded_pipeline=[ast.unparse(call) for call, _ in expanded],
+                        )
+                    except (NullMeshError, OSError, ValueError, TypeError) as e:
+                        raise PipelineError(str(e), None, "detach") from None
 
-            assertions_dirty = bool(parsed_assertions)
-            for call, stage in expanded:
-                cmd = call.func.id
-                if cmd in EXPORT_CMDS and parsed_assertions:
-                    assert_results = _assertions.run_assertions(work, parsed_assertions)
+                assertions_dirty = bool(parsed_assertions)
+                for call, stage in expanded:
+                    cmd = call.func.id
+                    if cmd in EXPORT_CMDS and parsed_assertions:
+                        try:
+                            assert_results = _assertions.run_assertions(work, parsed_assertions)
+                        except (NullMeshError, ValueError, TypeError, OSError) as e:
+                            raise PipelineError(str(e), stage, cmd) from None
+                        if not all(r["passed"] for r in assert_results):
+                            return {
+                                "ok": False,
+                                "error": _assertions.format_failure(assert_results),
+                                "stage": "assert",
+                                "command": cmd,
+                                "files_written": [o["path"] for o in outputs if "path" in o],
+                                "assertions": assert_results,
+                            }
+                        assertions_dirty = False
+                    try:
+                        result = run(work, call)
+                    except (
+                        PipelineError,
+                        NullMeshError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        ZeroDivisionError,
+                        OverflowError,
+                        OSError,
+                    ) as e:
+                        raise PipelineError(str(e), stage, cmd) from None
+                    if result:
+                        outputs.append(result)
+                    if parsed_assertions and (
+                        COMMANDS[cmd].kind != "state"
+                        or cmd in ("units", "undo", "reset", "load_checkpoint")
+                    ):
+                        assertions_dirty = True
+
+                if parsed_assertions and assertions_dirty:
+                    try:
+                        assert_results = _assertions.run_assertions(work, parsed_assertions)
+                    except (NullMeshError, ValueError, TypeError, OSError) as e:
+                        raise PipelineError(str(e), None, None) from None
                     if not all(r["passed"] for r in assert_results):
                         return {
                             "ok": False,
                             "error": _assertions.format_failure(assert_results),
                             "stage": "assert",
-                            "command": cmd,
+                            "command": None,
                             "files_written": [o["path"] for o in outputs if "path" in o],
                             "assertions": assert_results,
                         }
-                    assertions_dirty = False
-                try:
-                    result = run(work, call)
-                except (
-                    PipelineError,
-                    NullMeshError,
-                    ValueError,
-                    TypeError,
-                    KeyError,
-                    ZeroDivisionError,
-                    OverflowError,
-                    OSError,
-                ) as e:
-                    raise PipelineError(str(e), stage, cmd) from None
-                if result:
-                    outputs.append(result)
-                if parsed_assertions and (
-                    COMMANDS[cmd].kind != "state" or cmd in ("units", "undo", "reset")
-                ):
-                    assertions_dirty = True
 
-            if parsed_assertions and assertions_dirty:
-                assert_results = _assertions.run_assertions(work, parsed_assertions)
-                if not all(r["passed"] for r in assert_results):
-                    return {
-                        "ok": False,
-                        "error": _assertions.format_failure(assert_results),
-                        "stage": "assert",
-                        "command": None,
-                        "files_written": [o["path"] for o in outputs if "path" in o],
-                        "assertions": assert_results,
-                    }
-
-            if path and work.steps != before:
-                save_steps(path, work.steps)
+                if path and work.steps != before:
+                    save_steps(path, work.steps)
         except PipelineError as e:
             return {
                 "ok": False,
